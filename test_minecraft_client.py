@@ -2,6 +2,7 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tools import minecraft_client as client
 
@@ -45,6 +46,19 @@ class MinecraftClientTests(unittest.TestCase):
             client.write_json(root / 'instance.json', owner)
             with self.assertRaisesRegex(RuntimeError, 'ownership mismatch'):
                 client.instance_marker(root)
+
+    def test_stop_rejects_wrong_owner_before_opening_socket(self):
+        with patch.object(client, 'control', side_effect=RuntimeError('wrong owner')):
+            with patch('websockets.sync.client.connect') as connect:
+                with self.assertRaisesRegex(RuntimeError, 'wrong owner'):
+                    client.stop(Path('/unused-instance'))
+                connect.assert_not_called()
+
+    def test_stop_of_exited_instance_does_not_contact_a_reused_port(self):
+        with patch.object(client, 'control', return_value={'state': 'stopped'}):
+            with patch('websockets.sync.client.connect') as connect:
+                self.assertEqual(client.stop(Path('/unused-instance')), {'state': 'stopped'})
+                connect.assert_not_called()
 
     def test_corrupt_artifact_is_rejected_without_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:

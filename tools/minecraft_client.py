@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from urllib.request import urlopen
 import uuid
 import zipfile
@@ -259,6 +260,27 @@ def control(instance, action):
     return json.loads(result.stdout)
 
 
+def stop(instance):
+    from websockets.sync.client import connect
+
+    authorization = control(instance, 'stop')
+    if authorization['state'] == 'stopped':
+        return authorization
+    port = authorization['owner']['devPort']
+    with connect(f'ws://127.0.0.1:{port}', open_timeout=5, proxy=None) as socket:
+        hello = json.loads(socket.recv(timeout=5))
+        if hello.get('type') != 'dev.hello':
+            raise RuntimeError('Recorded port did not identify itself as the DevBridge')
+        socket.send(json.dumps({'id': 'launcher-stop', 'type': 'dev.quit'}))
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        state = control(instance, 'status')
+        if state['state'] == 'stopped':
+            return state
+        time.sleep(1)
+    raise RuntimeError('Quit requested, but the recorded game has not exited; no process was killed')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
@@ -284,7 +306,8 @@ def main():
         parser.error('--player must be 1–16 letters, digits or underscores')
     try:
         if options.status or options.stop:
-            result = control(options.instance.resolve(), 'stop' if options.stop else 'status')
+            instance = options.instance.resolve()
+            result = stop(instance) if options.stop else control(instance, 'status')
         else:
             if not options.java.is_file():
                 raise RuntimeError(f'Missing Windows Java 25: {options.java}')

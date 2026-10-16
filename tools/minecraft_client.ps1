@@ -41,7 +41,9 @@ if (Test-Path -LiteralPath $ownerPath) {
             throw 'Recorded PID belongs to a different process; refusing to control it'
         }
         $actual = Get-CimInstance Win32_Process -Filter "ProcessId = $($owner.pid)"
-        if (-not $actual.CommandLine.Contains('@' + $config.argfile)) { throw 'Recorded process command does not match this instance' }
+        if (-not $actual -or -not $actual.CommandLine) {
+            if ($process.HasExited) { $process = $null } else { throw 'Cannot validate the recorded process command' }
+        } elseif (-not $actual.CommandLine.Contains('@' + $config.argfile)) { throw 'Recorded process command does not match this instance' }
     }
 }
 if ($Action -eq 'status') {
@@ -89,16 +91,4 @@ $listener = @(Get-NetTCPConnection -State Listen -LocalPort $owner.devPort -Erro
 if ($listener.Count -ne 1 -or $listener[0].OwningProcess -ne $process.Id) {
     throw 'The recorded process does not own its loopback DevBridge; close its game window to save and stop'
 }
-$socket = [System.Net.WebSockets.ClientWebSocket]::new()
-$cancel = [System.Threading.CancellationTokenSource]::new(10000)
-try {
-    $socket.ConnectAsync([Uri]"ws://127.0.0.1:$($owner.devPort)", $cancel.Token).GetAwaiter().GetResult()
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes('{"id":"launcher-stop","type":"dev.quit"}')
-    $segment = [ArraySegment[byte]]::new($bytes)
-    $socket.SendAsync($segment, [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $cancel.Token).GetAwaiter().GetResult()
-    if (-not $process.WaitForExit(45000)) { throw 'Quit requested, but the recorded game has not exited; no process was killed' }
-} finally {
-    $socket.Dispose()
-    $cancel.Dispose()
-}
-@{ state = 'stopped'; owner = $owner } | ConvertTo-Json -Depth 5
+@{ state = 'quit_allowed'; owner = $owner } | ConvertTo-Json -Depth 5
