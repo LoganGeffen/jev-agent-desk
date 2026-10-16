@@ -1,0 +1,3709 @@
+diff --git a/mod/src/client/java/dev/agentcraft/client/ClientFeatures.java b/mod/src/client/java/dev/agentcraft/client/ClientFeatures.java
+index a2eb367..2d47a2b 100644
+--- a/mod/src/client/java/dev/agentcraft/client/ClientFeatures.java
++++ b/mod/src/client/java/dev/agentcraft/client/ClientFeatures.java
+@@ -4,6 +4,7 @@ import dev.agentcraft.AgentCraft;
+ import dev.agentcraft.client.agents.AgentsFeature;
+ import dev.agentcraft.client.console.ConsoleFeature;
+ import dev.agentcraft.client.decisions.DecisionsFeature;
++import dev.agentcraft.client.desk.DeskFeature;
+ import dev.agentcraft.client.diff.DiffFeature;
+ import dev.agentcraft.client.foreman.ForemanFeature;
+ import dev.agentcraft.client.hq.HqClientFeature;
+@@ -40,6 +41,7 @@ public final class ClientFeatures {
+ 		DiffFeature.init();
+ 		LibraryFeature.init();
+ 		PermissionsFeature.init();
++		DeskFeature.init();      // Jev Desk: talk to / hear existing conversations
+ 		AgentCraft.LOGGER.info("AgentCraft client features initialised");
+ 	}
+ }
+diff --git a/mod/src/client/java/dev/agentcraft/client/agents/AgentCardScreen.java b/mod/src/client/java/dev/agentcraft/client/agents/AgentCardScreen.java
+index 4e4c315..b60a56e 100644
+--- a/mod/src/client/java/dev/agentcraft/client/agents/AgentCardScreen.java
++++ b/mod/src/client/java/dev/agentcraft/client/agents/AgentCardScreen.java
+@@ -2,6 +2,8 @@ package dev.agentcraft.client.agents;
+ 
+ import com.mojang.blaze3d.platform.InputConstants;
+ import dev.agentcraft.AgentCraft;
++import dev.agentcraft.client.desk.DeskProtocol;
++import dev.agentcraft.client.desk.DeskVoice;
+ import dev.agentcraft.client.dev.DevBridge;
+ import dev.agentcraft.client.foreman.Foreman;
+ import dev.agentcraft.client.foreman.ForemanState;
+@@ -52,6 +54,11 @@ import org.jspecify.annotations.Nullable;
+  * (real typing works; 26.x delivers typed characters only while text input is on), scrolls to the
+  * caret, handles selection, clipboard and surrogate pairs.
+  *
++ * <p>Jev Desk mode (existing conversations): the actions are <b>Message</b> (typed, sent exactly as
++ * written to this character's conversation), <b>Read reply</b> (fetches the current completed reply,
++ * shows the original here and reads it aloud) and <b>Stop audio</b>; the log area shows the original
++ * reply, scrollable (wheel, PgUp/PgDn). No task, pause or stop controls exist for Desk conversations.
++ *
+  * <p>Live: it follows the Foreman state while open, and the world keeps running behind it.
+  * Shootable as {@code dev.screen {open:"agent"}} (last clicked agent, else whoever needs you first)
+  * or {@code dev.agents.card {agent}}.
+@@ -86,6 +93,12 @@ public final class AgentCardScreen extends Screen {
+ 	private Mode mode = Mode.NONE;
+ 	private @Nullable EditBox field;
+ 	private @Nullable String feedbackFor;
++	/** Desk mode: the Desk session the message line was opened in (a Desk restart meanwhile means nothing is sent). */
++	private @Nullable String fieldSession;
++	private int replyScroll;
++	private DeskVoice.@Nullable Reply wrappedFor;
++	private int wrappedWidth;
++	private final List<String> replyLines = new ArrayList<>();
+ 	/** The key that opened the message line, swallowed if SDL also delivers it as a character. */
+ 	private int ignoreChar = -1;
+ 	private long ignoreCharUntil;
+@@ -183,6 +196,11 @@ public final class AgentCardScreen extends Screen {
+ 		return e == null ? null : e.view();
+ 	}
+ 
++	private static boolean desk() {
++		ForemanState st = Foreman.state();
++		return st != null && st.deskMode();
++	}
++
+ 	private boolean live() {
+ 		AgentView v = view();
+ 		return Foreman.connected() && (v == null || !v.stale);
+@@ -278,7 +296,7 @@ public final class AgentCardScreen extends Screen {
+ 		int options = owned == null || hasReview ? 0 : Math.min(MAX_OPTIONS, owned.options().size());
+ 		int fixed = pp.top() + 32 + 16 + (taskLines > 0 ? taskLines * ROW + 12 : 12) + filed.size() * 11 + 4
+ 			+ decisionBlockHeight(hasReview, options) + (field != null ? 24 : 0) + 26 + 10 + pp.bottom();
+-		logRows = owned != null ? 4 : 6;
++		logRows = owned != null ? 4 : desk() ? 14 : 6;
+ 		while (logRows > 2 && fixed + logRows * ROW + 8 + 6 > this.height - 8) {
+ 			logRows--;
+ 		}
+@@ -364,7 +382,7 @@ public final class AgentCardScreen extends Screen {
+ 			Panels.text(g, font, TextUtil.ellipsize(font, meta, iw - pw - 5), ix + pw + 5, y, UiStyle.color("paper.path"));
+ 			y += 11;
+ 		} else {
+-			Panels.text(g, font, ag.isActive() ? "No task right now" : "Off shift", ix, y, muted);
++			Panels.text(g, font, desk() ? "Existing Jev Desk conversation" : ag.isActive() ? "No task right now" : "Off shift", ix, y, muted);
+ 			y += 12;
+ 		}
+ 		// decisions it filed that wait on you through another agent (the lead's merge requests)
+@@ -387,8 +405,11 @@ public final class AgentCardScreen extends Screen {
+ 		Panels.inset(g, ix, y, iw, logH);
+ 		Kit.Padding ip = Kit.padding("panel_inset");
+ 		int ly = y + ip.top();
+-		int start = Math.max(0, logs.size() - logRows);
+-		if (logs.isEmpty()) {
++		if (desk()) {
++			drawReply(g, font, ix + ip.left() + 1, ly, iw - ip.left() - ip.right() - 2);
++		}
++		int start = desk() ? logs.size() : Math.max(0, logs.size() - logRows);
++		if (logs.isEmpty() && !desk()) {
+ 			Panels.text(g, font, "No log yet", ix + ip.left() + 1, ly, muted);
+ 		}
+ 		for (int i = start; i < logs.size(); i++) {
+@@ -433,13 +454,20 @@ public final class AgentCardScreen extends Screen {
+ 			Panels.text(g, font, TextUtil.ellipsize(font, status, iw), ix, y, statusError ? UiStyle.color("paper.del_fg") : UiStyle.color("paper.add_fg"));
+ 		} else if (!live) {
+ 			int hx = hint(g, font, ix, y, ix + iw, "Esc", "close");
+-			Panels.text(g, font, TextUtil.ellipsize(font, "Foreman offline: read only", ix + iw - hx), hx, y, muted);
++			Panels.text(g, font, TextUtil.ellipsize(font, desk() ? "Jev Desk offline: read only" : "Foreman offline: read only", ix + iw - hx), hx, y,
++				muted);
+ 		} else if (field != null) {
+ 			int hx = hint(g, font, ix, y, ix + iw, "Enter", "send");
+ 			hint(g, font, hx, y, ix + iw, "Esc", "cancel");
+ 		} else if (armed >= 0 && armed < optionRows.size()) {
+ 			int hx = hint(g, font, ix, y, ix + iw, String.valueOf(armed + 1), "again to answer");
+ 			hint(g, font, hx, y, ix + iw, "Esc", "close");
++		} else if (desk()) {
++			int right = ix + iw;
++			int hx = hint(g, font, ix, y, right, "M", "message");
++			hx = hint(g, font, hx, y, right, "R", "read");
++			hx = hint(g, font, hx, y, right, "B", "stop audio");
++			hint(g, font, hx, y, right, "Esc", "close");
+ 		} else {
+ 			int right = ix + iw;
+ 			int hx = hint(g, font, ix, y, right, "M", "message");
+@@ -583,6 +611,13 @@ public final class AgentCardScreen extends Screen {
+ 		stop.label = ag.isActive() ? "Stop" : "Spawn";
+ 		stop.primary = false;
+ 		stop.disabled = !on;
++		if (desk()) {
++			// existing conversations: read the reply / stop its audio instead of pause / stop
++			pause.label = "Read reply";
++			pause.disabled = !on;
++			stop.label = "Stop audio";
++			stop.disabled = !DeskVoice.get().playing(agentId);
++		}
+ 		int gap = 6;
+ 		int bw = (iw - 2 * gap) / 3;
+ 		msg.x = ix;
+@@ -810,6 +845,20 @@ public final class AgentCardScreen extends Screen {
+ 			}
+ 			return true;
+ 		}
++		if (desk()) {
++			if (key == InputConstants.KEY_R) {
++				press("pause");
++				return true;
++			}
++			if (key == InputConstants.KEY_B) {
++				DeskVoice.get().stopAudio(true);
++				return true;
++			}
++			if (key == InputConstants.KEY_PAGEUP || key == InputConstants.KEY_PAGEDOWN) {
++				replyScroll += (key == InputConstants.KEY_PAGEUP ? -1 : 1) * Math.max(1, logRows - 1);
++				return true;
++			}
++		}
+ 		if (key == InputConstants.KEY_P) {
+ 			press("pause");
+ 			return true;
+@@ -849,12 +898,13 @@ public final class AgentCardScreen extends Screen {
+ 			f.setTextShadow(false);
+ 			f.setTextColor(UiStyle.color("paper.text"));
+ 			f.setTextColorUneditable(UiStyle.color("paper.disabled"));
+-			f.setMaxLength(2000);
++			f.setMaxLength(desk() ? 20_000 : 2000);
+ 			f.setCanLoseFocus(false);
+ 			field = addRenderableWidget(f);
+ 		}
+ 		mode = m;
+ 		feedbackFor = decisionId;
++		fieldSession = DeskVoice.get().currentSession();
+ 		// focusing the EditBox starts SDL text input, so real key presses arrive as characters
+ 		setFocused(field);
+ 		field.setFocused(true);
+@@ -909,6 +959,10 @@ public final class AgentCardScreen extends Screen {
+ 			setStatus("The Foreman is offline", true);
+ 			return;
+ 		}
++		if (desk()) {
++			pressDesk(id, ag);
++			return;
++		}
+ 		switch (id) {
+ 			case "message" -> {
+ 				EditBox f = field;
+@@ -950,6 +1004,79 @@ public final class AgentCardScreen extends Screen {
+ 		}
+ 	}
+ 
++	private void pressDesk(String id, Agent ag) {
++		switch (id) {
++			case "message" -> {
++				EditBox f = field;
++				if (f == null) {
++					openField(Mode.MESSAGE, null);
++					return;
++				}
++				String text = f.getValue();
++				String session = fieldSession;
++				if (text.isBlank()) {
++					return;
++				}
++				closeField();
++				if (session == null) {
++					setStatus("Not connected to Jev Desk: nothing was sent", true);
++					return;
++				}
++				status = "Sending…";
++				statusError = false;
++				statusUntil = System.currentTimeMillis() + 25_000;
++				// sent exactly as typed, once; an uncertain delivery is reported, never retried
++				DeskVoice.get().deliver(agentId, session, text, "typed", o -> setStatus(switch (o.delivery()) {
++					case SUBMITTED -> "Sent to " + ag.name();
++					case NOT_ATTEMPTED -> "Not sent: " + o.text();
++					case UNCERTAIN -> "Uncertain: " + o.text();
++				}, o.delivery() != DeskProtocol.Delivery.SUBMITTED));
++			}
++			case "pause" -> {
++				replyScroll = 0;
++				DeskVoice.get().readAloud(agentId);
++			}
++			case "stop" -> DeskVoice.get().stopAudio(true);
++			default -> {
++			}
++		}
++	}
++
++	/** Desk mode: the original reply, wrapped and scrollable, in the log area. */
++	private void drawReply(GuiGraphicsExtractor g, Font font, int x, int y, int w) {
++		DeskVoice.Reply r = DeskVoice.get().reply(agentId);
++		int muted = UiStyle.color("paper.muted");
++		if (r == null) {
++			Panels.text(g, font, TextUtil.ellipsize(font, "No reply loaded. Read reply (R) fetches the original.", w), x, y, muted);
++			return;
++		}
++		if (r != wrappedFor || w != wrappedWidth) {
++			wrappedFor = r;
++			wrappedWidth = w;
++			replyLines.clear();
++			replyLines.addAll(TextUtil.wrapPlain(font, r.original(), w));
++		}
++		int rows = Math.max(1, logRows - 1);
++		replyScroll = Math.max(0, Math.min(replyScroll, Math.max(0, replyLines.size() - rows)));
++		int end = Math.min(replyLines.size(), replyScroll + rows);
++		for (int i = replyScroll; i < end; i++) {
++			Panels.text(g, font, replyLines.get(i), x, y, UiStyle.color("paper.text"));
++			y += ROW;
++		}
++		String where = replyLines.size() <= rows ? "Original reply" : "Original reply · " + (replyScroll + 1) + "-" + end + " of " + replyLines.size()
++			+ " lines (wheel, PgUp/PgDn)";
++		Panels.text(g, font, TextUtil.ellipsize(font, where, w), x, y, muted);
++	}
++
++	@Override
++	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
++		if (desk() && scrollY != 0) {
++			replyScroll -= (int) Math.signum(scrollY) * 3;
++			return true;
++		}
++		return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
++	}
++
+ 	private void setStatus(String text, boolean error) {
+ 		status = text;
+ 		statusError = error;
+diff --git a/mod/src/client/java/dev/agentcraft/client/agents/AgentLife.java b/mod/src/client/java/dev/agentcraft/client/agents/AgentLife.java
+index 0c526e4..2175550 100644
+--- a/mod/src/client/java/dev/agentcraft/client/agents/AgentLife.java
++++ b/mod/src/client/java/dev/agentcraft/client/agents/AgentLife.java
+@@ -602,7 +602,9 @@ public final class AgentLife {
+ 			return null; // a glance away from the screen
+ 		}
+ 		if (v.station.equals("desk") && (posture == Posture.SIT_TYPE || posture == Posture.SIT_IDLE || posture == Posture.TYPE_STAND)) {
+-			Anchor mon = Anchors.get(AnchorNames.monitor(v.id));
++			String deskId = v.anchor != null && v.anchor.startsWith(AnchorNames.DESK_PREFIX)
++				? v.anchor.substring(AnchorNames.DESK_PREFIX.length()) : v.id;
++			Anchor mon = Anchors.get(AnchorNames.monitor(deskId));
+ 			if (mon != null && mon.pos().distanceToSqr(e.position()) < 9) {
+ 				return new Vec3(mon.x(), mon.y() - 0.12, mon.z());
+ 			}
+diff --git a/mod/src/client/java/dev/agentcraft/client/agents/AgentManager.java b/mod/src/client/java/dev/agentcraft/client/agents/AgentManager.java
+index 2b5ab43..1b6b967 100644
+--- a/mod/src/client/java/dev/agentcraft/client/agents/AgentManager.java
++++ b/mod/src/client/java/dev/agentcraft/client/agents/AgentManager.java
+@@ -61,6 +61,9 @@ public final class AgentManager {
+ 	private final StationAssigner assigner = new StationAssigner();
+ 	private final Seats seats = new Seats();
+ 	private final Map<String, UserSpot> userSpots = new HashMap<>();
++	/** Desk mode: free floor found for sessions beyond every computer and waiting seat (until the layout changes). */
++	private final Map<String, Anchor> overflowSpots = new HashMap<>();
++	private int noComputerNotified;
+ 	private final Map<String, String> awaiting = new HashMap<>();
+ 	private final Map<String, Integer> awaitingCounts = new HashMap<>();
+ 	private long awaitingRevision = -1;
+@@ -94,6 +97,12 @@ public final class AgentManager {
+ 		return byEntityId.get(id);
+ 	}
+ 
++	/** Jev Desk mode: the session working at the cast desk {@code desk_<castId>} (its monitor shows that session), or null. */
++	public @Nullable String deskOccupant(String castId) {
++		ForemanState st = Foreman.state();
++		return st != null && st.deskMode() ? assigner.deskOccupant(castId) : null;
++	}
++
+ 	public int pathFailures() {
+ 		return pathFailures;
+ 	}
+@@ -174,9 +183,10 @@ public final class AgentManager {
+ 		if (relayout) {
+ 			seats.clear();
+ 			userSpots.clear();
++			overflowSpots.clear();
+ 		}
+ 		List<Agent> agents = new ArrayList<>(st.agents().values());
+-		Map<String, Anchor> targets = layout.isEmpty() ? fallbackTargets(agents, lvl) : assigner.assign(agents, layout);
++		Map<String, Anchor> targets = layout.isEmpty() ? fallbackTargets(agents, lvl) : assigner.assign(agents, layout, st.deskMode());
+ 		boolean stale = st.isStale();
+ 		updateAwaiting(st);
+ 		GridPathfinder pf = layout.isEmpty() ? null : new GridPathfinder(lvl, layout.bounds());
+@@ -209,6 +219,12 @@ public final class AgentManager {
+ 			}
+ 			AgentView v = e.view();
+ 			v.update(a, stale, awaiting.get(a.id()), awaitingCounts.getOrDefault(a.id(), 0));
++			if (st.deskMode() && !layout.isEmpty() && !assigner.hasComputer(a.id())) {
++				v.activity = "No free computer (" + assigner.computerCount() + " in this HQ) · " + v.activity;
++				if (pf != null && target.name().contains(dev.agentcraft.client.desk.DeskPool.OVERFLOW)) {
++					target = overflowSpot(a.id(), target, pf);
++				}
++			}
+ 			v.station = StationAssigner.stationKey(a);
+ 			v.anchor = target.name();
+ 			if (playerFeet != null && !stale && followsPlayer(a)) {
+@@ -228,6 +244,10 @@ public final class AgentManager {
+ 				retarget(lvl, layout, e, effective, seat);
+ 			}
+ 		}
++		overflowSpots.keySet().retainAll(keep);
++		if (st.deskMode() && !layout.isEmpty()) {
++			noticeWithoutComputer(mc, agents);
++		}
+ 		for (var it = entities.entrySet().iterator(); it.hasNext();) {
+ 			var en = it.next();
+ 			if (!keep.contains(en.getKey())) {
+@@ -238,6 +258,75 @@ public final class AgentManager {
+ 		}
+ 	}
+ 
++	/**
++	 * A free, walkable cell near the overflow anchor (rings of up to 7 blocks), not on another
++	 * session's spot; sticky until the layout changes. Falls back to the anchor itself.
++	 */
++	private Anchor overflowSpot(String agentId, Anchor near, GridPathfinder pf) {
++		Anchor prev = overflowSpots.get(agentId);
++		if (prev != null) {
++			return prev;
++		}
++		int bx = (int) Math.floor(near.x());
++		int bz = (int) Math.floor(near.z());
++		int by = (int) Math.floor(near.y() + 0.01);
++		for (int r = 1; r <= 7; r++) {
++			for (int dx = -r; dx <= r; dx++) {
++				for (int dz = -r; dz <= r; dz++) {
++					if (Math.max(Math.abs(dx), Math.abs(dz)) != r) {
++						continue;
++					}
++					double f = pf.floor(bx + dx, by, bz + dz);
++					if (Double.isNaN(f)) {
++						continue;
++					}
++					Vec3 at = new Vec3(bx + dx + 0.5, f, bz + dz + 0.5);
++					if (!pf.clear(at, at) || overflowTaken(agentId, at)) {
++						continue;
++					}
++					Anchor spot = new Anchor(near.name(), at.x, at.y, at.z, near.yaw(), 0);
++					overflowSpots.put(agentId, spot);
++					return spot;
++				}
++			}
++		}
++		return near;
++	}
++
++	private boolean overflowTaken(String agentId, Vec3 at) {
++		for (var en : overflowSpots.entrySet()) {
++			if (!en.getKey().equals(agentId) && en.getValue().pos().distanceToSqr(at) < 1.0) {
++				return true;
++			}
++		}
++		Anchors.Layout layout = Anchors.current();
++		for (Anchor a : StationAssigner.workstations(layout)) {
++			if (a.pos().distanceToSqr(at) < 1.0) {
++				return true;
++			}
++		}
++		return false;
++	}
++
++	/** Say it once in chat when Desk sessions outnumber the HQ's computers (they are placed and labelled, not dropped). */
++	private void noticeWithoutComputer(Minecraft mc, List<Agent> agents) {
++		int without = 0;
++		for (Agent a : agents) {
++			if (!assigner.hasComputer(a.id())) {
++				without++;
++			}
++		}
++		if (without != noComputerNotified) {
++			if (without > 0 && mc.player != null) {
++				mc.player.sendSystemMessage(net.minecraft.network.chat.Component.literal("[Jev Desk] " + agents.size() + " sessions, " + assigner.computerCount()
++					+ " computers in this HQ: " + without + " wait nearby while additional workstations are prepared.")
++					.withStyle(net.minecraft.ChatFormatting.YELLOW));
++			}
++			AgentCraft.LOGGER.info("Jev Desk: {} sessions, {} computers, {} without a computer", agents.size(), assigner.computerCount(), without);
++			noComputerNotified = without;
++		}
++	}
++
+ 	private static boolean followsPlayer(Agent a) {
+ 		return a.state() == AgentState.WAITING_USER && a.isActive() && !a.isPaused();
+ 	}
+diff --git a/mod/src/client/java/dev/agentcraft/client/agents/StationAssigner.java b/mod/src/client/java/dev/agentcraft/client/agents/StationAssigner.java
+index 3b6edb4..08c9297 100644
+--- a/mod/src/client/java/dev/agentcraft/client/agents/StationAssigner.java
++++ b/mod/src/client/java/dev/agentcraft/client/agents/StationAssigner.java
+@@ -1,5 +1,7 @@
+ package dev.agentcraft.client.agents;
+ 
++import dev.agentcraft.Cast;
++import dev.agentcraft.client.desk.DeskPool;
+ import dev.agentcraft.client.foreman.Protocol.Agent;
+ import dev.agentcraft.client.foreman.Protocol.Station;
+ import dev.agentcraft.layout.Anchor;
+@@ -24,6 +26,10 @@ import org.jspecify.annotations.Nullable;
+  */
+ public final class StationAssigner {
+ 	private final Map<String, String> assigned = new HashMap<>();
++	/** Jev Desk: sticky workstation reservations (kept across snapshots, released when a session disappears). */
++	private final DeskPool deskPool = new DeskPool();
++	private Map<String, Anchor> deskSpots = Map.of();
++	private Set<String> computerSlots = Set.of();
+ 
+ 	/** The station key an agent should be at: "desk", a shared station name, or "lounge". */
+ 	public static String stationKey(Agent a) {
+@@ -36,10 +42,27 @@ public final class StationAssigner {
+ 
+ 	/** Assign every agent (in order) and return agentId -> anchor (absent when the layout has nothing usable). */
+ 	public Map<String, Anchor> assign(List<Agent> agents, Anchors.Layout layout) {
++		return assign(agents, layout, false);
++	}
++
++	/**
++	 * {@code deskMode}: agents are Jev Desk sessions with opaque ids, so {@code desk_<id>} never exists.
++	 * Every session reserves a workstation from {@link #workstations} instead and works there; one that
++	 * needs you keeps its reservation while it walks over, and returns to the same spot.
++	 */
++	public Map<String, Anchor> assign(List<Agent> agents, Anchors.Layout layout, boolean deskMode) {
+ 		Map<String, Anchor> out = new LinkedHashMap<>();
+ 		Map<String, List<Agent>> byStation = new LinkedHashMap<>();
++		Map<String, Anchor> spots = deskMode ? reserveWorkstations(agents, layout) : Map.of();
++		deskSpots = spots;
+ 		for (Agent a : agents) {
+ 			String key = stationKey(a);
++			if (deskMode && !key.equals(AnchorNames.USER) && spots.containsKey(a.id())) {
++				Anchor spot = spots.get(a.id());
++				out.put(a.id(), spot);
++				assigned.put(a.id(), spot.name());
++				continue;
++			}
+ 			if (key.equals("desk")) {
+ 				Anchor desk = layout.get(AnchorNames.desk(a.id()));
+ 				if (desk != null) {
+@@ -102,6 +125,76 @@ public final class StationAssigner {
+ 		return out;
+ 	}
+ 
++	/**
++	 * The spots in the HQ where a Desk session works at an actual computer, in reservation order: the
++	 * cast desks and the additional desks built for these sessions.
++	 */
++	public static List<Anchor> computers(Anchors.Layout layout) {
++		List<Anchor> out = new ArrayList<>();
++		for (String id : Cast.ids()) {
++			Anchor d = layout.get(AnchorNames.desk(id));
++			if (d != null) {
++				out.add(d);
++			}
++		}
++		layout.anchors().values().stream()
++			.filter(anchor -> anchor.name().startsWith(dev.agentcraft.client.hq.DeskWorkstations.PREFIX))
++			.sorted(java.util.Comparator.comparingInt(anchor -> Integer.parseInt(anchor.name().substring(dev.agentcraft.client.hq.DeskWorkstations.PREFIX.length()))))
++			.forEach(out::add);
++		return out;
++	}
++
++	public static List<Anchor> workstations(Anchors.Layout layout) {
++		return computers(layout);
++	}
++
++	/** Desk mode: whether this session's reserved spot is an actual computer. */
++	public boolean hasComputer(String agentId) {
++		Anchor a = deskSpots.get(agentId);
++		return a != null && computerSlots.contains(a.name());
++	}
++
++	public int computerCount() {
++		return computerSlots.size();
++	}
++
++	private Map<String, Anchor> reserveWorkstations(List<Agent> agents, Anchors.Layout layout) {
++		Set<String> computers = new HashSet<>();
++		for (Anchor c : computers(layout)) {
++			computers.add(c.name());
++		}
++		computerSlots = computers;
++		List<Anchor> stations = workstations(layout);
++		Map<String, Anchor> byName = new LinkedHashMap<>();
++		for (Anchor s : stations) {
++			byName.put(s.name(), s);
++		}
++		List<String> ids = new ArrayList<>();
++		for (Agent a : agents) {
++			ids.add(a.id());
++		}
++		Map<String, Anchor> out = new LinkedHashMap<>();
++		for (var e : deskPool.assign(ids, new ArrayList<>(byName.keySet())).entrySet()) {
++			int k = DeskPool.overflowIndex(e.getValue());
++			Anchor spot = k > 0 ? stations.isEmpty() ? null : overflowSpot(stations.getLast(), k) : byName.get(e.getValue());
++			if (spot != null) {
++				out.put(e.getKey(), spot);
++			}
++		}
++		return out;
++	}
++
++	/** Desk mode: the session reserved at {@code desk_<castId>}, or null. */
++	public @Nullable String deskOccupant(String castId) {
++		String want = AnchorNames.desk(castId);
++		for (var e : deskSpots.entrySet()) {
++			if (e.getValue().name().equals(want)) {
++				return e.getKey();
++			}
++		}
++		return null;
++	}
++
+ 	/** {@code station}, {@code station_2}, ... as long as they exist in the layout. */
+ 	public static List<Anchor> slots(Anchors.Layout layout, String station) {
+ 		List<Anchor> out = new ArrayList<>();
+diff --git a/mod/src/client/java/dev/agentcraft/client/desk/CaptureSession.java b/mod/src/client/java/dev/agentcraft/client/desk/CaptureSession.java
+new file mode 100644
+index 0000000..dd50bee
+--- /dev/null
++++ b/mod/src/client/java/dev/agentcraft/client/desk/CaptureSession.java
+@@ -0,0 +1,459 @@
++package dev.agentcraft.client.desk;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.WebSocket;
++import java.nio.ByteBuffer;
++import java.time.Duration;
++import java.util.Arrays;
++import java.util.Base64;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CompletionStage;
++import java.util.concurrent.Executor;
++import java.util.concurrent.Executors;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicLong;
++import java.util.function.Supplier;
++import org.jspecify.annotations.Nullable;
++
++public final class CaptureSession {
++	public static final int RATE = 16_000;
++	public static final int CHUNK_BYTES = RATE * 2 / 10;
++	static final int MAX_BUFFER_BYTES = RATE * 2 * 8;
++	static final long MAX_BACKLOG_BYTES = 512 * 1024;
++
++	public interface PcmSource extends AutoCloseable {
++		int read(byte[] buf, int off, int len) throws IOException;
++
++		// Release drains captured bytes; cancellation closes and discards them.
++		void stop();
++
++		@Override
++		void close();
++	}
++
++	public interface Listener {
++		void onReady();
++
++		void onWords(String preview);
++
++		void onFinished(String text);
++
++		void onAborted(String reason, String recognized);
++	}
++
++	public record Timing(int commitAudioMs, long finishTimeoutMs, long connectTimeoutMs) {
++		public static final Timing DEFAULT = new Timing(20_000, 6000, 15_000);
++	}
++
++	private enum Phase {
++		CONNECTING, LISTENING, RELEASED, DONE
++	}
++
++	private final URI uri;
++	private final String origin;
++	private final Supplier<PcmSource> mic;
++	private final Executor callbacks;
++	private final HttpClient http;
++	private final Timing timing;
++	private final Listener listener;
++	private final TranscriptDraft draft = new TranscriptDraft();
++	private final ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor(r -> {
++		Thread t = new Thread(r, "AgentCraft-Desk-capture");
++		t.setDaemon(true);
++		return t;
++	});
++	private final ByteArrayOutputStream early = new ByteArrayOutputStream();
++	private final AtomicLong backlog = new AtomicLong();
++	private final Object sendLock = new Object();
++	private CompletableFuture<?> sendChain = CompletableFuture.completedFuture(null);
++
++	private Phase phase = Phase.CONNECTING;
++	private boolean ready;
++	private int segmentBytes;
++	private int queuedCommits;
++	private int receivedCommits;
++	private boolean micDrained;
++	private @Nullable WebSocket ws;
++	private @Nullable PcmSource source;
++	private volatile boolean micClosed;
++
++	public CaptureSession(URI relay, String captureId, String origin, Supplier<PcmSource> mic, Executor callbacks, HttpClient http, Timing timing,
++		Listener listener) {
++		this.uri = DeskProtocol.withQuery(relay, "capture_id=" + captureId + "&commit_strategy=manual");
++		this.origin = origin;
++		this.mic = mic;
++		this.callbacks = callbacks;
++		this.http = http;
++		this.timing = timing;
++		this.listener = listener;
++	}
++
++	public URI uri() {
++		return uri;
++	}
++
++	public synchronized String preview() {
++		return draft.preview();
++	}
++
++	public void start() {
++		try {
++			sched.schedule(() -> {
++				synchronized (this) {
++					if (!ready) {
++						abort("Speech connection timed out");
++					}
++				}
++			}, timing.connectTimeoutMs(), TimeUnit.MILLISECONDS);
++		} catch (RejectedExecutionException e) {
++			return; // cancelled before it started
++		}
++		PcmSource s;
++		try {
++			s = mic.get();
++		} catch (RuntimeException e) {
++			abort("Microphone unavailable: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
++			return;
++		}
++		synchronized (this) {
++			if (phase != Phase.CONNECTING) {
++				s.close();
++				abort("Released before the microphone opened");
++				return;
++			}
++			source = s;
++		}
++		Thread reader = new Thread(() -> readMic(s), "AgentCraft-Desk-mic");
++		reader.setDaemon(true);
++		reader.start();
++		try {
++			http.newWebSocketBuilder()
++				.header("Origin", origin)
++				.connectTimeout(Duration.ofSeconds(5))
++				.buildAsync(uri, new Socket())
++				.whenComplete((socket, err) -> {
++					synchronized (this) {
++						if (err != null) {
++							abort("Speech relay unavailable");
++						} else if (phase == Phase.DONE) {
++							socket.abort();
++						} else {
++							ws = socket;
++						}
++					}
++				});
++		} catch (RuntimeException e) {
++			abort("Speech relay unavailable");
++		}
++	}
++
++	private void readMic(PcmSource s) {
++		byte[] buf = new byte[CHUNK_BYTES];
++		try {
++			while (!micClosed) {
++				int n = 0;
++				boolean ended = false;
++				while (n < buf.length && !micClosed) {
++					int r = s.read(buf, n, buf.length - n);
++					if (r <= 0) {
++						ended = true;
++						break;
++					}
++					n += r;
++				}
++				if (n > 0) {
++					onPcm(Arrays.copyOf(buf, n));
++				}
++				if (ended) {
++					synchronized (this) {
++						if (phase == Phase.RELEASED) {
++							micDrained = true;
++							closeMic();
++							commitFinal();
++						} else if (phase != Phase.DONE) {
++							abort("Microphone stopped");
++						}
++					}
++					return;
++				}
++			}
++		} catch (IOException | RuntimeException e) {
++			synchronized (this) {
++				if (!micClosed) {
++					abort("Microphone failed");
++				}
++			}
++		}
++	}
++
++	private synchronized void onPcm(byte[] pcm) {
++		if (phase == Phase.DONE || micDrained) {
++			return;
++		}
++		if (!ready) {
++			early.writeBytes(pcm);
++			if (early.size() > MAX_BUFFER_BYTES) {
++				abort("Speech connection too slow");
++			}
++			return;
++		}
++		sendAudio(pcm);
++	}
++
++	public synchronized void release() {
++		if (phase != Phase.CONNECTING && phase != Phase.LISTENING) {
++			return;
++		}
++		phase = Phase.RELEASED;
++		try {
++			if (source != null) {
++				source.stop();
++			}
++		} catch (RuntimeException e) {
++			abort("Microphone failed to stop");
++			return;
++		}
++		sched.schedule(this::deadline, timing.finishTimeoutMs() + (ready ? 0 : timing.connectTimeoutMs()), TimeUnit.MILLISECONDS);
++	}
++
++	public synchronized void cancel(String reason) {
++		abort(reason);
++	}
++
++	public synchronized boolean done() {
++		return phase == Phase.DONE;
++	}
++
++	private synchronized void handle(String text) {
++		if (phase == Phase.DONE) {
++			return;
++		}
++		JsonObject m;
++		try {
++			m = JsonParser.parseString(text).getAsJsonObject();
++		} catch (RuntimeException e) {
++			abort("Speech relay sent invalid data");
++			return;
++		}
++		String type = String.valueOf(DeskProtocol.str(m, "message_type"));
++		switch (type) {
++			case "session_started" -> {
++				if (ready) {
++					return;
++				}
++				ready = true;
++				if (phase == Phase.CONNECTING) {
++					phase = Phase.LISTENING;
++				}
++				byte[] buffered = early.toByteArray();
++				early.reset();
++				for (int i = 0; i < buffered.length; i += CHUNK_BYTES) {
++					sendAudio(Arrays.copyOfRange(buffered, i, Math.min(buffered.length, i + CHUNK_BYTES)));
++				}
++				post(listener::onReady);
++				commitFinal();
++			}
++			case "partial_transcript" -> {
++				draft.partial(DeskProtocol.str(m, "text"));
++				String p = draft.preview();
++				post(() -> listener.onWords(p));
++			}
++			case "committed_transcript" -> {
++				if (receivedCommits == queuedCommits) {
++					abort("Speech relay committed an unexpected segment");
++					return;
++				}
++				receivedCommits++;
++				draft.committed(DeskProtocol.str(m, "text"));
++				String p = draft.preview();
++				post(() -> listener.onWords(p));
++				maybeFinish();
++			}
++			case "error" -> abort("Speech recognition failed");
++			default -> {
++			}
++		}
++	}
++
++	private void commitFinal() {
++		if (phase != Phase.RELEASED || !ready || !micDrained) {
++			return;
++		}
++		if (segmentBytes > 0) {
++			queuedCommits++;
++			segmentBytes = 0;
++			sendFrame(new byte[0], true);
++		}
++		maybeFinish();
++	}
++
++	private synchronized void maybeFinish() {
++		if (phase != Phase.RELEASED || !ready || !micDrained || segmentBytes != 0 || receivedCommits != queuedCommits) {
++			return;
++		}
++		if (draft.dropped()) {
++			abort("Some words were not recognized");
++			return;
++		}
++		String text = draft.finalText();
++		if (text != null) {
++			finish(text);
++		} else if (draft.isEmpty()) {
++			abort("No words were recognized");
++		}
++	}
++
++	private synchronized void deadline() {
++		if (phase == Phase.RELEASED) {
++			abort(ready ? "Recognition did not finish" : "Speech connection timed out");
++		}
++	}
++
++	private void finish(String text) {
++		if (phase == Phase.DONE) {
++			return;
++		}
++		phase = Phase.DONE;
++		closeAll();
++		post(() -> listener.onFinished(text));
++	}
++
++	private void abort(String reason) {
++		if (phase == Phase.DONE) {
++			return;
++		}
++		phase = Phase.DONE;
++		closeAll();
++		String recognized = draft.preview();
++		post(() -> listener.onAborted(reason, recognized));
++	}
++
++	private void closeMic() {
++		micClosed = true;
++		PcmSource s = source;
++		source = null;
++		if (s != null) {
++			try {
++				s.close();
++			} catch (RuntimeException ignored) {
++				// already closed
++			}
++		}
++	}
++
++	private void closeAll() {
++		closeMic();
++		WebSocket s = ws;
++		ws = null;
++		if (s != null) {
++			s.abort();
++		}
++		sched.shutdownNow();
++	}
++
++	private void post(Runnable r) {
++		try {
++			callbacks.execute(r);
++		} catch (RuntimeException ignored) {
++			// the client is shutting down
++		}
++	}
++
++	private void sendAudio(byte[] pcm) {
++		int limit = timing.commitAudioMs() * RATE * 2 / 1000;
++		for (int offset = 0; offset < pcm.length && phase != Phase.DONE;) {
++			int count = Math.min(pcm.length - offset, limit - segmentBytes);
++			segmentBytes += count;
++			boolean commit = segmentBytes == limit;
++			if (commit) {
++				queuedCommits++;
++				segmentBytes = 0;
++			}
++			sendFrame(Arrays.copyOfRange(pcm, offset, offset + count), commit);
++			offset += count;
++		}
++	}
++
++	private void sendFrame(byte[] pcm, boolean commit) {
++		WebSocket s = ws;
++		if (s == null) {
++			abort("Speech connection is not open");
++			return;
++		}
++		JsonObject m = new JsonObject();
++		m.addProperty("message_type", "input_audio_chunk");
++		m.addProperty("audio_base_64", Base64.getEncoder().encodeToString(pcm));
++		m.addProperty("commit", commit);
++		String frame = m.toString();
++		if (backlog.addAndGet(frame.length()) > MAX_BACKLOG_BYTES) {
++			abort("Audio connection is too slow");
++			return;
++		}
++		synchronized (sendLock) {
++			CompletableFuture<?> next = sendChain.handle((v, e) -> null).thenCompose(v -> s.sendText(frame, true));
++			sendChain = next.handle((v, e) -> {
++				backlog.addAndGet(-frame.length());
++				if (e != null) {
++					synchronized (CaptureSession.this) {
++						abort("Speech connection failed");
++					}
++				}
++				return null;
++			});
++		}
++	}
++
++	private final class Socket implements WebSocket.Listener {
++		private final StringBuilder buf = new StringBuilder();
++
++		@Override
++		public void onOpen(WebSocket webSocket) {
++			synchronized (CaptureSession.this) {
++				if (ws == null && phase != Phase.DONE) {
++					ws = webSocket;
++				}
++			}
++			webSocket.request(1);
++		}
++
++		@Override
++		public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
++			buf.append(data);
++			if (last) {
++				String text = buf.toString();
++				buf.setLength(0);
++				handle(text);
++			}
++			webSocket.request(1);
++			return null;
++		}
++
++		@Override
++		public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
++			webSocket.request(1);
++			return null;
++		}
++
++		@Override
++		public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
++			synchronized (CaptureSession.this) {
++				abort("Speech connection closed");
++			}
++			return null;
++		}
++
++		@Override
++		public void onError(WebSocket webSocket, Throwable error) {
++			synchronized (CaptureSession.this) {
++				abort("Speech connection failed");
++			}
++		}
++	}
++}
+diff --git a/mod/src/client/java/dev/agentcraft/client/desk/DeskFeature.java b/mod/src/client/java/dev/agentcraft/client/desk/DeskFeature.java
+new file mode 100644
+index 0000000..2c057db
+--- /dev/null
++++ b/mod/src/client/java/dev/agentcraft/client/desk/DeskFeature.java
+@@ -0,0 +1,22 @@
++package dev.agentcraft.client.desk;
++
++import dev.agentcraft.client.dev.DevBridge;
++import dev.agentcraft.client.hud.Keys;
++import dev.agentcraft.client.ui.Guard;
++import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
++import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
++
++public final class DeskFeature {
++	private DeskFeature() {
++	}
++
++	public static void init() {
++		Keys.ensureRegistered();
++		DevBridge.addStateContributor((mc, state) -> {
++			var target = DeskVoice.get().currentSession() == null ? null : DeskVoice.gaze(mc);
++			state.addProperty("deskGazeAgentId", target == null ? null : target.agentId());
++		});
++		ClientTickEvents.END_CLIENT_TICK.register(mc -> Guard.run("desk.voice", () -> DeskVoice.get().tick(mc)));
++		ClientLifecycleEvents.CLIENT_STOPPING.register(mc -> DeskVoice.get().shutdown());
++	}
++}
+diff --git a/mod/src/client/java/dev/agentcraft/client/desk/DeskPool.java b/mod/src/client/java/dev/agentcraft/client/desk/DeskPool.java
+new file mode 100644
+index 0000000..a5fd40f
+--- /dev/null
++++ b/mod/src/client/java/dev/agentcraft/client/desk/DeskPool.java
+@@ -0,0 +1,76 @@
++package dev.agentcraft.client.desk;
++
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import org.jspecify.annotations.Nullable;
++
++public final class DeskPool {
++	public static final String OVERFLOW = "~";
++
++	private final Map<String, String> reserved = new HashMap<>();
++
++	public Map<String, String> assign(List<String> agents, List<String> slots) {
++		reserved.keySet().retainAll(new HashSet<>(agents));
++		Set<String> slotSet = new HashSet<>(slots);
++		Map<String, String> out = new LinkedHashMap<>();
++		Set<String> taken = new HashSet<>();
++		for (String id : agents) {
++			String prev = reserved.get(id);
++			if (prev != null && slotSet.contains(prev) && taken.add(prev)) {
++				out.put(id, prev);
++			}
++		}
++		int overflow = 0;
++		for (String id : agents) {
++			if (out.containsKey(id)) {
++				continue;
++			}
++			String pick = null;
++			for (String s : slots) {
++				if (!taken.contains(s)) {
++					pick = s;
++					break;
++				}
++			}
++			if (pick == null) {
++				do {
++					pick = OVERFLOW + ++overflow;
++				} while (taken.contains(pick));
++			}
++			taken.add(pick);
++			out.put(id, pick);
++		}
++		reserved.clear();
++		reserved.putAll(out);
++		Map<String, String> ordered = new LinkedHashMap<>();
++		for (String id : agents) {
++			ordered.put(id, out.get(id));
++		}
++		return ordered;
++	}
++
++	public @Nullable String slotOf(String agentId) {
++		return reserved.get(agentId);
++	}
++
++	public @Nullable String occupant(String slot) {
++		for (var e : reserved.entrySet()) {
++			if (e.getValue().equals(slot)) {
++				return e.getKey();
++			}
++		}
++		return null;
++	}
++
++	public static int overflowIndex(String slot) {
++		return slot.startsWith(OVERFLOW) ? Integer.parseInt(slot.substring(OVERFLOW.length())) : 0;
++	}
++
++	public void clear() {
++		reserved.clear();
++	}
++}
+diff --git a/mod/src/client/java/dev/agentcraft/client/desk/DeskProtocol.java b/mod/src/client/java/dev/agentcraft/client/desk/DeskProtocol.java
+new file mode 100644
+index 0000000..7063417
+--- /dev/null
++++ b/mod/src/client/java/dev/agentcraft/client/desk/DeskProtocol.java
+@@ -0,0 +1,188 @@
++package dev.agentcraft.client.desk;
++
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import java.net.URI;
++import java.util.Collections;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.Set;
++import org.jspecify.annotations.Nullable;
++
++public final class DeskProtocol {
++	public static final Set<String> ALLOWED = Set.of("desk.send", "desk.reply", "desk.heard", "desk.cancel", "ping");
++	public static final String UNAVAILABLE = "Not available for existing Desk conversations";
++
++	public record Config(String sessionId, URI voiceUrl, String origin, boolean voiceConfigured) {
++	}
++
++	public record Session(String agentId, String state, @Nullable String replyId, @Nullable String turnId, boolean needsInput, boolean unread,
++		@Nullable String replyRequestId) {
++	}
++
++	public enum Delivery {
++		SUBMITTED, NOT_ATTEMPTED, UNCERTAIN
++	}
++
++	public record Outcome(Delivery delivery, String text) {
++	}
++
++	private DeskProtocol() {
++	}
++
++	public static boolean allowed(String type) {
++		return ALLOWED.contains(type);
++	}
++
++	public static @Nullable Config config(JsonObject snapshot) {
++		JsonObject d = obj(snapshot, "desk");
++		if (d == null || !bool(d, "enabled")) {
++			return null;
++		}
++		String sessionId = str(d, "sessionId");
++		String voiceUrl = str(d, "voiceUrl");
++		String origin = str(d, "origin");
++		if (sessionId == null || sessionId.isBlank() || voiceUrl == null || origin == null) {
++			return null;
++		}
++		URI uri;
++		try {
++			uri = URI.create(voiceUrl);
++		} catch (IllegalArgumentException e) {
++			return null;
++		}
++		if (!"ws".equals(uri.getScheme()) || !loopback(uri.getHost()) || uri.getRawQuery() != null || !loopbackOrigin(origin)) {
++			return null;
++		}
++		return new Config(sessionId, uri, origin, bool(d, "voiceConfigured"));
++	}
++
++	// Desk controls stay restricted even when the voice configuration is unusable.
++	public static boolean enabled(JsonObject snapshot) {
++		JsonObject d = obj(snapshot, "desk");
++		return d != null && bool(d, "enabled");
++	}
++
++	public static Map<String, Session> sessions(JsonObject snapshot) {
++		Map<String, Session> out = new LinkedHashMap<>();
++		if (!(snapshot.get("deskSessions") instanceof com.google.gson.JsonArray arr)) {
++			return out;
++		}
++		for (JsonElement e : arr) {
++			if (!(e instanceof JsonObject o)) {
++				continue;
++			}
++			String id = str(o, "agentId");
++			if (id == null) {
++				continue;
++			}
++			out.put(id, new Session(id, String.valueOf(str(o, "state")), str(o, "replyId"), str(o, "turnId"), bool(o, "needsInput"), bool(o, "unread"),
++				str(o, "replyRequestId")));
++		}
++		return Collections.unmodifiableMap(out);
++	}
++
++	static boolean loopback(@Nullable String host) {
++		return host != null && (host.equals("127.0.0.1") || host.equals("localhost") || host.equals("[::1]") || host.equals("::1"));
++	}
++
++	static boolean loopbackOrigin(String origin) {
++		try {
++			URI o = URI.create(origin);
++			return ("http".equals(o.getScheme()) || "https".equals(o.getScheme())) && loopback(o.getHost())
++				&& (o.getRawPath() == null || o.getRawPath().isEmpty()) && o.getRawQuery() == null;
++		} catch (IllegalArgumentException e) {
++			return false;
++		}
++	}
++
++	public static URI withQuery(URI base, String query) {
++		String path = base.getRawPath() == null || base.getRawPath().isEmpty() ? "/" : base.getRawPath();
++		return URI.create(base.getScheme() + "://" + base.getRawAuthority() + path + "?" + query);
++	}
++
++	public static JsonObject send(String sessionId, String agentId, String requestId, String source, String text) {
++		JsonObject m = base("desk.send", sessionId, agentId);
++		m.addProperty("requestId", requestId);
++		m.addProperty("source", source);
++		m.addProperty("text", text);
++		return m;
++	}
++
++	public static JsonObject reply(String sessionId, String agentId, String mode, @Nullable String replyId) {
++		JsonObject m = base("desk.reply", sessionId, agentId);
++		m.addProperty("mode", mode);
++		if (replyId != null) {
++			m.addProperty("replyId", replyId);
++		}
++		return m;
++	}
++
++	public static JsonObject cancel(String sessionId) {
++		JsonObject m = new JsonObject();
++		m.addProperty("v", 1);
++		m.addProperty("type", "desk.cancel");
++		m.addProperty("sessionId", sessionId);
++		return m;
++	}
++
++	public static boolean followUpReady(@Nullable Session s, String requestId) {
++		return s != null && s.unread() && s.replyId() != null && requestId.equals(s.replyRequestId());
++	}
++
++	public static JsonObject heard(String sessionId, String agentId, String playbackId, String replyId) {
++		JsonObject m = base("desk.heard", sessionId, agentId);
++		m.addProperty("playbackId", playbackId);
++		m.addProperty("replyId", replyId);
++		return m;
++	}
++
++	private static JsonObject base(String type, String sessionId, String agentId) {
++		JsonObject m = new JsonObject();
++		m.addProperty("v", 1);
++		m.addProperty("type", type);
++		m.addProperty("sessionId", sessionId);
++		m.addProperty("agentId", agentId);
++		return m;
++	}
++
++	public static Outcome sendOutcome(@Nullable Boolean ok, @Nullable JsonObject result, @Nullable String error, @Nullable Throwable failure) {
++		// Missing acknowledgement cannot prove that delivery did not happen.
++		if (failure != null || ok == null) {
++			return new Outcome(Delivery.UNCERTAIN, "Delivery is uncertain (" + (failure != null ? describe(failure) : "no answer")
++				+ "). It will not be retried.");
++		}
++		String delivery = result == null ? null : str(result, "delivery");
++		String receipt = result == null ? null : str(result, "text");
++		if (ok && "submitted".equals(delivery)) {
++			return new Outcome(Delivery.SUBMITTED, receipt != null ? receipt : "Input submitted.");
++		}
++		if ("not_attempted".equals(delivery)) {
++			return new Outcome(Delivery.NOT_ATTEMPTED, receipt != null ? receipt : "Nothing was submitted.");
++		}
++		String why = receipt != null ? receipt : error != null ? error : "no receipt";
++		return new Outcome(Delivery.UNCERTAIN, "Not confirmed: " + why + (why.contains("not be retried") ? "" : " It will not be retried."));
++	}
++
++	private static String describe(Throwable t) {
++		Throwable c = t;
++		while (c.getCause() != null && (c instanceof java.util.concurrent.CompletionException || c instanceof java.util.concurrent.ExecutionException)) {
++			c = c.getCause();
++		}
++		return c.getMessage() != null ? c.getMessage() : c.getClass().getSimpleName();
++	}
++
++	static @Nullable JsonObject obj(JsonObject o, String k) {
++		return o.get(k) instanceof JsonObject j ? j : null;
++	}
++
++	static @Nullable String str(JsonObject o, String k) {
++		JsonElement e = o.get(k);
++		return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isString() ? e.getAsString() : null;
++	}
++
++	static boolean bool(JsonObject o, String k) {
++		JsonElement e = o.get(k);
++		return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isBoolean() && e.getAsBoolean();
++	}
++}
+diff --git a/mod/src/client/java/dev/agentcraft/client/desk/DeskVoice.java b/mod/src/client/java/dev/agentcraft/client/desk/DeskVoice.java
+new file mode 100644
+index 0000000..4cece00
+--- /dev/null
++++ b/mod/src/client/java/dev/agentcraft/client/desk/DeskVoice.java
+@@ -0,0 +1,464 @@
++package dev.agentcraft.client.desk;
++
++import com.google.gson.JsonObject;
++import dev.agentcraft.AgentCraft;
++import dev.agentcraft.client.agents.AgentManager;
++import dev.agentcraft.client.agents.ClientAgentEntity;
++import dev.agentcraft.client.foreman.Foreman;
++import dev.agentcraft.client.foreman.ForemanState;
++import dev.agentcraft.client.foreman.Protocol;
++import dev.agentcraft.client.hud.Keys;
++import java.net.http.HttpClient;
++import java.time.Duration;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.UUID;
++import java.util.concurrent.Executors;
++import java.util.function.Consumer;
++import net.minecraft.ChatFormatting;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.player.LocalPlayer;
++import net.minecraft.network.chat.Component;
++import net.minecraft.world.phys.Vec3;
++import org.jspecify.annotations.Nullable;
++
++public final class DeskVoice {
++	private static final DeskVoice INSTANCE = new DeskVoice();
++	private static final double GAZE_RANGE = 48;
++	private static final double GAZE_SLACK_DEG = 4;
++
++	public record Reply(String original, String replyId, @Nullable String turnId, long fetchedAt) {
++	}
++
++	private final HttpClient http = HttpClient.newBuilder()
++		.executor(Executors.newCachedThreadPool(r -> {
++			Thread t = new Thread(r, "AgentCraft-Desk-io");
++			t.setDaemon(true);
++			return t;
++		}))
++		.connectTimeout(Duration.ofSeconds(5))
++		.build();
++	private final Map<String, Reply> replies = new HashMap<>();
++	// Only the reply correlated to our submitted request may auto-play.
++	private final Map<String, String> followUps = new HashMap<>();
++
++	private @Nullable CaptureSession capture;
++	private @Nullable String captureAgent;
++	private @Nullable String captureName;
++	private int captureGen;
++	private String capturePreview = "";
++	private boolean captureReady;
++	private boolean talkWasDown;
++
++	private @Nullable SpeechPlayback playback;
++	private @Nullable String playbackAgent;
++	private int playbackGen;
++
++	private @Nullable String sessionId;
++	private boolean connected;
++	private long overlayTick;
++
++	private DeskVoice() {
++	}
++
++	public static DeskVoice get() {
++		return INSTANCE;
++	}
++
++	public @Nullable Reply reply(String agentId) {
++		return replies.get(agentId);
++	}
++
++	public boolean playing(String agentId) {
++		return playback != null && agentId.equals(playbackAgent);
++	}
++
++	public boolean capturing() {
++		return capture != null;
++	}
++
++	void tick(Minecraft mc) {
++		ForemanState st = Foreman.state();
++		DeskProtocol.Config cfg = st == null ? null : st.desk();
++		String sid = cfg == null ? null : cfg.sessionId();
++		if (!java.util.Objects.equals(sid, sessionId)) {
++			if (sessionId != null) {
++				resetAll(sid == null ? "Left Jev Desk" : "The Desk connection changed");
++			}
++			sessionId = sid;
++		}
++		boolean nowConnected = Foreman.connected();
++		if (!nowConnected && (connected || playbackAgent != null || !followUps.isEmpty())) {
++			followUps.clear();
++			stopAudio(false); // the bridge retired the playback token with the connection
++		}
++		connected = nowConnected;
++		boolean talkDown = Keys.talk != null && Keys.talk.isDown() && mc.gui.screen() == null;
++		if (talkDown && !talkWasDown) {
++			beginCapture(mc);
++		} else if (!talkDown && talkWasDown && capture != null) {
++			if (mc.gui.screen() != null) {
++				cancelCapture("A screen opened while talking");
++			} else {
++				capture.release();
++				overlay(mc, Component.literal("Finishing… " + captureName).withStyle(ChatFormatting.GRAY));
++			}
++		}
++		talkWasDown = talkDown;
++		if (mc.gui.screen() == null) {
++			while (Keys.readReply != null && Keys.readReply.consumeClick()) {
++				ClientAgentEntity target = gaze(mc);
++				if (target == null) {
++					overlay(mc, Component.literal("Look at a character to hear its reply").withStyle(ChatFormatting.GRAY));
++				} else {
++					readAloud(target.agentId());
++				}
++			}
++			while (Keys.stopAudio != null && Keys.stopAudio.consumeClick()) {
++				stopAudio(true);
++			}
++		}
++		checkFollowUps(st);
++		if (capture != null && ++overlayTick % 5 == 0) {
++			String words = capturePreview.isEmpty() ? "" : " · \"" + clip(capturePreview, 80) + "\"";
++			overlay(mc, Component.literal((captureReady ? "● Talking to " : "○ Connecting… ") + captureName + " · release V to send" + words)
++				.withStyle(ChatFormatting.RED));
++		}
++	}
++
++	private void beginCapture(Minecraft mc) {
++		ForemanState st = Foreman.state();
++		DeskProtocol.Config cfg = st == null ? null : st.desk();
++		if (cfg == null) {
++			overlay(mc, Component.literal("Not connected to Jev Desk").withStyle(ChatFormatting.GRAY));
++			return;
++		}
++		if (!cfg.voiceConfigured()) {
++			notice(null, "Voice is not configured in Jev Desk. Right-click a character to type instead.", true);
++			return;
++		}
++		ClientAgentEntity target = gaze(mc);
++		if (target == null) {
++			overlay(mc, Component.literal("Look at a character, then hold V to talk").withStyle(ChatFormatting.GRAY));
++			return;
++		}
++		cancelCapture(null);
++		stopAudio(false);
++		followUps.clear();
++		String agentId = target.agentId();
++		String sid = cfg.sessionId();
++		int gen = ++captureGen;
++		captureAgent = agentId;
++		captureName = target.view().name;
++		capturePreview = "";
++		captureReady = false;
++		CaptureSession c = new CaptureSession(cfg.voiceUrl(), UUID.randomUUID().toString(), cfg.origin(), JavaSound::microphone, mc::execute, http,
++			CaptureSession.Timing.DEFAULT, new CaptureSession.Listener() {
++				@Override
++				public void onReady() {
++					if (gen == captureGen) {
++						captureReady = true;
++					}
++				}
++
++				@Override
++				public void onWords(String preview) {
++					if (gen == captureGen) {
++						capturePreview = preview;
++					}
++				}
++
++				@Override
++				public void onFinished(String text) {
++					if (gen != captureGen) {
++						return;
++					}
++					endCapture();
++					deliver(agentId, sid, text, "voice", o -> {
++					});
++				}
++
++				@Override
++				public void onAborted(String reason, String recognized) {
++					if (gen != captureGen) {
++						return;
++					}
++					endCapture();
++					notice(agentId, "Not sent: " + reason + "." + (recognized.isBlank() ? "" : " Heard: \"" + recognized + "\""), true);
++				}
++			});
++		capture = c;
++		// opening the capture line can take a moment: keep it off the render thread
++		Thread.ofPlatform().daemon().name("AgentCraft-Desk-capture-start").start(c::start);
++	}
++
++	private void endCapture() {
++		capture = null;
++		captureAgent = null;
++		capturePreview = "";
++		Minecraft mc = Minecraft.getInstance();
++		overlay(mc, Component.empty());
++	}
++
++	private void cancelCapture(@Nullable String reason) {
++		CaptureSession c = capture;
++		if (c == null) {
++			return;
++		}
++		String agent = captureAgent;
++		captureGen++;
++		endCapture();
++		c.cancel(reason != null ? reason : "cancelled");
++		if (reason != null) {
++			notice(agent, "Not sent: " + reason + ".", true);
++		}
++	}
++
++	public void deliver(String agentId, String capturedSession, String text, String source, Consumer<DeskProtocol.Outcome> done) {
++		ForemanState st = Foreman.state();
++		DeskProtocol.Config cfg = st == null ? null : st.desk();
++		DeskProtocol.Outcome refused = null;
++		if (cfg == null || !cfg.sessionId().equals(capturedSession)) {
++			refused = new DeskProtocol.Outcome(DeskProtocol.Delivery.NOT_ATTEMPTED, "The Desk connection changed. Nothing was sent.");
++		} else if (st.agent(agentId) == null) {
++			refused = new DeskProtocol.Outcome(DeskProtocol.Delivery.NOT_ATTEMPTED, "That character is no longer attached to a conversation. Nothing was sent.");
++		} else if (!Foreman.connected()) {
++			refused = new DeskProtocol.Outcome(DeskProtocol.Delivery.NOT_ATTEMPTED, "Jev Desk is offline. Nothing was sent.");
++		}
++		if (refused != null) {
++			report(agentId, text, refused);
++			done.accept(refused);
++			return;
++		}
++		String requestId = UUID.randomUUID().toString();
++		int audioGen = playbackGen;
++		var linkStatus = Foreman.link().status();
++		JsonObject msg = DeskProtocol.send(capturedSession, agentId, requestId, source, text);
++		Foreman.link().send(msg).whenComplete((Protocol.Ack ack, Throwable err) -> {
++			DeskProtocol.Outcome o = DeskProtocol.sendOutcome(ack == null ? null : ack.ok(), ack == null ? null : ack.result(),
++				ack == null ? null : ack.error(), err);
++			if (o.delivery() == DeskProtocol.Delivery.SUBMITTED && source.equals("voice") && capturedSession.equals(sessionId)
++				&& audioGen == playbackGen && linkStatus == Foreman.link().status() && Foreman.connected()) {
++				followUps.put(agentId, requestId);
++			}
++			report(agentId, text, o);
++			done.accept(o);
++		});
++	}
++
++	public @Nullable String currentSession() {
++		ForemanState st = Foreman.state();
++		DeskProtocol.Config cfg = st == null ? null : st.desk();
++		return cfg == null ? null : cfg.sessionId();
++	}
++
++	private void report(String agentId, String text, DeskProtocol.Outcome o) {
++		boolean ok = o.delivery() == DeskProtocol.Delivery.SUBMITTED;
++		String head = switch (o.delivery()) {
++			case SUBMITTED -> "Sent";
++			case NOT_ATTEMPTED -> "Not sent";
++			case UNCERTAIN -> "Delivery uncertain";
++		};
++		notice(agentId, head + ": \"" + clip(text, 160) + "\" · " + o.text(), !ok);
++	}
++
++	public void readAloud(String agentId) {
++		readAloud(agentId, null);
++	}
++
++	private void readAloud(String agentId, @Nullable String exactReply) {
++		ForemanState st = Foreman.state();
++		DeskProtocol.Config cfg = st == null ? null : st.desk();
++		if (cfg == null || !Foreman.connected()) {
++			notice(agentId, "Not connected to Jev Desk.", true);
++			return;
++		}
++		followUps.remove(agentId);
++		stopAudio(false);
++		int gen = playbackGen;
++		String sid = cfg.sessionId();
++		playbackAgent = agentId;
++		var linkStatus = Foreman.link().status();
++		Foreman.link().send(DeskProtocol.reply(sid, agentId, "original", exactReply)).whenComplete((Protocol.Ack ack, Throwable err) -> {
++			if (gen != playbackGen || !sid.equals(sessionId) || linkStatus != Foreman.link().status() || !Foreman.connected()) {
++				return;
++			}
++			JsonObject r = ack == null ? null : ack.result();
++			String original = r == null ? null : DeskProtocol.str(r, "original");
++			String speech = r == null ? null : DeskProtocol.str(r, "text");
++			String replyId = r == null ? null : DeskProtocol.str(r, "replyId");
++			String playbackId = r == null ? null : DeskProtocol.str(r, "playbackId");
++			if (err != null || ack == null || !ack.ok() || original == null || speech == null || replyId == null || playbackId == null
++				|| !agentId.equals(DeskProtocol.str(r, "agentId")) || exactReply != null && !exactReply.equals(replyId)) {
++				playbackAgent = null;
++				notice(agentId, "No reply to read: " + (err != null ? err.getMessage() : ack != null && ack.error() != null ? ack.error() : "invalid answer"),
++					true);
++				return;
++			}
++			replies.put(agentId, new Reply(original, replyId, DeskProtocol.str(r, "turnId"), System.currentTimeMillis()));
++			notice(agentId, "Reply: " + clip(original, 240) + (original.length() > 240 ? " (full text: right-click)" : ""), false);
++			DeskProtocol.Config now = Foreman.state().desk();
++			if (now == null || !now.voiceConfigured()) {
++				playbackAgent = null;
++				notice(agentId, "Voice is not configured in Jev Desk; the reply is shown, not spoken.", true);
++				return;
++			}
++			speak(gen, sid, agentId, speech, replyId, playbackId, now);
++		});
++	}
++
++	private void speak(int gen, String sid, String agentId, String speech, String replyId, String playbackId, DeskProtocol.Config cfg) {
++		Minecraft mc = Minecraft.getInstance();
++		SpeechPlayback p = new SpeechPlayback(cfg.voiceUrl(), "current", cfg.origin(), speech, JavaSound::speaker, mc::execute, http,
++			new SpeechPlayback.Listener() {
++				@Override
++				public void onStarted() {
++					if (gen == playbackGen) {
++						overlay(mc, Component.literal("♪ " + name(agentId) + " · B to stop").withStyle(ChatFormatting.AQUA));
++					}
++				}
++
++				@Override
++				public void onFinished() {
++					if (gen != playbackGen) {
++						return;
++					}
++					playback = null;
++					playbackAgent = null;
++					if (!sid.equals(sessionId) || !Foreman.connected()) {
++						return;
++					}
++					Foreman.link().send(DeskProtocol.heard(sid, agentId, playbackId, replyId)).whenComplete((ack, err) -> {
++						if (err != null || ack == null || !ack.ok()) {
++							AgentCraft.LOGGER.info("Desk did not mark the reply heard: {}", err != null ? err.getMessage() : ack == null ? "no ack" : ack.error());
++						}
++					});
++				}
++
++				@Override
++				public void onFailed(String reason) {
++					if (gen != playbackGen) {
++						return;
++					}
++					playback = null;
++					playbackAgent = null;
++					notice(agentId, "Readback stopped: " + reason + ". The original reply is kept.", true);
++				}
++			});
++		playback = p;
++		Thread.ofPlatform().daemon().name("AgentCraft-Desk-speech-start").start(p::start);
++	}
++
++	public void stopAudio(boolean byUser) {
++		playbackGen++;
++		SpeechPlayback p = playback;
++		boolean hadAudio = playbackAgent != null || p != null;
++		playback = null;
++		playbackAgent = null;
++		if (p != null) {
++			p.cancel();
++		}
++		if (hadAudio) {
++			String sid = sessionId;
++			if (sid != null && Foreman.connected()) {
++				Foreman.link().send(DeskProtocol.cancel(sid)).exceptionally(t -> null);
++			}
++			if (byUser) {
++				overlay(Minecraft.getInstance(), Component.literal("Reply audio stopped").withStyle(ChatFormatting.GRAY));
++			}
++		}
++		if (byUser) {
++			followUps.clear();
++		}
++	}
++
++	private void checkFollowUps(@Nullable ForemanState st) {
++		if (followUps.isEmpty() || st == null) {
++			return;
++		}
++		for (var it = followUps.entrySet().iterator(); it.hasNext();) {
++			var e = it.next();
++			DeskProtocol.Session s = st.deskSessions().get(e.getKey());
++			if (s == null) {
++				it.remove();
++			} else if (DeskProtocol.followUpReady(s, e.getValue()) && capture == null) {
++				it.remove();
++				readAloud(e.getKey(), s.replyId());
++				return; // readAloud changed the map
++			}
++		}
++	}
++
++	public void shutdown() {
++		CaptureSession c = capture;
++		captureGen++;
++		capture = null;
++		if (c != null) {
++			c.cancel("game closing");
++		}
++		stopAudio(false);
++	}
++
++	private void resetAll(String reason) {
++		cancelCapture(capture != null ? reason : null);
++		stopAudio(false);
++		followUps.clear();
++	}
++
++	public static @Nullable ClientAgentEntity gaze(Minecraft mc) {
++		if (mc.crosshairPickEntity instanceof ClientAgentEntity a && !a.isRemoved()) {
++			return a;
++		}
++		LocalPlayer p = mc.player;
++		if (p == null) {
++			return null;
++		}
++		Vec3 eye = p.getEyePosition(1f);
++		Vec3 look = p.getViewVector(1f);
++		ClientAgentEntity best = null;
++		double bestScore = Math.toRadians(GAZE_SLACK_DEG);
++		for (ClientAgentEntity e : AgentManager.get().entities().values()) {
++			if (e.isRemoved()) {
++				continue;
++			}
++			Vec3 d = e.getBoundingBox().getCenter().subtract(eye);
++			double dist = d.length();
++			if (dist < 0.1 || dist > GAZE_RANGE) {
++				continue;
++			}
++			double angle = Math.acos(Math.max(-1, Math.min(1, d.dot(look) / dist)));
++			double score = angle - Math.atan2(0.45, dist);
++			if (score < bestScore && p.hasLineOfSight(e)) {
++				bestScore = score;
++				best = e;
++			}
++		}
++		return best;
++	}
++
++	private static String name(@Nullable String agentId) {
++		ForemanState st = Foreman.state();
++		Protocol.Agent a = agentId == null || st == null ? null : st.agent(agentId);
++		return a != null ? a.name() : "Jev Desk";
++	}
++
++	private static void notice(@Nullable String agentId, String text, boolean problem) {
++		LocalPlayer p = Minecraft.getInstance().player;
++		if (p == null) {
++			return;
++		}
++		p.sendSystemMessage(Component.literal("[" + name(agentId) + "] ").withStyle(ChatFormatting.GOLD)
++			.append(Component.literal(text).withStyle(problem ? ChatFormatting.YELLOW : ChatFormatting.WHITE)));
++	}
++
++	private static void overlay(Minecraft mc, Component c) {
++		if (mc.player != null) {
++			mc.player.sendOverlayMessage(c);
++		}
++	}
++
++	static String clip(String s, int max) {
++		String one = s.replace('\n', ' ');
++		return one.length() <= max ? one : one.substring(0, max - 1) + "…";
++	}
++}
+diff --git a/mod/src/client/java/dev/agentcraft/client/desk/JavaSound.java b/mod/src/client/java/dev/agentcraft/client/desk/JavaSound.java
+new file mode 100644
+index 0000000..eab332f
+--- /dev/null
++++ b/mod/src/client/java/dev/agentcraft/client/desk/JavaSound.java
+@@ -0,0 +1,116 @@
++package dev.agentcraft.client.desk;
++
++import java.io.IOException;
++import javax.sound.sampled.AudioFormat;
++import javax.sound.sampled.AudioSystem;
++import javax.sound.sampled.LineUnavailableException;
++import javax.sound.sampled.SourceDataLine;
++import javax.sound.sampled.TargetDataLine;
++
++public final class JavaSound {
++	private JavaSound() {
++	}
++
++	public static CaptureSession.PcmSource microphone() {
++		AudioFormat f = new AudioFormat(CaptureSession.RATE, 16, 1, true, false);
++		try {
++			TargetDataLine line = AudioSystem.getTargetDataLine(f);
++			line.open(f, CaptureSession.CHUNK_BYTES * 4);
++			line.start();
++			return new CaptureSession.PcmSource() {
++				private boolean stopped;
++				private byte[] tail = new byte[0];
++				private int tailOffset;
++
++				@Override
++				public synchronized int read(byte[] buf, int off, int len) throws IOException {
++					while (line.isOpen()) {
++						if (stopped) {
++							int count = Math.min(len, tail.length - tailOffset);
++							if (count == 0) {
++								return -1;
++							}
++							System.arraycopy(tail, tailOffset, buf, off, count);
++							tailOffset += count;
++							return count;
++						}
++						int count = Math.min(len, line.available());
++						if (count > 0) {
++							return line.read(buf, off, count);
++						}
++						try {
++							wait(10);
++						} catch (InterruptedException e) {
++							Thread.currentThread().interrupt();
++							throw new IOException("Microphone read interrupted", e);
++						}
++					}
++					return -1;
++				}
++
++				@Override
++				public synchronized void stop() {
++					if (stopped || !line.isOpen()) {
++						return;
++					}
++					// OpenJDK cannot read a stopped capture line, so preserve its queued bytes first.
++					tail = new byte[line.available()];
++					int count = line.read(tail, 0, tail.length);
++					if (count != tail.length) {
++						throw new IllegalStateException("Microphone tail was incomplete");
++					}
++					line.stop();
++					stopped = true;
++					notifyAll();
++				}
++
++				@Override
++				public synchronized void close() {
++					line.stop();
++					line.close();
++					tail = new byte[0];
++					notifyAll();
++				}
++			};
++		} catch (LineUnavailableException | IllegalArgumentException | SecurityException e) {
++			throw new IllegalStateException(e.getMessage() != null ? e.getMessage() : "no 16 kHz capture line", e);
++		}
++	}
++
++	public static SpeechPlayback.PcmSink speaker() {
++		AudioFormat f = new AudioFormat(SpeechPlayback.RATE, 16, 1, true, false);
++		try {
++			SourceDataLine line = AudioSystem.getSourceDataLine(f);
++			line.open(f, SpeechPlayback.RATE);
++			line.start();
++			return new SpeechPlayback.PcmSink() {
++				@Override
++				public void write(byte[] pcm, int off, int len) {
++					if (!line.isOpen() || line.write(pcm, off, len) != len) {
++						throw new IllegalStateException("Speaker did not accept all audio");
++					}
++				}
++
++				@Override
++				public void drain() {
++					if (!line.isOpen()) {
++						throw new IllegalStateException("Speaker closed before audio finished");
++					}
++					line.drain();
++					if (!line.isOpen()) {
++						throw new IllegalStateException("Speaker closed before audio finished");
++					}
++				}
++
++				@Override
++				public void close() {
++					line.stop();
++					line.flush();
++					line.close();
++				}
++			};
++		} catch (LineUnavailableException | IllegalArgumentException | SecurityException e) {
++			throw new IllegalStateException(e.getMessage() != null ? e.getMessage() : "no 24 kHz playback line", e);
++		}
++	}
++}
+diff --git a/mod/src/client/java/dev/agentcraft/client/desk/SpeechPlayback.java b/mod/src/client/java/dev/agentcraft/client/desk/SpeechPlayback.java
+new file mode 100644
+index 0000000..9c9bc85
+--- /dev/null
++++ b/mod/src/client/java/dev/agentcraft/client/desk/SpeechPlayback.java
+@@ -0,0 +1,385 @@
++package dev.agentcraft.client.desk;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.WebSocket;
++import java.nio.ByteBuffer;
++import java.time.Duration;
++import java.util.ArrayList;
++import java.util.Base64;
++import java.util.List;
++import java.util.concurrent.BlockingQueue;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CompletionStage;
++import java.util.concurrent.Executor;
++import java.util.concurrent.LinkedBlockingQueue;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.TimeUnit;
++import java.util.function.Supplier;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import org.jspecify.annotations.Nullable;
++
++public final class SpeechPlayback {
++	public static final int RATE = 24_000;
++	// Leave room for the final space within the relay's 24,000-character limit.
++	public static final int MAX_CHARS = 23_999;
++	static final long TIMEOUT_MS = 90_000;
++	private static final Pattern CLAUSE = Pattern.compile("[\\s\\S]*?[,;:.!?][\"')\\]]*\\s+");
++	private static final Pattern WORDS = Pattern.compile("(?:\\s*\\S+\\s+){6}");
++	private static final byte[] END = new byte[0];
++
++	public interface PcmSink {
++		void write(byte[] pcm, int off, int len);
++
++		void drain();
++
++		void close();
++	}
++
++	public interface Listener {
++		void onStarted();
++
++		void onFinished();
++
++		void onFailed(String reason);
++	}
++
++	private final URI uri;
++	private final String origin;
++	private final String text;
++	private final Supplier<PcmSink> sinkFactory;
++	private final Executor callbacks;
++	private final HttpClient http;
++	private final Listener listener;
++	private final BlockingQueue<byte[]> queue = new LinkedBlockingQueue<>();
++	private final ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor(r -> {
++		Thread t = new Thread(r, "AgentCraft-Desk-speech");
++		t.setDaemon(true);
++		return t;
++	});
++	private final Object sendLock = new Object();
++	private CompletableFuture<?> sendChain = CompletableFuture.completedFuture(null);
++
++	private boolean done;
++	private boolean sentAll;
++	private boolean finalReceived;
++	private boolean started;
++	private int carry = -1;
++	private @Nullable WebSocket ws;
++	private @Nullable PcmSink sink;
++	private @Nullable Thread player;
++
++	public SpeechPlayback(URI relay, String profile, String origin, String text, Supplier<PcmSink> sinkFactory, Executor callbacks, HttpClient http,
++		Listener listener) {
++		this.uri = DeskProtocol.withQuery(relay, "tts=" + profile);
++		this.origin = origin;
++		this.text = text;
++		this.sinkFactory = sinkFactory;
++		this.callbacks = callbacks;
++		this.http = http;
++		this.listener = listener;
++	}
++
++	public URI uri() {
++		return uri;
++	}
++
++	public static List<String> phrases(String text) {
++		List<String> out = new ArrayList<>();
++		String rest = text;
++		while (!rest.isEmpty()) {
++			Matcher a = CLAUSE.matcher(rest);
++			Matcher b = WORDS.matcher(rest);
++			int la = a.lookingAt() ? a.end() : -1;
++			int lb = b.lookingAt() ? b.end() : -1;
++			int cut = la < 0 ? lb : lb < 0 ? la : Math.min(la, lb);
++			if (cut <= 0) {
++				break;
++			}
++			out.add(rest.substring(0, cut));
++			rest = rest.substring(cut);
++		}
++		if (!rest.isEmpty()) {
++			out.add(rest + " ");
++		}
++		return out;
++	}
++
++	public void start() {
++		if (text.isBlank()) {
++			fail("Nothing to read");
++			return;
++		}
++		if (text.length() > MAX_CHARS) {
++			fail("Too long to read aloud (" + text.length() + " characters); the original is shown");
++			return;
++		}
++		PcmSink s;
++		try {
++			s = sinkFactory.get();
++		} catch (RuntimeException e) {
++			fail("Speaker unavailable: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
++			return;
++		}
++		synchronized (this) {
++			if (done) {
++				s.close();
++				return;
++			}
++			sink = s;
++			Thread t = new Thread(() -> play(s), "AgentCraft-Desk-playback");
++			t.setDaemon(true);
++			player = t;
++			t.start();
++		}
++		try {
++			sched.schedule(() -> {
++				synchronized (this) {
++					if (!finalReceived) {
++						fail("Speech timed out");
++					}
++				}
++			}, TIMEOUT_MS, TimeUnit.MILLISECONDS);
++		} catch (RejectedExecutionException e) {
++			return; // cancelled meanwhile
++		}
++		try {
++			http.newWebSocketBuilder()
++				.header("Origin", origin)
++				.connectTimeout(Duration.ofSeconds(5))
++				.buildAsync(uri, new Socket())
++				.whenComplete((socket, err) -> {
++					synchronized (this) {
++						if (err != null) {
++							fail("Speech relay unavailable");
++						} else if (done) {
++							socket.abort();
++						} else {
++							ws = socket;
++							for (String p : phrases(text)) {
++								sendText(socket, p);
++							}
++							sendText(socket, "");
++							sentAll = true;
++						}
++					}
++				});
++		} catch (RuntimeException e) {
++			fail("Speech relay unavailable");
++		}
++	}
++
++	public synchronized void cancel() {
++		if (done) {
++			return;
++		}
++		done = true;
++		cleanup();
++	}
++
++	public synchronized boolean isDone() {
++		return done;
++	}
++
++	private void sendText(WebSocket s, String t) {
++		JsonObject m = new JsonObject();
++		m.addProperty("text", t);
++		String frame = m.toString();
++		synchronized (sendLock) {
++			CompletableFuture<?> next = sendChain.handle((v, e) -> null).thenCompose(v -> s.sendText(frame, true));
++			sendChain = next.handle((v, e) -> {
++				if (e != null) {
++					synchronized (SpeechPlayback.this) {
++						fail("Speech connection failed");
++					}
++				}
++				return null;
++			});
++		}
++	}
++
++	private void play(PcmSink s) {
++		try {
++			while (true) {
++				byte[] pcm = queue.take();
++				synchronized (this) {
++					if (done) {
++						return;
++					}
++				}
++				if (pcm == END) {
++					s.drain();
++					synchronized (this) {
++						if (done) {
++							return;
++						}
++						done = true;
++						cleanup();
++					}
++					post(listener::onFinished);
++					return;
++				}
++				s.write(pcm, 0, pcm.length);
++			}
++		} catch (InterruptedException e) {
++			Thread.currentThread().interrupt();
++		} catch (RuntimeException e) {
++			synchronized (this) {
++				fail("Speaker failed");
++			}
++		}
++	}
++
++	private synchronized void handle(String raw) {
++		if (done) {
++			return;
++		}
++		JsonObject m;
++		try {
++			m = JsonParser.parseString(raw).getAsJsonObject();
++		} catch (RuntimeException e) {
++			fail("Speech relay sent invalid data");
++			return;
++		}
++		if (m.has("error")) {
++			fail("Speech failed");
++			return;
++		}
++		String audio = DeskProtocol.str(m, "audio");
++		if (audio != null) {
++			byte[] bytes;
++			try {
++				bytes = Base64.getDecoder().decode(audio);
++			} catch (IllegalArgumentException e) {
++				fail("Speech relay sent invalid audio");
++				return;
++			}
++			queue.add(frames(bytes));
++			if (!started) {
++				started = true;
++				post(listener::onStarted);
++			}
++		}
++		if (DeskProtocol.bool(m, "isFinal")) {
++			if (!sentAll) {
++				fail("Speech ended before the reply was complete");
++				return;
++			}
++			finalReceived = true;
++			queue.add(END);
++			WebSocket s = ws;
++			if (s != null) {
++				s.sendClose(WebSocket.NORMAL_CLOSURE, "done").exceptionally(t -> null);
++			}
++		}
++	}
++
++	// Audio lines reject half samples; carry an odd trailing byte into the next chunk.
++	private byte[] frames(byte[] bytes) {
++		byte[] in = bytes;
++		if (carry >= 0) {
++			in = new byte[bytes.length + 1];
++			in[0] = (byte) carry;
++			System.arraycopy(bytes, 0, in, 1, bytes.length);
++			carry = -1;
++		}
++		if (in.length % 2 == 1) {
++			carry = in[in.length - 1] & 0xFF;
++			byte[] even = new byte[in.length - 1];
++			System.arraycopy(in, 0, even, 0, even.length);
++			return even;
++		}
++		return in;
++	}
++
++	private void fail(String reason) {
++		if (done) {
++			return;
++		}
++		done = true;
++		cleanup();
++		post(() -> listener.onFailed(reason));
++	}
++
++	private void cleanup() {
++		WebSocket s = ws;
++		ws = null;
++		if (s != null) {
++			s.abort();
++		}
++		PcmSink k = sink;
++		sink = null;
++		if (k != null) {
++			try {
++				k.close();
++			} catch (RuntimeException ignored) {
++				// already closed
++			}
++		}
++		Thread t = player;
++		player = null;
++		if (t != null && t != Thread.currentThread()) {
++			t.interrupt();
++		}
++		sched.shutdownNow();
++	}
++
++	private void post(Runnable r) {
++		try {
++			callbacks.execute(r);
++		} catch (RuntimeException ignored) {
++			// the client is shutting down
++		}
++	}
++
++	private final class Socket implements WebSocket.Listener {
++		private final StringBuilder buf = new StringBuilder();
++
++		@Override
++		public void onOpen(WebSocket webSocket) {
++			webSocket.request(1);
++		}
++
++		@Override
++		public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
++			buf.append(data);
++			if (last) {
++				String t = buf.toString();
++				buf.setLength(0);
++				handle(t);
++			}
++			webSocket.request(1);
++			return null;
++		}
++
++		@Override
++		public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
++			webSocket.request(1);
++			return null;
++		}
++
++		@Override
++		public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
++			synchronized (SpeechPlayback.this) {
++				if (!finalReceived) {
++					fail("Speech ended before completion");
++				}
++			}
++			return null;
++		}
++
++		@Override
++		public void onError(WebSocket webSocket, Throwable error) {
++			synchronized (SpeechPlayback.this) {
++				if (!finalReceived) {
++					fail("Speech connection failed");
++				}
++			}
++		}
++	}
++}
+diff --git a/mod/src/client/java/dev/agentcraft/client/desk/TranscriptDraft.java b/mod/src/client/java/dev/agentcraft/client/desk/TranscriptDraft.java
+new file mode 100644
+index 0000000..585732c
+--- /dev/null
++++ b/mod/src/client/java/dev/agentcraft/client/desk/TranscriptDraft.java
+@@ -0,0 +1,53 @@
++package dev.agentcraft.client.desk;
++
++import java.util.ArrayList;
++import java.util.List;
++import org.jspecify.annotations.Nullable;
++
++public final class TranscriptDraft {
++	private final List<String> committed = new ArrayList<>();
++	private String partial = "";
++	private boolean dropped;
++
++	public void partial(@Nullable String text) {
++		if (text != null && !text.isBlank()) {
++			partial = text;
++		}
++	}
++
++	public void committed(@Nullable String text) {
++		if (text == null || text.isBlank()) {
++			// the recognizer committed nothing for words it showed: those words are lost, so hold the whole draft
++			if (!partial.isEmpty()) {
++				dropped = true;
++			}
++		} else {
++			committed.add(text);
++		}
++		partial = "";
++	}
++
++	public boolean pending() {
++		return !partial.isEmpty();
++	}
++
++	public boolean dropped() {
++		return dropped;
++	}
++
++	public boolean isEmpty() {
++		return committed.isEmpty() && partial.isEmpty();
++	}
++
++	public String text() {
++		return String.join(" ", committed);
++	}
++
++	public String preview() {
++		return partial.isEmpty() ? text() : committed.isEmpty() ? partial : text() + " " + partial;
++	}
++
++	public @Nullable String finalText() {
++		return pending() || dropped || committed.isEmpty() ? null : text();
++	}
++}
+diff --git a/mod/src/client/java/dev/agentcraft/client/foreman/ForemanLink.java b/mod/src/client/java/dev/agentcraft/client/foreman/ForemanLink.java
+index 3c8e02c..03e8af6 100644
+--- a/mod/src/client/java/dev/agentcraft/client/foreman/ForemanLink.java
++++ b/mod/src/client/java/dev/agentcraft/client/foreman/ForemanLink.java
+@@ -4,6 +4,7 @@ import com.google.gson.JsonElement;
+ import com.google.gson.JsonObject;
+ import com.google.gson.JsonParser;
+ import dev.agentcraft.AgentCraft;
++import dev.agentcraft.client.desk.DeskProtocol;
+ import dev.agentcraft.client.foreman.LinkStatus.Phase;
+ import dev.agentcraft.client.foreman.Protocol.Ack;
+ import dev.agentcraft.client.foreman.Protocol.Diff;
+@@ -401,6 +402,12 @@ public final class ForemanLink {
+ 			raw.completeExceptionally(new IllegalStateException("Foreman not connected (" + status.phaseName() + ")"));
+ 			return onClientThread(raw);
+ 		}
++		String type = message.has("type") && message.get("type").isJsonPrimitive() ? message.get("type").getAsString() : "";
++		if (state.deskMode() && !DeskProtocol.allowed(type)) {
++			// existing Desk conversations: no task/agent control may look like it succeeded
++			raw.completeExceptionally(new IllegalStateException(DeskProtocol.UNAVAILABLE));
++			return onClientThread(raw);
++		}
+ 		String id;
+ 		if (message.has("id") && message.get("id").isJsonPrimitive()) {
+ 			id = message.get("id").getAsString();
+diff --git a/mod/src/client/java/dev/agentcraft/client/foreman/ForemanState.java b/mod/src/client/java/dev/agentcraft/client/foreman/ForemanState.java
+index e5911c4..59c9ffe 100644
+--- a/mod/src/client/java/dev/agentcraft/client/foreman/ForemanState.java
++++ b/mod/src/client/java/dev/agentcraft/client/foreman/ForemanState.java
+@@ -2,6 +2,7 @@ package dev.agentcraft.client.foreman;
+ 
+ import com.google.gson.JsonObject;
+ import dev.agentcraft.AgentCraft;
++import dev.agentcraft.client.desk.DeskProtocol;
+ import dev.agentcraft.client.foreman.Protocol.Agent;
+ import dev.agentcraft.client.foreman.Protocol.AgentLog;
+ import dev.agentcraft.client.foreman.Protocol.AgentLogs;
+@@ -71,6 +72,9 @@ public final class ForemanState {
+ 	private final Deque<Notify> notifications = new ArrayDeque<>();
+ 	private @Nullable Goal goal;
+ 	private @Nullable ForemanStatus status;
++	private boolean deskMode;
++	private DeskProtocol.@Nullable Config desk;
++	private Map<String, DeskProtocol.Session> deskSessions = Map.of();
+ 	private LinkStatus link;
+ 	private long revision;
+ 	private long snapshotAt;
+@@ -192,6 +196,21 @@ public final class ForemanState {
+ 		return Collections.unmodifiableSequencedCollection(notifications);
+ 	}
+ 
++	/** Attached to Jev Desk (existing conversations): only desk.* messages may be sent. */
++	public boolean deskMode() {
++		return deskMode;
++	}
++
++	/** The Desk bridge config of the latest snapshot (null when not in Desk mode or its voice endpoints are not loopback). */
++	public DeskProtocol.@Nullable Config desk() {
++		return desk;
++	}
++
++	/** Desk conversation state per agent id from the latest snapshot. */
++	public Map<String, DeskProtocol.Session> deskSessions() {
++		return deskSessions;
++	}
++
+ 	/** Backend/auth status of the Foreman, or null before the first snapshot. */
+ 	public @Nullable ForemanStatus status() {
+ 		return status;
+@@ -368,7 +387,12 @@ public final class ForemanState {
+ 	boolean apply(String type, JsonObject json) {
+ 		lastMessageAt = System.currentTimeMillis();
+ 		switch (type) {
+-			case "snapshot" -> applySnapshot(ForemanJson.read(json, Snapshot.class));
++			case "snapshot" -> {
++				deskMode = DeskProtocol.enabled(json);
++				desk = DeskProtocol.config(json);
++				deskSessions = DeskProtocol.sessions(json);
++				applySnapshot(ForemanJson.read(json, Snapshot.class));
++			}
+ 			case "agent.upsert" -> {
+ 				Agent a = ForemanJson.read(json, AgentUpsert.class).agent();
+ 				if (a != null && a.id() != null) {
+diff --git a/mod/src/client/java/dev/agentcraft/client/hq/DeskWorkstations.java b/mod/src/client/java/dev/agentcraft/client/hq/DeskWorkstations.java
+new file mode 100644
+index 0000000..f5acf44
+--- /dev/null
++++ b/mod/src/client/java/dev/agentcraft/client/hq/DeskWorkstations.java
+@@ -0,0 +1,211 @@
++package dev.agentcraft.client.hq;
++
++import com.google.gson.JsonParser;
++import dev.agentcraft.AgentCraft;
++import dev.agentcraft.Cast;
++import dev.agentcraft.block.ModBlocks;
++import dev.agentcraft.block.MonitorBlock;
++import dev.agentcraft.block.PanelBlock;
++import dev.agentcraft.block.entity.MonitorBlockEntity;
++import dev.agentcraft.client.foreman.Foreman;
++import dev.agentcraft.client.world.ServerTasks;
++import dev.agentcraft.layout.Anchor;
++import dev.agentcraft.layout.AnchorNames;
++import dev.agentcraft.layout.Anchors;
++import dev.agentcraft.world.HqWorld;
++import java.nio.file.Files;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
++import net.minecraft.client.Minecraft;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.Direction;
++import net.minecraft.server.MinecraftServer;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.SlabBlock;
++import net.minecraft.world.level.block.StairBlock;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.block.state.properties.SlabType;
++import org.jspecify.annotations.Nullable;
++
++public final class DeskWorkstations {
++	public static final String PREFIX = "desk_jev_extra_";
++	private static final String BASE_MIN = "jev_desk_bounds_min";
++	private static final String BASE_MAX = "jev_desk_bounds_max";
++	private static @Nullable MinecraftServer checkedServer;
++	private static boolean owned;
++	private static volatile boolean pending;
++	private static int ticks;
++	private static int candidateCursor;
++
++	private DeskWorkstations() {
++	}
++
++	static void init() {
++		ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
++			if (server == checkedServer && owned) {
++				resize(server.overworld(), 0, Integer.MAX_VALUE);
++			}
++			checkedServer = null;
++			pending = false;
++			candidateCursor = 0;
++		});
++	}
++
++	static void tick(Minecraft mc) {
++		MinecraftServer server = mc.getSingleplayerServer();
++		if (server == null || mc.level == null || !HqWorld.isHq(server) || pending || ++ticks % 20 != 0) {
++			return;
++		}
++		if (server != checkedServer) {
++			checkedServer = server;
++			owned = false;
++			candidateCursor = 0;
++			try {
++				var marker = JsonParser.parseString(Files.readString(mc.gameDirectory.toPath().resolve("instance.json"))).getAsJsonObject();
++				owned = "jev-minecraft-client-v1".equals(marker.get("kind").getAsString());
++			} catch (Exception ignored) {
++				// Only the isolated Desk launcher instance owns automatic world additions.
++			}
++		}
++		var st = Foreman.state();
++		Anchors.Layout layout = Anchors.current();
++		if (!owned || st == null || !st.hasData() || st.isStale() || layout.isEmpty() || layout.bounds() == null) {
++			return;
++		}
++		int builtIn = (int) Cast.ids().stream().filter(id -> layout.get(AnchorNames.desk(id)) != null).count();
++		int desired = st.deskMode() ? Math.max(0, st.agents().size() - builtIn) : 0;
++		long current = layout.anchors().keySet().stream().filter(name -> name.startsWith(PREFIX)).count();
++		if (current == desired) {
++			return;
++		}
++		pending = true;
++		ServerTasks.run(level -> {
++			try {
++				resize(level, desired, 4);
++			} finally {
++				pending = false;
++			}
++		});
++	}
++
++	private static void resize(ServerLevel level, int desired, int budget) {
++		Anchors.Layout layout = Anchors.current();
++		if (layout.bounds() == null || layout.isEmpty()) {
++			return;
++		}
++		Map<String, Anchor> anchors = new LinkedHashMap<>(layout.anchors());
++		Anchors.Bounds base = originalBounds(layout);
++		List<Anchor> extras = anchors.values().stream().filter(a -> a.name().startsWith(PREFIX))
++			.sorted(java.util.Comparator.comparingInt(a -> Integer.parseInt(a.name().substring(PREFIX.length())))).toList();
++		int count = extras.size();
++		int changed = 0;
++		while (count > desired && changed < budget) {
++			Anchor desk = extras.get(--count);
++			remove(level, desk);
++			String binding = desk.name().substring(AnchorNames.DESK_PREFIX.length());
++			anchors.remove(desk.name());
++			anchors.remove(AnchorNames.monitor(binding));
++			anchors.remove("cam_" + desk.name());
++			changed++;
++		}
++		int columns = Math.max(1, (base.maxX() - base.minX() - 2) / 4);
++		int probes = 0;
++		while (count < desired && changed < budget && probes++ < 128) {
++			int candidate = candidateCursor++;
++			int x = base.minX() + 2 + (candidate % columns) * 4;
++			int z = base.maxZ() + 5 + (candidate / columns) * 5;
++			int y = HqWorld.SURFACE_Y + 1;
++			BlockPos chair = new BlockPos(x, y, z);
++			if (!clear(level, chair)) {
++				continue;
++			}
++			String binding = "jev_extra_" + ++count;
++			Anchor desk = new Anchor(AnchorNames.desk(binding), x + 0.5, y, z + 0.5, 180, 0);
++			place(level, desk);
++			anchors.put(desk.name(), desk);
++			Anchor monitor = new Anchor(AnchorNames.monitor(binding), x + 0.5, y + 1.5, z - 0.75, 0, 0);
++			anchors.put(monitor.name(), monitor);
++			Anchor camera = new Anchor("cam_" + desk.name(), x + 2.5, y + 2.2, z + 3.5, 150, 10);
++			anchors.put(camera.name(), camera);
++			changed++;
++		}
++		if (changed == 0) {
++			return;
++		}
++		if (count > 0) {
++			anchors.put(BASE_MIN, new Anchor(BASE_MIN, base.minX(), base.minY(), base.minZ(), 0, 0));
++			anchors.put(BASE_MAX, new Anchor(BASE_MAX, base.maxX(), base.maxY(), base.maxZ(), 0, 0));
++		} else {
++			anchors.remove(BASE_MIN);
++			anchors.remove(BASE_MAX);
++			candidateCursor = 0;
++		}
++		int maxZ = base.maxZ();
++		for (Anchor desk : anchors.values()) {
++			if (desk.name().startsWith(PREFIX)) {
++				maxZ = Math.max(maxZ, (int) desk.z() + 3);
++			}
++		}
++		Anchors.Bounds bounds = count == 0 ? base : new Anchors.Bounds(base.minX(), Math.min(base.minY(), HqWorld.SURFACE_Y), base.minZ(), base.maxX(), base.maxY(), maxZ);
++		Anchors.publish(level.getServer(), new Anchors.Layout(layout.name(), layout.revision(), bounds, Map.copyOf(anchors)));
++		AgentCraft.LOGGER.info("Jev Desk additional workstations: {}", count);
++	}
++
++	private static Anchors.Bounds originalBounds(Anchors.Layout layout) {
++		Anchor min = layout.get(BASE_MIN), max = layout.get(BASE_MAX);
++		return min == null || max == null ? layout.bounds() : new Anchors.Bounds((int) min.x(), (int) min.y(), (int) min.z(),
++			(int) max.x(), (int) max.y(), (int) max.z());
++	}
++
++	private static boolean clear(ServerLevel level, BlockPos chair) {
++		for (int dx = -1; dx <= 1; dx++) {
++			for (int dz = -2; dz <= 1; dz++) {
++				BlockPos floor = chair.offset(dx, -1, dz);
++				if (!level.getBlockState(floor).isFaceSturdy(level, floor, Direction.UP)) {
++					return false;
++				}
++				for (int dy = 0; dy <= 2; dy++) {
++					if (!level.getBlockState(chair.offset(dx, dy, dz)).isAir()) {
++						return false;
++					}
++				}
++			}
++		}
++		return true;
++	}
++
++	private static Map<BlockPos, BlockState> blocks(Anchor desk) {
++		BlockPos chair = desk.blockPos();
++		return Map.of(chair, Blocks.DARK_OAK_STAIRS.defaultBlockState().setValue(StairBlock.FACING, Direction.SOUTH),
++			chair.north(), Blocks.DARK_OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP),
++			chair.north().above(), ModBlocks.MONITOR.defaultBlockState().setValue(PanelBlock.FACING, Direction.SOUTH).setValue(MonitorBlock.LIT, true));
++	}
++
++	private static void place(ServerLevel level, Anchor desk) {
++		blocks(desk).forEach((pos, state) -> level.setBlock(pos, state, Block.UPDATE_CLIENTS));
++		if (level.getBlockEntity(desk.blockPos().north().above()) instanceof MonitorBlockEntity monitor) {
++			monitor.setBinding(desk.name().substring(AnchorNames.DESK_PREFIX.length()));
++		}
++	}
++
++	private static void remove(ServerLevel level, Anchor desk) {
++		BlockPos monitorPos = desk.blockPos().north().above();
++		String binding = desk.name().substring(AnchorNames.DESK_PREFIX.length());
++		if (!(level.getBlockEntity(monitorPos) instanceof MonitorBlockEntity monitor) || !monitor.binding().equals(binding)) {
++			return;
++		}
++		blocks(desk).forEach((pos, expected) -> {
++			BlockState actual = level.getBlockState(pos);
++			if (pos.equals(monitorPos) && actual.getBlock() instanceof MonitorBlock) {
++				actual = actual.setValue(MonitorBlock.LIT, true);
++			}
++			if (actual.equals(expected)) {
++				level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
++			}
++		});
++	}
++}
+diff --git a/mod/src/client/java/dev/agentcraft/client/hq/HqClientFeature.java b/mod/src/client/java/dev/agentcraft/client/hq/HqClientFeature.java
+index f5a3163..204750d 100644
+--- a/mod/src/client/java/dev/agentcraft/client/hq/HqClientFeature.java
++++ b/mod/src/client/java/dev/agentcraft/client/hq/HqClientFeature.java
+@@ -48,8 +48,10 @@ public final class HqClientFeature {
+ 	}
+ 
+ 	public static void init() {
++		DeskWorkstations.init();
+ 		BlockEntityRenderers.register(ModBlockEntities.STATUS_LAMP, ctx -> new StatusLampRenderer());
+ 		ClientTickEvents.END_CLIENT_TICK.register(mc -> Guard.run("hq.tick", () -> {
++			DeskWorkstations.tick(mc);
+ 			HqWorldDriver.tick(mc);
+ 			ambience(mc);
+ 		}));
+diff --git a/mod/src/client/java/dev/agentcraft/client/hq/HqWorldDriver.java b/mod/src/client/java/dev/agentcraft/client/hq/HqWorldDriver.java
+index b34fc3a..e29673b 100644
+--- a/mod/src/client/java/dev/agentcraft/client/hq/HqWorldDriver.java
++++ b/mod/src/client/java/dev/agentcraft/client/hq/HqWorldDriver.java
+@@ -169,6 +169,15 @@ public final class HqWorldDriver {
+ 			lamps.put("agent:" + a.id(), agentLamp(a, waitingOn.containsKey(a.id())));
+ 			lit.put(a.id(), a.isActive());
+ 		}
++		if (st.deskMode()) {
++			for (Anchor desk : dev.agentcraft.client.agents.StationAssigner.computers(Anchors.current())) {
++				String binding = desk.name().substring(AnchorNames.DESK_PREFIX.length());
++				String occupant = dev.agentcraft.client.agents.AgentManager.get().deskOccupant(binding);
++				Agent a = occupant == null ? null : st.agent(occupant);
++				lit.put(binding, a != null && a.isActive());
++				lamps.put("agent:" + binding, a == null ? LampStatus.OFF : agentLamp(a, waitingOn.containsKey(a.id())));
++			}
++		}
+ 		int n = 0;
+ 		for (Repo r : st.repos().values()) {
+ 			LampStatus ci = LampStatus.forCi(r.ci().wire());
+diff --git a/mod/src/client/java/dev/agentcraft/client/hud/ConnectionBanner.java b/mod/src/client/java/dev/agentcraft/client/hud/ConnectionBanner.java
+index d8db4a6..408ac66 100644
+--- a/mod/src/client/java/dev/agentcraft/client/hud/ConnectionBanner.java
++++ b/mod/src/client/java/dev/agentcraft/client/hud/ConnectionBanner.java
+@@ -67,7 +67,7 @@ public final class ConnectionBanner implements HudElement {
+ 			detail = "AGENTCRAFT_FOREMAN=0";
+ 		} else if (link.synced()) {
+ 			dot = fs != null && fs.auth() == AuthStatus.FAILED ? "error" : fs != null && fs.auth() == AuthStatus.CHECKING ? "thinking" : "working";
+-			title = "Foreman · " + backendLabel(fs);
++			title = Foreman.state().deskMode() ? "Jev Desk · existing conversations" : "Foreman · " + backendLabel(fs);
+ 			if (fs != null && fs.backend() != BackendName.SIM && fs.account() != null) {
+ 				detail = fs.account();
+ 			}
+@@ -77,7 +77,7 @@ public final class ConnectionBanner implements HudElement {
+ 		} else if (link.everSynced()) {
+ 			dot = "waiting";
+ 			pulse = true;
+-			title = "Reconnecting to the Foreman" + (link.attempt() > 1 ? " (" + link.attempt() + ")" : "");
++			title = (st.deskMode() ? "Reconnecting to Jev Desk" : "Reconnecting to the Foreman") + (link.attempt() > 1 ? " (" + link.attempt() + ")" : "");
+ 			detail = "showing last known state";
+ 		} else {
+ 			dot = "idle";
+diff --git a/mod/src/client/java/dev/agentcraft/client/hud/GoalBar.java b/mod/src/client/java/dev/agentcraft/client/hud/GoalBar.java
+index 1b689f6..8562fb1 100644
+--- a/mod/src/client/java/dev/agentcraft/client/hud/GoalBar.java
++++ b/mod/src/client/java/dev/agentcraft/client/hud/GoalBar.java
+@@ -61,7 +61,9 @@ public final class GoalBar implements HudElement {
+ 		int alpha = stale ? 200 : 255;
+ 		Goal goal = s.goal();
+ 		boolean decisionScreen = mc.gui.screen() instanceof DecisionScreen;
+-		if (goal != null) {
++		if (s.deskMode()) {
++			y = drawDesk(g, font, s, y);
++		} else if (goal != null) {
+ 			long age = System.currentTimeMillis() - goal.updatedAt();
+ 			if (goal.status() == GoalStatus.DONE && age > DONE_FADE_MS) {
+ 				alpha = Math.min(alpha, 190);
+@@ -269,6 +271,26 @@ public final class GoalBar implements HudElement {
+ 		return Math.max(0, w - 8);
+ 	}
+ 
++	private int drawDesk(GuiGraphicsExtractor g, Font font, ForemanState s, int y0) {
++		int count = s.agents().size();
++		long ready = s.deskSessions().values().stream().filter(session -> session.unread()).count();
++		String text = count + (count == 1 ? " conversation" : " conversations")
++			+ (ready == 0 ? "" : " · " + ready + " waiting for you");
++		String hint = "V talk · R reply · B stop · Right-click";
++		Kit.Padding p = Kit.padding("tooltip");
++		int want = Math.max(font.width(text), font.width(hint)) + p.left() + p.right() + 2;
++		int h = p.top() + 22 + p.bottom();
++		int[] at = place(g, y0, h, want, Math.min(220, want));
++		int x = at[0], y = at[1], w = at[2];
++		right = Math.max(right, x + w);
++		Panels.sprite(g, Kit.TOOLTIP, x, y, w, h, 0xE6FFFFFF);
++		int cx = x + p.left() + 1;
++		int width = w - p.left() - p.right() - 2;
++		g.text(font, TextUtil.ellipsize(font, text, width), cx, y + p.top(), UiBits.cream(), false);
++		g.text(font, TextUtil.ellipsize(font, hint, width), cx, y + p.top() + 12, UiBits.activityOnInk(), false);
++		return y + h;
++	}
++
+ 	private int drawNoGoal(GuiGraphicsExtractor g, Font font, int y0) {
+ 		String key = Keys.console == null ? "Backtick" : Keys.label(Keys.console);
+ 		String a = "No goal yet · press";
+diff --git a/mod/src/client/java/dev/agentcraft/client/hud/Keys.java b/mod/src/client/java/dev/agentcraft/client/hud/Keys.java
+index 8182480..99e813c 100644
+--- a/mod/src/client/java/dev/agentcraft/client/hud/Keys.java
++++ b/mod/src/client/java/dev/agentcraft/client/hud/Keys.java
+@@ -15,6 +15,9 @@ public final class Keys {
+ 	public static KeyMapping console;
+ 	public static KeyMapping terminal;
+ 	public static KeyMapping decisions;
++	public static KeyMapping talk;
++	public static KeyMapping readReply;
++	public static KeyMapping stopAudio;
+ 	private static boolean registered;
+ 
+ 	private Keys() {
+@@ -38,6 +41,12 @@ public final class Keys {
+ 			InputConstants.KEY_RETURN, cat, 2));
+ 		decisions = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.agentcraft.decisions", InputConstants.Type.KEYBOARD, InputConstants.KEY_J, cat,
+ 			3));
++		// Jev Desk: hold to talk to the character you look at, read its reply aloud, stop audio
++		talk = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.agentcraft.talk", InputConstants.Type.KEYBOARD, InputConstants.KEY_V, cat, 4));
++		readReply = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.agentcraft.read_reply", InputConstants.Type.KEYBOARD, InputConstants.KEY_R, cat,
++			5));
++		stopAudio = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.agentcraft.stop_audio", InputConstants.Type.KEYBOARD, InputConstants.KEY_B, cat,
++			6));
+ 	}
+ 
+ 	/**
+diff --git a/mod/src/client/java/dev/agentcraft/client/monitor/MonitorRenderer.java b/mod/src/client/java/dev/agentcraft/client/monitor/MonitorRenderer.java
+index 9ca8cbe..8dcb96b 100644
+--- a/mod/src/client/java/dev/agentcraft/client/monitor/MonitorRenderer.java
++++ b/mod/src/client/java/dev/agentcraft/client/monitor/MonitorRenderer.java
+@@ -81,6 +81,10 @@ public class MonitorRenderer extends StationRenderer<MonitorBlockEntity, Monitor
+ 		long now = System.nanoTime();
+ 		ForemanState fs = Foreman.state();
+ 		String agent = MonitorFeature.resolveAgent(be, s.binding, s.facing, s.panelWidth, s.panelHeight);
++		String occupant = dev.agentcraft.client.agents.AgentManager.get().deskOccupant(agent);
++		if (occupant != null) {
++			agent = occupant;
++		}
+ 		ScreenStyle st = MonitorFeature.styleFor(be.getBlockPos());
+ 		int ppb = density(s.panelWidth, s.panelHeight);
+ 		MonitorScreen m = MonitorFeature.screen(be.getBlockPos());
+@@ -228,7 +232,8 @@ public class MonitorRenderer extends StationRenderer<MonitorBlockEntity, Monitor
+ 		ps.translate(0, 0, 0);
+ 		c.order(0).submitCustomGeometry(ps, DisplayDraw.fillTranslucent(), (pose, vc) -> m.veil.emit(pose, vc, 255, -1));
+ 		// the badge keeps clear of the bezel lip: narrow screens say just "Offline" next to the red dot
+-		String label = font.width(DisplayText.OFFLINE) + 18 <= (m.cx1 - m.cx0) ? DisplayText.OFFLINE : "Offline";
++		String offline = Foreman.state() != null && Foreman.state().deskMode() ? "Jev Desk offline" : DisplayText.OFFLINE;
++		String label = font.width(offline) + 18 <= (m.cx1 - m.cx0) ? offline : "Offline";
+ 		int tw = font.width(label);
+ 		float w = tw + 18;
+ 		float h = 14;
+diff --git a/mod/src/client/java/dev/agentcraft/client/monitor/MonitorScreen.java b/mod/src/client/java/dev/agentcraft/client/monitor/MonitorScreen.java
+index 93a6f55..c8244fd 100644
+--- a/mod/src/client/java/dev/agentcraft/client/monitor/MonitorScreen.java
++++ b/mod/src/client/java/dev/agentcraft/client/monitor/MonitorScreen.java
+@@ -240,7 +240,7 @@ final class MonitorScreen {
+ 				Goal g = s == null ? null : s.goal();
+ 				nameColor = st.text();
+ 				dotFamily = g == null ? "idle" : "working";
+-				name = LogRows.seq(TextUtil.ellipsize(font, "Team activity", w - 30));
++				name = LogRows.seq(TextUtil.ellipsize(font, s != null && s.deskMode() ? "Jev Desk" : "Team activity", w - 30));
+ 				if (g != null) {
+ 					String p = Math.round(g.progress() * 100) + "%";
+ 					pill = LogRows.seq(p);
+@@ -248,7 +248,7 @@ final class MonitorScreen {
+ 					pillColor = st.muted();
+ 					activity = LogRows.seq(TextUtil.ellipsize(font, g.text(), w));
+ 				} else {
+-					activity = LogRows.seq("no goal yet");
++					activity = LogRows.seq(s != null && s.deskMode() ? s.agents().size() + " existing conversations" : "no goal yet");
+ 				}
+ 				activityX = cx0;
+ 				activityY = y + LogRows.LINE;
+@@ -305,6 +305,22 @@ final class MonitorScreen {
+ 		boolean seenOld = false;
+ 		newestKey = 0;
+ 		if (s != null && mode == Mode.LIVE) {
++			if (s.deskMode()) {
++				Agent a = s.agent(agentId);
++				String text = a == null ? "Conversation unavailable" : (a.title() == null ? "" : a.title() + " · ") + activityOf(a);
++				var session = s.deskSessions().get(agentId);
++				if (session != null && session.unread()) {
++					text += "\n" + (session.needsInput() ? "Your input is needed." : "A reply is ready.") + "\nLook at this character and press R to hear it.";
++				} else {
++					text += "\nHold V to talk to this conversation.\nRight-click the character to type.";
++				}
++				List<String> lines = TextUtil.wrapPlain(font, text, width);
++				for (int i = Math.min(lines.size(), (int) (need / LogRows.LINE)) - 1; i >= 0; i--) {
++					out.add(new LogRows.Row(LogRows.LINE, LogRows.seq(lines.get(i)), style.text(), 0, null, 0));
++				}
++				rows = out;
++				return 0;
++			}
+ 			List<LogEntry> logs = s.logs(agentId);
+ 			for (int i = logs.size() - 1; i >= 0 && h < need; i--) {
+ 				LogEntry e = logs.get(i);
+diff --git a/mod/src/deskTest/java/dev/agentcraft/client/desk/DeskHarness.java b/mod/src/deskTest/java/dev/agentcraft/client/desk/DeskHarness.java
+new file mode 100644
+index 0000000..f4f758c
+--- /dev/null
++++ b/mod/src/deskTest/java/dev/agentcraft/client/desk/DeskHarness.java
+@@ -0,0 +1,815 @@
++package dev.agentcraft.client.desk;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.io.ByteArrayOutputStream;
++import java.net.InetSocketAddress;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Base64;
++import java.util.Collections;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.TimeUnit;
++import java.util.function.BiConsumer;
++import org.java_websocket.WebSocket;
++import org.java_websocket.drafts.Draft;
++import org.java_websocket.exceptions.InvalidDataException;
++import org.java_websocket.handshake.ClientHandshake;
++import org.java_websocket.handshake.ServerHandshakeBuilder;
++import org.java_websocket.server.WebSocketServer;
++
++/**
++ * Synthetic checks of the Desk client logic without Minecraft, microphones, speakers or live Desk
++ * sessions: protocol parsing and delivery mapping, transcript rules, workstation reservations,
++ * phrase framing, and the capture / speech socket clients against an in-process fake relay that
++ * enforces the Origin header like the Desk voice relay does. Run with tools/desk-harness.sh.
++ */
++public final class DeskHarness {
++	private static final String ORIGIN = "http://127.0.0.1:8765";
++	private static int passed;
++	private static final List<String> failures = new ArrayList<>();
++
++	public static void main(String[] args) throws Exception {
++		protocol();
++		transcript();
++		pool();
++		phrases();
++		captureHappyPath();
++		captureTwoSegmentsAndEarlyAudio();
++		captureFinalPartialFrame();
++		captureDelayedFinalCommit();
++		captureUnexpectedCommit();
++		captureReleaseOnBoundary();
++		captureNeverCommitted();
++		captureRelayError();
++		captureOriginRejected();
++		captureCancelled();
++		speechHappyPath();
++		speechRelayError();
++		speechCancelled();
++		speechTooLong();
++		System.out.println("desk harness: " + passed + " checks passed, " + failures.size() + " failed");
++		failures.forEach(f -> System.out.println("FAIL " + f));
++		System.exit(failures.isEmpty() ? 0 : 1);
++	}
++
++	// ------------------------------------------------------------------ pure logic
++
++	static void protocol() {
++		JsonObject snap = json("{\"desk\":{\"enabled\":true,\"sessionId\":\"s1\",\"voiceUrl\":\"ws://127.0.0.1:9001\",\"origin\":\"" + ORIGIN
++			+ "\",\"voiceConfigured\":true},\"deskSessions\":[{\"agentId\":\"desk-a\",\"state\":\"ready\",\"replyId\":\"r1\",\"turnId\":\"t1\","
++			+ "\"needsInput\":false,\"unread\":true,\"target\":{\"tab\":\"x\"}}]}");
++		DeskProtocol.Config c = DeskProtocol.config(snap);
++		check("config parsed", c != null && c.sessionId().equals("s1") && c.voiceConfigured() && c.voiceUrl().getPort() == 9001);
++		check("desk enabled", DeskProtocol.enabled(snap));
++		Map<String, DeskProtocol.Session> s = DeskProtocol.sessions(snap);
++		check("sessions parsed", s.size() == 1 && "r1".equals(s.get("desk-a").replyId()) && s.get("desk-a").unread());
++		check("remote voice url rejected", DeskProtocol.config(json("{\"desk\":{\"enabled\":true,\"sessionId\":\"s\",\"voiceUrl\":\"ws://10.0.0.5:9\","
++			+ "\"origin\":\"" + ORIGIN + "\"}}")) == null);
++		check("non-loopback origin rejected", DeskProtocol.config(json("{\"desk\":{\"enabled\":true,\"sessionId\":\"s\",\"voiceUrl\":\"ws://127.0.0.1:9\","
++			+ "\"origin\":\"http://evil.example\"}}")) == null);
++		check("disabled desk", DeskProtocol.config(json("{\"desk\":{\"enabled\":false}}")) == null && !DeskProtocol.enabled(json("{}")));
++		for (String t : List.of("goal.submit", "user.message", "agent.message", "decision.answer", "task.action", "agent.action", "repo.add",
++			"diff.request")) {
++			check("blocked in Desk mode: " + t, !DeskProtocol.allowed(t));
++		}
++		for (String t : List.of("desk.send", "desk.reply", "desk.heard")) {
++			check("allowed in Desk mode: " + t, DeskProtocol.allowed(t));
++		}
++		JsonObject send = DeskProtocol.send("s1", "desk-a", "11111111-1111-1111-1111-111111111111", "voice", "  exact text\n kept ");
++		check("send keeps exact text", send.get("text").getAsString().equals("  exact text\n kept ") && send.get("v").getAsInt() == 1
++			&& send.get("sessionId").getAsString().equals("s1") && send.get("agentId").getAsString().equals("desk-a"));
++		check("submitted", DeskProtocol.sendOutcome(true, json("{\"delivery\":\"submitted\",\"text\":\"ok\"}"), null, null).delivery()
++			== DeskProtocol.Delivery.SUBMITTED);
++		check("not attempted only from receipt", DeskProtocol.sendOutcome(false, json("{\"delivery\":\"not_attempted\",\"text\":\"no\"}"), "no", null)
++			.delivery() == DeskProtocol.Delivery.NOT_ATTEMPTED);
++		check("uncertain receipt", DeskProtocol.sendOutcome(false, json("{\"delivery\":\"uncertain\",\"text\":\"?\"}"), "?", null).delivery()
++			== DeskProtocol.Delivery.UNCERTAIN);
++		check("error without receipt is uncertain", DeskProtocol.sendOutcome(false, null, "boom", null).delivery() == DeskProtocol.Delivery.UNCERTAIN);
++		check("timeout/link loss is uncertain", DeskProtocol.sendOutcome(null, null, null, new IllegalStateException("lost")).delivery()
++			== DeskProtocol.Delivery.UNCERTAIN);
++		check("ok without submitted receipt is not success", DeskProtocol.sendOutcome(true, null, null, null).delivery() != DeskProtocol.Delivery.SUBMITTED);
++		JsonObject follow = json("{\"deskSessions\":[{\"agentId\":\"a\",\"state\":\"ready\",\"replyId\":\"r2\",\"unread\":true,"
++			+ "\"replyRequestId\":\"req-1\"},{\"agentId\":\"b\",\"state\":\"ready\",\"replyId\":\"r9\",\"unread\":true}]}");
++		Map<String, DeskProtocol.Session> fs = DeskProtocol.sessions(follow);
++		check("follow-up only for the correlated request", DeskProtocol.followUpReady(fs.get("a"), "req-1") && !DeskProtocol.followUpReady(fs.get("a"), "req-2"));
++		check("changed replyId alone never auto-reads", !DeskProtocol.followUpReady(fs.get("b"), "req-1"));
++		check("already heard reply not auto-read", !DeskProtocol.followUpReady(new DeskProtocol.Session("a", "idle", "r2", null, false, false, "req-1"),
++			"req-1"));
++		check("auto reply pins exact replyId", "r2".equals(DeskProtocol.reply("s1", "a", "original", "r2").get("replyId").getAsString())
++			&& !DeskProtocol.reply("s1", "a", "original", null).has("replyId"));
++		check("desk.cancel allowed with session", DeskProtocol.allowed("desk.cancel") && "s1".equals(DeskProtocol.cancel("s1").get("sessionId").getAsString()));
++		check("query on empty path", DeskProtocol.withQuery(URI.create("ws://127.0.0.1:9"), "tts=current").toString().equals("ws://127.0.0.1:9/?tts=current"));
++	}
++
++	static void transcript() {
++		TranscriptDraft d = new TranscriptDraft();
++		d.partial("hello wor");
++		check("pending partial blocks", d.finalText() == null && d.pending());
++		d.committed("hello world");
++		d.partial("and");
++		check("second pending blocks", d.finalText() == null);
++		d.committed("and more");
++		check("segments joined with one space", "hello world and more".equals(d.finalText()));
++		TranscriptDraft lost = new TranscriptDraft();
++		lost.committed("keep");
++		lost.partial("lost words");
++		lost.committed("");
++		check("dropped words hold the draft", lost.finalText() == null && lost.dropped());
++		check("nothing recognized", new TranscriptDraft().finalText() == null);
++	}
++
++	static void pool() {
++		DeskPool p = new DeskPool();
++		List<String> slots = List.of("desk_a", "desk_b", "terminal");
++		Map<String, String> m1 = p.assign(List.of("x", "y"), slots);
++		check("first come first slot", m1.get("x").equals("desk_a") && m1.get("y").equals("desk_b"));
++		Map<String, String> m2 = p.assign(List.of("y", "x", "z"), slots);
++		check("sticky despite reorder", m2.get("x").equals("desk_a") && m2.get("y").equals("desk_b") && m2.get("z").equals("terminal"));
++		Map<String, String> m3 = p.assign(List.of("y", "z", "w", "v", "u"), slots);
++		check("vanished frees slot", m3.get("w").equals("desk_a"));
++		check("overflow is explicit", m3.get("v").equals("~1") && m3.get("u").equals("~2") && DeskPool.overflowIndex("~2") == 2);
++		check("occupant lookup", "y".equals(p.occupant("desk_b")) && p.occupant("desk_zzz") == null);
++		List<String> many = new ArrayList<>();
++		for (int i = 0; i < 40; i++) {
++			many.add("id" + i);
++		}
++		Map<String, String> big = p.assign(many, slots);
++		check("40 sessions all placed, unique spots", big.size() == 40 && new java.util.HashSet<>(big.values()).size() == 40);
++	}
++
++	static void phrases() {
++		String t = "Hello there, Logan. This reply has well more than six words in a single clause here and ends";
++		List<String> ph = SpeechPlayback.phrases(t);
++		check("phrases rejoin to text plus trailing space", String.join("", ph).equals(t + " "));
++		check("phrases bounded", ph.stream().allMatch(p -> p.trim().split("\\s+").length <= 6));
++		check("single word", SpeechPlayback.phrases("Done.").equals(List.of("Done. ")));
++	}
++
++	// ------------------------------------------------------------------ capture against a fake relay
++
++	interface Script extends BiConsumer<WebSocket, String> {
++	}
++
++	static final class Relay extends WebSocketServer {
++		final String origin;
++		final List<String> messages = Collections.synchronizedList(new ArrayList<>());
++		final CountDownLatch started = new CountDownLatch(1);
++		final CountDownLatch closed = new CountDownLatch(1);
++		volatile String seenOrigin;
++		volatile String path;
++		volatile int connections;
++		volatile Script onOpen = (c, m) -> {
++		};
++		volatile Script onMessage = (c, m) -> {
++		};
++
++		Relay(String origin) {
++			super(new InetSocketAddress("127.0.0.1", 0));
++			this.origin = origin;
++			setReuseAddr(true);
++		}
++
++		@Override
++		public ServerHandshakeBuilder onWebsocketHandshakeReceivedAsServer(WebSocket conn, Draft draft, ClientHandshake request)
++			throws InvalidDataException {
++			seenOrigin = request.getFieldValue("Origin");
++			if (!origin.equals(seenOrigin)) {
++				throw new InvalidDataException(403, "origin not allowed");
++			}
++			return super.onWebsocketHandshakeReceivedAsServer(conn, draft, request);
++		}
++
++		@Override
++		public void onOpen(WebSocket conn, ClientHandshake handshake) {
++			connections++;
++			path = handshake.getResourceDescriptor();
++			onOpen.accept(conn, "");
++		}
++
++		@Override
++		public void onClose(WebSocket conn, int code, String reason, boolean remote) {
++			closed.countDown();
++		}
++
++		@Override
++		public void onMessage(WebSocket conn, String message) {
++			messages.add(message);
++			onMessage.accept(conn, message);
++		}
++
++		@Override
++		public void onError(WebSocket conn, Exception ex) {
++		}
++
++		@Override
++		public void onStart() {
++			started.countDown();
++		}
++
++		URI uri() {
++			return URI.create("ws://127.0.0.1:" + getPort());
++		}
++
++		static Relay start(String origin) throws Exception {
++			Relay r = new Relay(origin);
++			r.start();
++			r.started.await(5, TimeUnit.SECONDS);
++			return r;
++		}
++
++		void shutdown() {
++			try {
++				stop(500);
++			} catch (InterruptedException e) {
++				Thread.currentThread().interrupt();
++			}
++		}
++	}
++
++	/** Synthetic microphone: chunk i is filled with marker byte (i % 100) + 1; closing ends reads. */
++	static final class FakeMic implements CaptureSession.PcmSource {
++		volatile boolean closed;
++		volatile boolean stopped;
++		int chunk;
++		int pos;
++
++		@Override
++		public int read(byte[] buf, int off, int len) {
++			if (closed || stopped) {
++				return -1;
++			}
++			try {
++				Thread.sleep(4);
++			} catch (InterruptedException e) {
++				return -1;
++			}
++			int n = Math.min(len, CaptureSession.CHUNK_BYTES - pos);
++			java.util.Arrays.fill(buf, off, off + n, (byte) (chunk % 100 + 1));
++			pos += n;
++			if (pos == CaptureSession.CHUNK_BYTES) {
++				pos = 0;
++				chunk++;
++			}
++			return n;
++		}
++
++		@Override
++		public void stop() {
++			stopped = true;
++		}
++
++		@Override
++		public void close() {
++			closed = true;
++		}
++	}
++
++	static final class QueuedMic implements CaptureSession.PcmSource {
++		final ArrayDeque<byte[]> chunks = new ArrayDeque<>();
++		final CountDownLatch empty = new CountDownLatch(1);
++		byte[] tail = new byte[0];
++		int offset;
++		boolean stopped;
++		boolean closed;
++
++		QueuedMic(byte[]... data) {
++			Collections.addAll(chunks, data);
++		}
++
++		@Override
++		public synchronized int read(byte[] buf, int off, int len) {
++			while (chunks.isEmpty() && !stopped && !closed) {
++				empty.countDown();
++				try {
++					wait();
++				} catch (InterruptedException e) {
++					Thread.currentThread().interrupt();
++					return -1;
++				}
++			}
++			if (closed || chunks.isEmpty()) {
++				return -1;
++			}
++			byte[] first = chunks.element();
++			int count = Math.min(len, first.length - offset);
++			System.arraycopy(first, offset, buf, off, count);
++			offset += count;
++			if (offset == first.length) {
++				chunks.remove();
++				offset = 0;
++			}
++			return count;
++		}
++
++		@Override
++		public synchronized void stop() {
++			if (!stopped && tail.length > 0) {
++				chunks.add(tail);
++			}
++			stopped = true;
++			notifyAll();
++		}
++
++		@Override
++		public synchronized void close() {
++			closed = true;
++			notifyAll();
++		}
++	}
++
++	static final class Events implements CaptureSession.Listener, SpeechPlayback.Listener {
++		final List<String> log = Collections.synchronizedList(new ArrayList<>());
++		final CountDownLatch terminal = new CountDownLatch(1);
++		final CountDownLatch startedLatch = new CountDownLatch(1);
++		final CountDownLatch readyLatch = new CountDownLatch(1);
++		volatile String text;
++		volatile String reason;
++
++		@Override
++		public void onReady() {
++			log.add("ready");
++			readyLatch.countDown();
++		}
++
++		@Override
++		public void onWords(String preview) {
++			log.add("words:" + preview);
++		}
++
++		@Override
++		public void onFinished(String t) {
++			log.add("finished");
++			text = t;
++			terminal.countDown();
++		}
++
++		@Override
++		public void onAborted(String r, String recognized) {
++			log.add("aborted");
++			reason = r + " | " + recognized;
++			terminal.countDown();
++		}
++
++		@Override
++		public void onStarted() {
++			log.add("started");
++			startedLatch.countDown();
++		}
++
++		@Override
++		public void onFinished() {
++			log.add("finished");
++			terminal.countDown();
++		}
++
++		@Override
++		public void onFailed(String r) {
++			log.add("failed");
++			reason = r;
++			terminal.countDown();
++		}
++
++		long count(String kind) {
++			synchronized (log) {
++				return log.stream().filter(kind::equals).count();
++			}
++		}
++	}
++
++	static final ExecutorService CLIENT = Executors.newSingleThreadExecutor();
++	static final HttpClient HTTP = HttpClient.newHttpClient();
++	static final CaptureSession.Timing FAST = new CaptureSession.Timing(20_000, 800, 3000);
++	static final CaptureSession.Timing SEGMENTS = new CaptureSession.Timing(400, 800, 3000);
++
++	static CaptureSession capture(Relay r, Events ev, CaptureSession.PcmSource mic) {
++		return capture(r, ev, mic, FAST);
++	}
++
++	static CaptureSession capture(Relay r, Events ev, CaptureSession.PcmSource mic, CaptureSession.Timing timing) {
++		return new CaptureSession(r.uri(), "cap-1", ORIGIN, () -> mic, CLIENT, HTTP, timing, ev);
++	}
++
++	static boolean commits(String m) {
++		return json(m).get("commit").getAsBoolean();
++	}
++
++	static byte[] audio(int bytes, int marker) {
++		byte[] pcm = new byte[bytes];
++		java.util.Arrays.fill(pcm, (byte) marker);
++		return pcm;
++	}
++
++	static byte[] captured(Relay r) {
++		ByteArrayOutputStream out = new ByteArrayOutputStream();
++		synchronized (r.messages) {
++			for (String m : r.messages) {
++				out.writeBytes(Base64.getDecoder().decode(json(m).get("audio_base_64").getAsString()));
++			}
++		}
++		return out.toByteArray();
++	}
++
++	static void committed(WebSocket c, String text) {
++		JsonObject m = new JsonObject();
++		m.addProperty("message_type", "committed_transcript");
++		m.addProperty("text", text);
++		c.send(m.toString());
++	}
++
++	static void captureHappyPath() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		int[] commits = {0};
++		r.onOpen = (c, m) -> c.send("{\"message_type\":\"session_started\"}");
++		r.onMessage = (c, m) -> {
++			if (commits(m)) {
++				commits[0]++;
++				committed(c, "hello world");
++			}
++		};
++		Events ev = new Events();
++		FakeMic mic = new FakeMic();
++		CaptureSession s = capture(r, ev, mic);
++		s.start();
++		ev.readyLatch.await(3, TimeUnit.SECONDS);
++		Thread.sleep(80);
++		s.release();
++		ev.terminal.await(5, TimeUnit.SECONDS);
++		check("capture: Origin header sent", ORIGIN.equals(r.seenOrigin));
++		check("capture: capture_id and manual commits on path", "/?capture_id=cap-1&commit_strategy=manual".equals(r.path));
++		check("capture: exact committed text", "hello world".equals(ev.text));
++		check("capture: one terminal callback", ev.count("finished") == 1 && ev.count("aborted") == 0);
++		check("capture: mic closed", mic.closed);
++		boolean shapes;
++		synchronized (r.messages) {
++			shapes = r.messages.stream().allMatch(m -> {
++				JsonObject o = json(m);
++				int length = Base64.getDecoder().decode(o.get("audio_base_64").getAsString()).length;
++				return "input_audio_chunk".equals(o.get("message_type").getAsString()) && length <= CaptureSession.CHUNK_BYTES
++					&& length % 2 == 0 && m.length() < 65536;
++			});
++		}
++		check("capture: chunk shape and size", shapes);
++		check("capture: exactly one final boundary, no trailing silence", commits[0] == 1 && captured(r).length > 0
++			&& captured(r)[captured(r).length - 1] != 0);
++		r.shutdown();
++	}
++
++	static void captureTwoSegmentsAndEarlyAudio() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		int[] commits = {0};
++		CountDownLatch opened = new CountDownLatch(1);
++		r.onOpen = (c, m) -> opened.countDown();
++		r.onMessage = (c, m) -> {
++			if (commits(m)) {
++				committed(c, ++commits[0] == 1 ? "first part" : "second part");
++			}
++		};
++		byte[] pcm = audio(CaptureSession.CHUNK_BYTES * 6, 7);
++		QueuedMic mic = new QueuedMic(pcm);
++		Events ev = new Events();
++		CaptureSession s = capture(r, ev, mic, SEGMENTS);
++		s.start();
++		mic.empty.await(3, TimeUnit.SECONDS);
++		s.release();
++		opened.await(3, TimeUnit.SECONDS);
++		for (WebSocket c : r.getConnections()) {
++			c.send("{\"message_type\":\"session_started\"}");
++		}
++		ev.terminal.await(5, TimeUnit.SECONDS);
++		check("capture: segments joined exactly", "first part second part".equals(ev.text) && commits[0] == 2);
++		check("capture: preconnection release preserves all early audio", java.util.Arrays.equals(pcm, captured(r)));
++		long segment = 0;
++		boolean bounded = true;
++		for (String m : r.messages) {
++			segment += Base64.getDecoder().decode(json(m).get("audio_base_64").getAsString()).length;
++			bounded &= segment <= SEGMENTS.commitAudioMs() * CaptureSession.RATE * 2 / 1000;
++			if (commits(m)) {
++				segment = 0;
++			}
++		}
++		check("capture: every audio segment explicitly bounded", bounded && segment == 0 && CaptureSession.Timing.DEFAULT.commitAudioMs() <= 20_000);
++		r.shutdown();
++	}
++
++	static void captureFinalPartialFrame() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		r.onOpen = (c, m) -> c.send("{\"message_type\":\"session_started\"}");
++		r.onMessage = (c, m) -> {
++			if (commits(m)) {
++				committed(c, "complete tail");
++			}
++		};
++		QueuedMic mic = new QueuedMic(audio(1002, 3));
++		mic.tail = audio(84, 9);
++		Events ev = new Events();
++		CaptureSession s = capture(r, ev, mic);
++		s.start();
++		mic.empty.await(3, TimeUnit.SECONDS);
++		s.release();
++		ev.terminal.await(5, TimeUnit.SECONDS);
++		byte[] got = captured(r);
++		check("capture: partial frame and stopped source tail preserved", got.length == 1086 && got[1001] == 3 && got[1002] == 9
++			&& got[1085] == 9 && "complete tail".equals(ev.text));
++		check("capture: final commit follows all captured bytes", commits(r.messages.getLast()) && mic.closed);
++		r.shutdown();
++	}
++
++	static void captureDelayedFinalCommit() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		CountDownLatch finalCommit = new CountDownLatch(1);
++		int[] commits = {0};
++		r.onOpen = (c, m) -> c.send("{\"message_type\":\"session_started\"}");
++		r.onMessage = (c, m) -> {
++			if (commits(m)) {
++				if (++commits[0] == 1) {
++					committed(c, "prefix");
++				} else {
++					finalCommit.countDown();
++				}
++			}
++		};
++		QueuedMic mic = new QueuedMic(audio(CaptureSession.CHUNK_BYTES * 6, 4));
++		Events ev = new Events();
++		CaptureSession s = capture(r, ev, mic, SEGMENTS);
++		s.start();
++		mic.empty.await(3, TimeUnit.SECONDS);
++		s.release();
++		finalCommit.await(3, TimeUnit.SECONDS);
++		Thread.sleep(250);
++		check("capture: older commit cannot finish before delayed tail", ev.text == null && ev.terminal.getCount() == 1);
++		for (WebSocket c : r.getConnections()) {
++			c.send("{\"message_type\":\"partial_transcript\",\"text\":\"delayed\"}");
++			committed(c, "delayed tail");
++		}
++		ev.terminal.await(3, TimeUnit.SECONDS);
++		check("capture: waits for final commit then keeps its full text", "prefix delayed tail".equals(ev.text));
++		r.shutdown();
++	}
++
++	static void captureNeverCommitted() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		int[] commits = {0};
++		r.onOpen = (c, m) -> c.send("{\"message_type\":\"session_started\"}");
++		r.onMessage = (c, m) -> {
++			if (commits(m) && ++commits[0] == 1) {
++				committed(c, "start of");
++			}
++		};
++		QueuedMic mic = new QueuedMic(audio(CaptureSession.CHUNK_BYTES * 6, 4));
++		Events ev = new Events();
++		CaptureSession s = capture(r, ev, mic, SEGMENTS);
++		s.start();
++		mic.empty.await(3, TimeUnit.SECONDS);
++		s.release();
++		ev.terminal.await(5, TimeUnit.SECONDS);
++		check("capture: timeout never sends an old complete prefix", ev.text == null && ev.count("aborted") == 1
++			&& ev.reason.startsWith("Recognition did not finish") && ev.reason.endsWith("start of"));
++		r.shutdown();
++	}
++
++	static void captureUnexpectedCommit() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		r.onOpen = (c, m) -> {
++			c.send("{\"message_type\":\"session_started\"}");
++			committed(c, "unsolicited");
++		};
++		Events ev = new Events();
++		CaptureSession s = capture(r, ev, new QueuedMic());
++		s.start();
++		ev.terminal.await(3, TimeUnit.SECONDS);
++		check("capture: unexpected commit fails closed", ev.text == null && ev.reason.startsWith("Speech relay committed an unexpected"));
++		r.shutdown();
++	}
++
++	static void captureReleaseOnBoundary() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		int[] commits = {0};
++		r.onOpen = (c, m) -> c.send("{\"message_type\":\"session_started\"}");
++		r.onMessage = (c, m) -> {
++			if (commits(m)) {
++				commits[0]++;
++				committed(c, "exact boundary");
++			}
++		};
++		QueuedMic mic = new QueuedMic(audio(CaptureSession.CHUNK_BYTES * 4, 4));
++		Events ev = new Events();
++		CaptureSession s = capture(r, ev, mic, SEGMENTS);
++		s.start();
++		mic.empty.await(3, TimeUnit.SECONDS);
++		s.release();
++		ev.terminal.await(3, TimeUnit.SECONDS);
++		check("capture: exact periodic boundary needs no empty extra segment", commits[0] == 1 && "exact boundary".equals(ev.text));
++		r.shutdown();
++	}
++
++	static void captureRelayError() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		r.onOpen = (c, m) -> {
++			c.send("{\"message_type\":\"session_started\"}");
++			c.send("{\"message_type\":\"error\",\"error\":\"Speech recognition: quota\"}");
++		};
++		Events ev = new Events();
++		CaptureSession s = capture(r, ev, new FakeMic());
++		s.start();
++		ev.terminal.await(5, TimeUnit.SECONDS);
++		s.release();
++		Thread.sleep(200);
++		check("capture: relay error aborts, nothing sent", ev.text == null && ev.count("aborted") == 1 && ev.count("finished") == 0);
++		r.shutdown();
++	}
++
++	static void captureOriginRejected() throws Exception {
++		Relay r = Relay.start("http://127.0.0.1:1");
++		Events ev = new Events();
++		FakeMic mic = new FakeMic();
++		CaptureSession s = capture(r, ev, mic);
++		s.start();
++		ev.terminal.await(5, TimeUnit.SECONDS);
++		Thread.sleep(100);
++		check("capture: rejected origin aborts", ev.count("aborted") == 1 && r.connections == 0 && mic.closed);
++		r.shutdown();
++	}
++
++	static void captureCancelled() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		r.onOpen = (c, m) -> c.send("{\"message_type\":\"session_started\"}");
++		Events ev = new Events();
++		FakeMic mic = new FakeMic();
++		CaptureSession s = capture(r, ev, mic);
++		s.start();
++		Thread.sleep(150);
++		s.cancel("identity changed");
++		r.closed.await(3, TimeUnit.SECONDS);
++		// a late commit after cancellation must not produce a send
++		for (WebSocket c : r.getConnections()) {
++			c.send("{\"message_type\":\"committed_transcript\",\"text\":\"late\"}");
++		}
++		s.release();
++		Thread.sleep(300);
++		check("capture: cancel closes socket and mic", r.closed.getCount() == 0 && mic.closed && s.done());
++		check("capture: cancel never finishes", ev.count("finished") == 0 && ev.count("aborted") == 1);
++		r.shutdown();
++	}
++
++	// ------------------------------------------------------------------ speech against a fake relay
++
++	static final class Sink implements SpeechPlayback.PcmSink {
++		final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++		volatile boolean drained;
++		volatile boolean closed;
++
++		@Override
++		public synchronized void write(byte[] pcm, int off, int len) {
++			if (len % 2 != 0) {
++				throw new IllegalArgumentException("half frame");
++			}
++			bytes.write(pcm, off, len);
++		}
++
++		@Override
++		public void drain() {
++			try {
++				Thread.sleep(80);
++			} catch (InterruptedException e) {
++				return;
++			}
++			drained = true;
++		}
++
++		@Override
++		public void close() {
++			closed = true;
++		}
++	}
++
++	static SpeechPlayback speech(Relay r, Events ev, Sink sink, String text) {
++		return new SpeechPlayback(r.uri(), "current", ORIGIN, text, () -> sink, CLIENT, HTTP, new SpeechPlayback.Listener() {
++			@Override
++			public void onStarted() {
++				ev.onStarted();
++			}
++
++			@Override
++			public void onFinished() {
++				ev.text = sink.drained ? "drained" : "early";
++				ev.onFinished();
++			}
++
++			@Override
++			public void onFailed(String reason) {
++				ev.onFailed(reason);
++			}
++		});
++	}
++
++	static void speechHappyPath() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		byte[] pcm = new byte[9600];
++		for (int i = 0; i < pcm.length; i++) {
++			pcm[i] = (byte) (i * 7);
++		}
++		r.onMessage = (c, m) -> {
++			if (json(m).get("text").getAsString().isEmpty()) {
++				c.send("{\"audio\":\"" + Base64.getEncoder().encodeToString(java.util.Arrays.copyOfRange(pcm, 0, 4801)) + "\"}");
++				c.send("{\"audio\":\"" + Base64.getEncoder().encodeToString(java.util.Arrays.copyOfRange(pcm, 4801, pcm.length)) + "\"}");
++				c.send("{\"isFinal\":true}");
++			}
++		};
++		String text = "Here is the reply, read aloud. It has quite a few words so it is split into phrases";
++		Events ev = new Events();
++		Sink sink = new Sink();
++		SpeechPlayback p = speech(r, ev, sink, text);
++		p.start();
++		ev.terminal.await(5, TimeUnit.SECONDS);
++		StringBuilder sent = new StringBuilder();
++		String last;
++		synchronized (r.messages) {
++			for (String m : r.messages) {
++				sent.append(json(m).get("text").getAsString());
++			}
++			last = r.messages.isEmpty() ? null : r.messages.getLast();
++		}
++		check("speech: Origin header and ?tts=current", ORIGIN.equals(r.seenOrigin) && "/?tts=current".equals(r.path));
++		check("speech: text sent completely, then empty flush", sent.toString().equals(text + " ") && "{\"text\":\"\"}".equals(last));
++		check("speech: all PCM played in whole frames", java.util.Arrays.equals(sink.bytes.toByteArray(), pcm));
++		check("speech: finished once, only after drain", ev.count("finished") == 1 && "drained".equals(ev.text) && ev.count("failed") == 0);
++		r.shutdown();
++	}
++
++	static void speechRelayError() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		r.onMessage = (c, m) -> {
++			if (json(m).get("text").getAsString().isEmpty()) {
++				c.send("{\"error\":\"Speech stream failed\"}");
++				c.close();
++			}
++		};
++		Events ev = new Events();
++		Sink sink = new Sink();
++		speech(r, ev, sink, "A short reply.").start();
++		ev.terminal.await(5, TimeUnit.SECONDS);
++		Thread.sleep(150);
++		check("speech: relay error fails, never heard", ev.count("failed") == 1 && ev.count("finished") == 0 && sink.closed);
++		r.shutdown();
++	}
++
++	static void speechCancelled() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		CountDownLatch release = new CountDownLatch(1);
++		r.onMessage = (c, m) -> {
++			if (json(m).get("text").getAsString().isEmpty()) {
++				c.send("{\"audio\":\"" + Base64.getEncoder().encodeToString(new byte[4800]) + "\"}");
++				new Thread(() -> {
++					try {
++						release.await(3, TimeUnit.SECONDS);
++						c.send("{\"isFinal\":true}");
++					} catch (Exception ignored) {
++						// socket closed by the cancel
++					}
++				}).start();
++			}
++		};
++		Events ev = new Events();
++		Sink sink = new Sink();
++		SpeechPlayback p = speech(r, ev, sink, "Stop me halfway through this sentence please.");
++		p.start();
++		ev.startedLatch.await(5, TimeUnit.SECONDS);
++		p.cancel();
++		release.countDown();
++		Thread.sleep(400);
++		check("speech: cancel silences callbacks", ev.count("started") == 1 && ev.count("finished") == 0 && ev.count("failed") == 0);
++		check("speech: cancel closes sink and socket", sink.closed && p.isDone() && r.closed.getCount() == 0);
++		r.shutdown();
++	}
++
++	static void speechTooLong() throws Exception {
++		Relay r = Relay.start(ORIGIN);
++		Events ev = new Events();
++		Sink sink = new Sink();
++		speech(r, ev, sink, "x".repeat(SpeechPlayback.MAX_CHARS + 1)).start();
++		ev.terminal.await(3, TimeUnit.SECONDS);
++		check("speech: over-long text refused locally", ev.count("failed") == 1 && r.connections == 0);
++		r.shutdown();
++	}
++
++	// ------------------------------------------------------------------ helpers
++
++	static JsonObject json(String s) {
++		return JsonParser.parseString(s).getAsJsonObject();
++	}
++
++	static void check(String name, boolean ok) {
++		if (ok) {
++			passed++;
++		} else {
++			failures.add(name);
++		}
++	}
++}
+diff --git a/mod/src/main/resources/assets/agentcraft/lang/en_us.json b/mod/src/main/resources/assets/agentcraft/lang/en_us.json
+index eca3c1c..297ac87 100644
+--- a/mod/src/main/resources/assets/agentcraft/lang/en_us.json
++++ b/mod/src/main/resources/assets/agentcraft/lang/en_us.json
+@@ -35,5 +35,8 @@
+   "key.category.agentcraft.agentcraft": "AgentCraft",
+   "key.agentcraft.console": "Open the console",
+   "key.agentcraft.console_terminal": "Console (looking at a terminal)",
+-  "key.agentcraft.decisions": "Answer decisions"
++  "key.agentcraft.decisions": "Answer decisions",
++  "key.agentcraft.talk": "Talk to the character you look at (hold)",
++  "key.agentcraft.read_reply": "Read the reply of the character you look at",
++  "key.agentcraft.stop_audio": "Stop reply audio"
+ }
+diff --git a/tools/desk-harness.sh b/tools/desk-harness.sh
+new file mode 100755
+index 0000000..928d4da
+--- /dev/null
++++ b/tools/desk-harness.sh
+@@ -0,0 +1,14 @@
++#!/usr/bin/env bash
++# Pure-Java checks of the Jev Desk client logic (no Minecraft, mic, speaker or live Desk sessions).
++# Needs JDK 25 and the Gradle cache populated by one mod build (GRADLE_USER_HOME, default <repo>/.gradle-home).
++set -euo pipefail
++root=$(cd "$(dirname "$0")/.." && pwd)
++cache=${GRADLE_USER_HOME:-$root/.gradle-home}/caches/modules-2/files-2.1
++jar() { find "$cache/$1" -name "$2-[0-9]*.jar" ! -name '*sources*' | sort | tail -n 1; }
++cp="$(jar com.google.code.gson gson):$(jar org.jspecify jspecify):$(jar org.java-websocket Java-WebSocket):$(jar org.slf4j slf4j-api)"
++out=$(mktemp -d)
++trap 'rm -rf "$out"' EXIT
++src=$root/mod/src/client/java/dev/agentcraft/client/desk
++javac -d "$out" -cp "$cp" "$src/DeskProtocol.java" "$src/TranscriptDraft.java" "$src/DeskPool.java" "$src/CaptureSession.java" \
++	"$src/SpeechPlayback.java" "$root/mod/src/deskTest/java/dev/agentcraft/client/desk/DeskHarness.java"
++java -Xmx256m -cp "$out:$cp" dev.agentcraft.client.desk.DeskHarness 2>&1 | grep -v '^SLF4J'

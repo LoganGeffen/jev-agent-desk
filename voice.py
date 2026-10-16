@@ -180,8 +180,12 @@ class Voice:
         if not self.config()["configured"]:
             browser.send(json.dumps({"message_type": "error", "error": "ElevenLabs is not configured"}))
             return
+        commit_strategy = query.get('commit_strategy', ['vad'])[0]
+        if commit_strategy not in ('vad', 'manual'):
+            browser.send(json.dumps({'message_type': 'error', 'error': 'Unknown recognition commit strategy'}))
+            return
         params = urlencode({"model_id": "scribe_v2_realtime", "audio_format": "pcm_16000",
-                            "commit_strategy": "vad", "vad_silence_threshold_secs": 1.2,
+                            "commit_strategy": commit_strategy, "vad_silence_threshold_secs": 1.2,
                             "language_code": "en"})
         started = time.monotonic()
         audio_chunks = 0
@@ -198,9 +202,12 @@ class Voice:
                             body = json.loads(raw)
                             if body.get("message_type") != "input_audio_chunk" or not isinstance(body.get("audio_base_64"), str):
                                 raise ValueError("Invalid audio chunk")
+                            if 'commit' in body and not isinstance(body['commit'], bool):
+                                raise ValueError("Invalid audio commit")
                             chunk_bytes = len(base64.b64decode(body["audio_base_64"], validate=True))
                             provider.send(json.dumps({"message_type": "input_audio_chunk",
-                                                      "audio_base_64": body["audio_base_64"], "sample_rate": 16000}))
+                                                      "audio_base_64": body["audio_base_64"], "sample_rate": 16000,
+                                                      **({'commit': body.get('commit', False)} if commit_strategy == 'manual' else {})}))
                             audio_chunks += 1
                             audio_bytes += chunk_bytes
                             if audio_chunks == 1:

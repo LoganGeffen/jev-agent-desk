@@ -193,7 +193,7 @@ def stop_attached_process(pid, started):
 
 def attach_start(socket, source_session, view_session, run_dir=ATTACH_RUN, port=0,
                  ask_key=False, reuse_private_auth=True, environment=None, public_origin=None,
-                 voice_port=0, independent_selection=False):
+                 voice_port=0, independent_selection=False, minecraft_port=None):
     run_dir = Path(run_dir).resolve()
     owner_path = attach_owner(run_dir)
     if owner_path.exists():
@@ -203,6 +203,7 @@ def attach_start(socket, source_session, view_session, run_dir=ATTACH_RUN, port=
                view_session=view_session)
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     (run_dir / 'url').unlink(missing_ok=True)
+    (run_dir / 'minecraft-url').unlink(missing_ok=True)
     if environment is None:
         environment = private_web_environment() if reuse_private_auth else dict(os.environ)
     if ask_key:
@@ -213,6 +214,8 @@ def attach_start(socket, source_session, view_session, run_dir=ATTACH_RUN, port=
     if public_origin:
         command_line.extend(['--public-origin', public_origin])
     command_line.extend(['--voice-port', str(voice_port)])
+    if minecraft_port is not None:
+        command_line.extend(['--minecraft-port', str(minecraft_port)])
     if independent_selection:
         command_line.append('--independent-selection')
     pid = spawn_attached_web(command_line, environment, run_dir / 'web.log')
@@ -223,6 +226,7 @@ def attach_start(socket, source_session, view_session, run_dir=ATTACH_RUN, port=
     owner = {'kind': 'attached-web', 'pid': pid, 'started': started,
              'socket': socket, 'source_session': source_session, 'view_session': view_session,
              'port': port, 'voice_port': voice_port, 'public_origin': public_origin,
+             'minecraft_port': minecraft_port,
              'independent_selection': independent_selection}
     temporary = owner_path.with_suffix('.tmp')
     temporary.write_text(json.dumps(owner, indent=2) + '\n')
@@ -239,6 +243,8 @@ def attach_start(socket, source_session, view_session, run_dir=ATTACH_RUN, port=
                     raise RuntimeError('Attached web server reported a different tmux target')
                 print(f"Page: {url}\nSource: {source_session}\nView: {view_session}")
                 print(f"Jev configured: {state['api_configured']}\nVoice configured: {state['voice']['configured']}")
+                if minecraft_port is not None:
+                    print(f"Minecraft: {(run_dir / 'minecraft-url').read_text().strip()}")
                 print(f"Stop: {sys.executable} {ROOT / 'launch.py'} attach-stop --run-dir {run_dir}")
                 return state
             if process_started(pid) != started:
@@ -249,6 +255,7 @@ def attach_start(socket, source_session, view_session, run_dir=ATTACH_RUN, port=
         stop_attached_process(pid, started)
         owner_path.unlink(missing_ok=True)
         (run_dir / 'url').unlink(missing_ok=True)
+        (run_dir / 'minecraft-url').unlink(missing_ok=True)
         raise
 
 
@@ -259,6 +266,7 @@ def attach_stop(run_dir=ATTACH_RUN):
     stop_attached_process(pid, owner['started'])
     attach_owner(run_dir).unlink()
     (run_dir / 'url').unlink(missing_ok=True)
+    (run_dir / 'minecraft-url').unlink(missing_ok=True)
     print('Stopped only the attached Jev web process. The target tmux server was not changed.')
 
 
@@ -269,7 +277,8 @@ def attach_restart(run_dir):
     return attach_start(owner['socket'], owner['source_session'], owner['view_session'], run_dir,
                         port=owner.get('port', 0), environment=environment,
                         public_origin=owner.get('public_origin'), voice_port=owner.get('voice_port', 0),
-                        independent_selection=owner.get('independent_selection', False))
+                        independent_selection=owner.get('independent_selection', False),
+                        minecraft_port=owner.get('minecraft_port'))
 
 
 def add_codex(label):
@@ -345,6 +354,7 @@ if __name__ == "__main__":
     parser.add_argument('--auth-from-run', type=Path)
     parser.add_argument('--public-origin')
     parser.add_argument('--voice-port', type=int, default=0)
+    parser.add_argument('--minecraft-port', type=int)
     parser.add_argument('--independent-selection', action='store_true')
     parser.add_argument('--provider', choices=('claude', 'codex'))
     parser.add_argument('--workspace', type=Path)
@@ -377,7 +387,8 @@ if __name__ == "__main__":
                          run_dir=args.run_dir, port=args.port, ask_key=args.ask_key,
                          environment=attached_environment(args.auth_from_run) if args.auth_from_run else None,
                          public_origin=args.public_origin, voice_port=args.voice_port,
-                         independent_selection=args.independent_selection)
+                         independent_selection=args.independent_selection,
+                         minecraft_port=args.minecraft_port)
         elif args.action == 'attach-stop':
             attach_stop(args.run_dir)
         elif args.action == 'attach-status':

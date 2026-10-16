@@ -1,0 +1,12 @@
+{
+  "upstream": "https://github.com/blendi-remade/agentcraft",
+  "upstream_commit": "8fe3ad23489b06f9142c6382bc23d31090c6b406",
+  "local_commit": "48828bd1b3831e1c20e71373ca16ab0beb58d89a",
+  "source_tree": "499f7e8d0fc3b77bbb6f1afea67a356a341856dd",
+  "patch_sha256": "31363c07aba4ac3ab9b872fe210909bc9726884174ad173c3fdef4ddf2ef340a",
+  "jar_sha256": "9335917f151ee56721d1dc61d8173bc716af307b42bb4a3b83578e84d4c9d5da",
+  "minecraft": "26.3",
+  "java": 25,
+  "fabric_loader": "0.19.5",
+  "fabric_api": "0.161.0+26.3"
+}

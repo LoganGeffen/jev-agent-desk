@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import threading
 import unittest
@@ -134,6 +135,52 @@ class VoiceTests(unittest.TestCase):
                     {**good, 'charStartTimesMs': [-1]}, {**good, 'charDurationsMs': [True]}, {**good, 'chars': ['x' * 9]},
                     {'chars': ['a'] * 4001, 'charStartTimesMs': [0] * 4001, 'charDurationsMs': [1] * 4001}]:
             self.assertIsNone(forwarded_alignment({'alignment': bad}))
+
+    def test_manual_recognition_preserves_explicit_audio_boundaries_without_changing_browser_vad(self):
+        class Socket:
+            def __init__(self, frames, path='/'):
+                self.frames, self.sent = frames, []
+                self.request = SimpleNamespace(path=path)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                return iter(map(json.dumps, self.frames))
+
+            def send(self, message):
+                self.sent.append(json.loads(message))
+
+            def close(self):
+                pass
+
+        audio = {'message_type': 'input_audio_chunk', 'audio_base_64': 'AAE='}
+        transcripts = [{'message_type': 'session_started'}, {'message_type': 'committed_transcript', 'text': 'whole turn'}]
+        for path, strategy in [('/', 'vad'), ('/?commit_strategy=manual', 'manual')]:
+            with self.subTest(strategy=strategy):
+                browser = Socket([audio, {**audio, 'commit': True}], path)
+                provider = Socket(transcripts)
+                with patch.dict(os.environ, {'ELEVENLABS_API_KEY': 'fake-key', 'ELEVENLABS_VOICE_ID': 'voice'}), \
+                        patch('voice.connect', return_value=provider) as dial:
+                    self.voice.relay(browser)
+                self.assertIn('commit_strategy=' + strategy, dial.call_args.args[0])
+                expected = [{**audio, 'sample_rate': 16000}, {**audio, 'sample_rate': 16000}]
+                if strategy == 'manual':
+                    expected[0]['commit'], expected[1]['commit'] = False, True
+                self.assertEqual(provider.sent, expected)
+                self.assertEqual(browser.sent, transcripts)
+
+        for path, frames in [('/?commit_strategy=unknown', [audio]),
+                             ('/?commit_strategy=manual', [{**audio, 'commit': 'true'}])]:
+            with self.subTest(path=path, invalid=frames):
+                browser, provider = Socket(frames, path), Socket([])
+                with patch.dict(os.environ, {'ELEVENLABS_API_KEY': 'fake-key', 'ELEVENLABS_VOICE_ID': 'voice'}), \
+                        patch('voice.connect', return_value=provider):
+                    self.voice.relay(browser)
+                self.assertEqual(provider.sent, [])
 
     def test_missing_key_and_invalid_text_do_not_call_provider(self):
         with patch.dict("os.environ", {}, clear=True), patch("voice.urlopen") as send:

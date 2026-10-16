@@ -242,6 +242,43 @@ target before selection, then closes Visuals for that tab; a missing or replaced
 target produces a visible stale message without fallback. Open state stays in the
 push database and never updates the audio heard ledger.
 
+## Minecraft client
+
+`minecraft_bridge.py` is an optional native WebSocket view of the same `Playground`
+instance, enabled by `--minecraft-port` in `server.py` and `launch.py`. It speaks
+AgentCraft protocol v1 snapshots with additional `desk` configuration and
+`deskSessions` records. It binds only to loopback and rejects browser Origins and
+non-loopback Hosts. The existing voice relay remains separate, accepts the Desk
+HTTP Origin and keeps provider credentials server-side. The bridge advertises its
+raw loopback voice socket even when the browser uses a private HTTPS proxy.
+
+A character ID hashes the exact tab, pane and process/conversation identity.
+Every send revalidates that identity and delegates unchanged text to
+`Playground.submit_literal`; it never resolves a character by its display name.
+The bridge's instance UUID fences requests across restarts. `minecraft.sqlite3`
+records request UUID, exact input and receipt before delivery; unfinished records
+become uncertain on restart and never replay. Foreman task/merge controls are
+unsupported for these existing conversations.
+
+Snapshots use the native pane activity plus `AttentionQueue` for approach
+behavior. `desk.reply` revalidates the current reply before and after preparation,
+preserves its original and issues a connection-owned playback token. An optional
+expected reply ID prevents substitution after a snapshot. Only `desk.heard` for
+that token and the still-current reply acknowledges full playback; cancellation,
+disconnect and newer replies invalidate the acknowledgement. Required-input
+classification reuses the existing attention judgment on explicit readback.
+
+For automatic speech after the user's own message, `replyRequestId` is included
+only when `ReplyWatch` matches that request to the exact current target, turn and
+reply text. A different reply ID alone does not establish this relationship.
+The client captures the character/bridge identity at microphone onset and uses
+generation fences for recognition, delivery and audio cancellation. Its native
+Java Sound path runs on Windows; WSL still owns Desk and the existing sessions.
+Native capture opts into the voice relay's `commit_strategy=manual`, commits at
+20-second audio boundaries and release, and waits for every commit acknowledgement
+after draining captured audio. A deadline never sends a partial transcript.
+The browser's default voice relay remains on its existing VAD strategy.
+
 ## Direct path
 
 Pane-mode typed and spoken drafts converge on `/api/request`. The endpoint uses

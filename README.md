@@ -154,6 +154,41 @@ record. The Jarvis ledger in the run directory does survive a restart or crash (
 [Runtime store and recovery](#runtime-store-and-recovery)); legacy direct-mode
 pending requests and pane selection are not restored.
 
+## Minecraft interface
+
+An optional AgentCraft client presents the same identified Desk conversations as
+characters. Desk retains session history, identity validation and message delivery.
+The game does not start replacement agents or manage task assignments and merges.
+
+Enable the native loopback bridge when attaching Desk:
+
+```sh
+python launch.py attach-start \
+  --socket /path/to/tmux.sock --source-session main --view-session main \
+  --independent-selection --run-dir .run/minecraft --minecraft-port 7878
+```
+
+The launcher prints the bridge URL and preserves this setting on
+`attach-restart`. The bridge is disabled unless `--minecraft-port` is supplied.
+Voice uses Desk's existing ElevenLabs configuration, keeping credentials in WSL.
+The native Windows client can reach both services through mirrored WSL loopback.
+
+Characters work at their stations and approach when a current reply is available
+or input is needed. Reply ready is distinct from overall task completion. Look at
+a character and hold **V** to speak to that captured conversation. **R** reads its
+current reply; **B** stops audio independently of the agent. Right-click opens its
+card for typed messages and the original reply text. Looking elsewhere while
+speaking does not change the recipient. Replaced or unresolved conversations block
+delivery, and uncertain sends never replay automatically.
+
+Automatic follow-up speech requires Desk's exact message/reply correlation.
+Unrelated later turns remain quiet. Reading or cancelling audio does not mark a
+reply heard; only full playback completion does. A request for required input
+remains pending after listening.
+
+See [Minecraft setup](minecraft/README.md) for the pinned mod source, Windows
+launcher and verification limits.
+
 ## Jarvis conversation
 
 Jarvis is the default target of the message box. Each turn runs a fresh, isolated

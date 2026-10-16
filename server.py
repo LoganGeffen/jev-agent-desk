@@ -1474,6 +1474,7 @@ if __name__ == "__main__":
     parser.add_argument("--independent-selection", action="store_true")
     parser.add_argument("--public-origin")
     parser.add_argument("--voice-port", type=int, default=0)
+    parser.add_argument("--minecraft-port", type=int)
     args = parser.parse_args()
     if args.public_origin and not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]+)?", args.public_origin):
         parser.error("public-origin must be an exact HTTPS origin")
@@ -1484,13 +1485,24 @@ if __name__ == "__main__":
                      independent_selection=args.independent_selection)
     server = make_server(app, args.port, args.public_origin)
     url = f"http://127.0.0.1:{server.server_port}"
-    app.voice.start(url, port=args.voice_port, public_origin=args.public_origin)
+    voice_server = app.voice.start(url, port=args.voice_port, public_origin=args.public_origin)
+    minecraft = None
+    if args.minecraft_port is not None:
+        from minecraft_bridge import MinecraftBridge
+        minecraft = MinecraftBridge(app, url,
+                                    f"ws://127.0.0.1:{voice_server.socket.getsockname()[1]}",
+                                    port=args.minecraft_port)
+        minecraft_port = minecraft.start()
+        (args.run_dir / "minecraft-url").write_text(f"ws://127.0.0.1:{minecraft_port}")
     (args.run_dir / "url").write_text(url)
     print(url, flush=True)
     app.readback_preparation.start(app.readback_agents)
     try:
         server.serve_forever()
     finally:
+        if minecraft:
+            minecraft.stop()
+        voice_server.shutdown()
         app.readback_preparation.stop()
         app.readbacks.pool.shutdown(wait=True, cancel_futures=True)
         app.jarvis_store.close()

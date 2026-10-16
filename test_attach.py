@@ -4,8 +4,9 @@ import tempfile
 import unittest
 from urllib.request import Request, urlopen
 
-from launch import attach_start, attach_status, attach_stop
+from launch import attach_start, attach_status, attach_stop, attach_restart
 from server import tmux
+from websockets.sync.client import connect
 
 
 class AttachLifecycleTests(unittest.TestCase):
@@ -64,6 +65,27 @@ class AttachLifecycleTests(unittest.TestCase):
             self.assertEqual(tmux(self.socket, "display-message", "-p", "-t", f"={session}:",
                                   "#{session_name}"), session)
         self.assertFalse((self.run / "owner.json").exists())
+
+    def test_minecraft_bridge_is_opt_in_and_survives_attached_restart(self):
+        attach_start(self.socket, 'source', 'desktop', self.run,
+                     reuse_private_auth=False, independent_selection=True, minecraft_port=0)
+        self.addCleanup(lambda: attach_stop(self.run) if (self.run / 'owner.json').exists() else None)
+
+        def snapshot():
+            with connect((self.run / 'minecraft-url').read_text()) as client:
+                client.send(json.dumps({'v': 1, 'type': 'hello', 'protocol': 1, 'client': 'mod'}))
+                return json.loads(client.recv(timeout=3))
+
+        before = snapshot()
+        self.assertTrue(before['desk']['enabled'])
+        self.assertEqual(before['agents'], [])
+        self.assertTrue(before['desk']['voiceUrl'].startswith('ws://127.0.0.1:'))
+        attach_restart(self.run)
+        after = snapshot()
+        self.assertNotEqual(before['desk']['sessionId'], after['desk']['sessionId'])
+        self.assertEqual(attach_status(self.run)['minecraft_port'], 0)
+        self.assertEqual(tmux(self.socket, 'display-message', '-p', '-t', '=desktop:',
+                              '#{window_id}'), self.first)
 
 
 if __name__ == "__main__":
