@@ -111,6 +111,22 @@ class VisualWorkspaceBrowserTests(unittest.TestCase):
             return route.fulfill(body=path.read_bytes(), content_type='text/css' if path.suffix == '.css' else 'text/javascript')
         return route.fulfill(status=404, body='Not found')
 
+    def test_reply_link_receipt_opens_exact_saved_version_even_during_refresh_throttle(self):
+        source = (ROOT / 'index.html').read_text()
+        handler = source[source.index("    document.addEventListener('desk-open-output'"):source.index('    const voice = new VoiceControls')]
+        self.page.add_script_tag(content='const visuals = view;\n' + handler)
+        self.page.evaluate('view.close()')
+        self.page.evaluate("""() => {
+          view.lastRefresh = Date.now();
+          document.dispatchEvent(new CustomEvent('desk-open-output', {detail: {
+            target: {tab: '@a', pane: '%a', identity: 'a:original'},
+            receipt: {workspace_id: 'workspace-a', creation_id: 'text', version_id: 'text-1'}
+          }}));
+        }""")
+        self.page.wait_for_function("view.open && view.choice().version === 'text-1'")
+        self.page.wait_for_selector('.visual-preview pre')
+        self.assertIn('literal source', self.page.locator('.visual-preview').inner_text())
+
     def test_saved_renderers_versions_and_isolation(self):
         def pick(version):
             self.page.locator('.creation-picker summary').click()
