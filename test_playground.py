@@ -133,6 +133,7 @@ class PlaygroundTests(unittest.TestCase):
         self.assertEqual({tab['id'] for tab in self.app.observe()['tabs']}, before | {created['id']})
 
     def test_agent_start_accepts_only_exact_shell_and_named_provider(self):
+        tmux(self.socket, 'set-option', '-g', 'default-shell', '/bin/sh')
         state = self.app.create_tab('New conversation', 'workspace')
         tab = next(tab for tab in state['tabs'] if tab['id'] == state['selected'])
         pane = tab['panes'][0]
