@@ -132,7 +132,8 @@ class VisualWorkspace {
     this.liveStatus('disconnected', 'Desk disconnected. The browser view is unavailable.');
   }
 
-  async refresh() {
+  async refresh(force = false) {
+    if (force) { this.request?.abort(); this.request = null; this.lastRefresh = 0; }
     if (!this.context || this.request || Date.now() - this.lastRefresh < 2000) return;
     const context = this.context;
     const epoch = this.epoch;

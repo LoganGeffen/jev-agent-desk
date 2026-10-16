@@ -41,7 +41,14 @@ def display_turns(turns, before=None):
             if item['type'] in ('reasoning', 'thinking', 'redacted_thinking'):
                 continue
             if item['type'] in ('userMessage', 'agentMessage'):
-                items.append(visible_item(item))
+                shown = visible_item(item)
+                if item['type'] == 'agentMessage':
+                    from linked_files import local_links
+                    links = local_links(item.get('text', ''))
+                    if links:
+                        shown['local_links'] = links
+                        shown['link_before'] = before
+                items.append(shown)
             else:
                 text = item_text(item)
                 items.append({**{key: item[key] for key in ('id', 'type', 'tool', 'status') if key in item},

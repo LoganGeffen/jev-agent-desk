@@ -1163,7 +1163,7 @@ def make_server(playground, port=0, public_origin=None):
             if self.path not in ("/api/jarvis/turn", "/api/jarvis/turn-decision", "/api/jarvis/cancel", "/api/jarvis/playback", "/api/request", "/api/select", "/api/input", "/api/speech", "/api/spoken-version", '/api/replies/heard',
                                  "/api/voice-event", "/api/groups/create", "/api/groups/rename",
                                  "/api/tabs/create", "/api/tabs/rename", "/api/tabs/move", "/api/panes/start-agent",
-                                 "/api/tabs/close", "/api/panes/close", "/api/scroll", "/api/history", "/api/history/details", "/api/agents/settings", "/api/actions",
+                                 "/api/tabs/close", "/api/panes/close", "/api/scroll", "/api/history", "/api/history/details", "/api/history/file", "/api/agents/settings", "/api/actions",
                                  '/api/close/confirm', '/api/close/cancel', '/api/clarification',
                                  '/api/push/state', '/api/push/subscribe', '/api/push/unsubscribe',
                                  '/api/push/test', '/api/push/mute', '/api/push/open'):
@@ -1367,6 +1367,12 @@ def make_server(playground, port=0, public_origin=None):
                     if set(body) - {'tab', 'pane', 'identity', 'before', 'agent_id'} or not {'tab', 'pane', 'identity'} <= set(body):
                         raise ValueError('An exact conversation is required')
                     self.send(200, playground.conversation_history(**body))
+                    return
+                if self.path == '/api/history/file':
+                    from linked_files import publish_link
+                    if set(body) - {'target', 'href', 'turn_id', 'item_id', 'before'} or not {'target', 'href', 'turn_id', 'item_id'} <= set(body):
+                        raise ValueError('An exact reply file link is required')
+                    self.send(200, publish_link(playground, **body))
                     return
                 if self.path == '/api/history/details':
                     required = {'tab', 'pane', 'identity', 'turn_id', 'item_index', 'item_key'}

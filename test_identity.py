@@ -132,6 +132,13 @@ class DaemonIdentityTests(unittest.TestCase):
         (self.peer / 'fd' / '0').unlink()
         self.assertIsNone(self.live('Same name | user')['thread_id'])
 
+    def test_daemon_session_id_title_tracks_fresh_and_cleared_threads(self):
+        self.assertEqual(self.live(ROOT)['thread_id'], ROOT)
+        self.assertEqual(self.live(CHILD[:25] + '...')['thread_id'], CHILD)
+        self.assertIsNone(self.live('33333333-3333-4333-8333-333333333333')['thread_id'])
+        (self.peer / 'fd' / '1').unlink()
+        self.assertIsNone(self.live(CHILD)['thread_id'])
+
     def test_unconnected_daemon_cannot_supply_identity(self):
         self.run.return_value.stdout = self.run.return_value.stdout.replace('* 100 ', '* 101 ')
         self.assertIsNone(self.live('Same name | user')['thread_id'])

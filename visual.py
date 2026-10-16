@@ -11,9 +11,9 @@ from urllib.request import Request, urlopen
 from visual_workspace import KINDS, MAX_FILE, MAX_FILES, MAX_VERSION, safe_components, safe_path
 
 
-def read_file(path):
+def read_file(path, trusted_root=None):
     absolute = Path(os.path.abspath(path))
-    safe_components(absolute.parts)
+    safe_components(absolute.relative_to(trusted_root).parts if trusted_root else absolute.parts)
     descriptors = []
     try:
         current = os.open('/', os.O_RDONLY | os.O_DIRECTORY)

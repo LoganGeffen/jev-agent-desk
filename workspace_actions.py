@@ -166,6 +166,8 @@ class WorkspaceActions:
         native.check_target(self.app.socket, agent)
         try:
             tmux(self.app.socket, 'send-keys', '-t', target['pane'], '-l', actual)
+            if provider == 'codex':
+                time.sleep(.2)
             native.check_target(self.app.socket, agent)
             tmux(self.app.socket, 'send-keys', '-t', target['pane'], 'Enter')
         except Exception as error:

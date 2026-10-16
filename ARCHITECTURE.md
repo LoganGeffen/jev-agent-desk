@@ -476,7 +476,13 @@ Jarvis, delivery, terminal control and audio. `server.make_server` creates its s
 and dispatches `/api/visual/*` plus version-scoped `/visual-preview/*` capabilities.
 `visual.py` is the explicit registration helper; it snapshots regular files using
 `openat`-style descriptor traversal with `O_NOFOLLOW`, then uploads bounded bytes.
-The server never reads a supplied local path or proxies an arbitrary URL.
+The server does not proxy arbitrary URLs. An explicit click on a local file link
+in conversation history uses `/api/history/file`: it rechecks the exact reply and
+pane, then snapshots a supported regular file inside the conversation workspace.
+Home-directory conversations also support legacy exports under `.claude/workspace`;
+other hidden paths, credential-shaped names, traversal and symlinks are rejected.
+The saved immutable receipt opens in Visuals. Merely rendering a reply never reads
+or publishes its linked files.
 
 A workspace is keyed by Linux boot ID, tmux server PID/start time, socket device and
 inode, and tmux window ID. Window IDs do not repeat within a server incarnation.

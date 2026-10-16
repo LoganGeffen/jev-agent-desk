@@ -98,6 +98,8 @@ def daemon_conversation(process, title, home, proc):
             held.update(writer_thread_ids(peer, home))
     if not held:
         return None
+    if TITLE_ID.fullmatch(title):
+        return select_conversation(held, title)['thread_id']
     metadata = thread_metadata(home, held)
     matches = {thread for thread, row in metadata.items() if row.get('name') and
                (title == row['name'] or title.startswith(row['name'] + ' | '))}

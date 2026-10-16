@@ -613,6 +613,17 @@
     try { if (['wake', 'always'].includes(localStorage.getItem('jev-mic-activation'))) micActivation = localStorage.getItem('jev-mic-activation'); } catch {}
     const jarvis = new JarvisClient({fetch: (...args) => fetch(...args), newId: () => crypto.randomUUID(), clientId: crypto.randomUUID(),
       retain: record => retainSpeech(record), onChange: renderJarvis});
+    document.addEventListener('desk-open-output', async event => {
+      const {target, receipt} = event.detail;
+      if (visuals.context?.identity !== target.identity) return;
+      await visuals.refresh(true);
+      if (visuals.context?.identity !== target.identity || visuals.workspace?.workspace_id !== receipt.workspace_id) return;
+      Object.assign(visuals.choice(), {creation: receipt.creation_id, version: receipt.version_id});
+      visuals.preference().closed = false;
+      visuals.setMode('creations');
+      visuals.open = true;
+      visuals.renderOpen();
+    });
     const voice = new VoiceControls(submitInput, activeTarget, () => visuals.reference());
     jarvis.voice = voice;
     voice.semantic = inputMode === 'jarvis' ? jarvis.semantic : null;

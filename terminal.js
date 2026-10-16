@@ -128,7 +128,25 @@ class ConversationHistory {
         message.innerHTML = DOMPurify.sanitize(marked.parse(item.text || ''), {
           ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'del', 'blockquote', 'ul', 'ol', 'li', 'pre', 'code', 'h1', 'h2', 'h3', 'h4', 'hr', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'a'],
           ALLOWED_ATTR: ['href', 'title', 'start']});
-        for (const link of message.querySelectorAll('a')) { link.target = '_blank'; link.rel = 'noopener noreferrer'; }
+        for (const link of message.querySelectorAll('a')) {
+          const renderedHref = link.getAttribute('href');
+          const href = Object.keys(item.local_links || {}).find(value => value === renderedHref || encodeURI(value) === renderedHref);
+          if (href) {
+            link.addEventListener('click', async event => {
+              event.preventDefault();
+              const target = this.target;
+              this.status.textContent = 'Opening file…';
+              try {
+                const receipt = await this.post('/api/history/file', {target, href, turn_id: turn.id, item_id: item.id, before: item.link_before});
+                if (this.target !== target) return;
+                this.status.textContent = '';
+                this.element.dispatchEvent(new CustomEvent('desk-open-output', {bubbles: true, detail: {target, receipt}}));
+              } catch (error) {
+                if (this.target === target) this.status.textContent = 'File unavailable: ' + error.message;
+              }
+            });
+          } else { link.target = '_blank'; link.rel = 'noopener noreferrer'; }
+        }
       } else {
         const details = document.createElement('details');
         const summary = document.createElement('summary');

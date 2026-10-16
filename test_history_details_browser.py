@@ -15,6 +15,37 @@ class HistoryDetailsBrowserTests(unittest.TestCase):
         cls.browser.close()
         cls.playwright.stop()
 
+    def test_local_file_link_opens_saved_visual_without_navigation(self):
+        page = self.browser.new_page()
+        try:
+            page.set_content('<div id="history"></div>')
+            for name in ('vendor/marked.min.js', 'vendor/purify.min.js', 'terminal.js'):
+                page.add_script_tag(path=str(Path(__file__).parent / name))
+            page.evaluate("""() => {
+              window.requests = []; window.opened = [];
+              document.addEventListener('desk-open-output', e => opened.push(e.detail));
+              window.reader = new ConversationHistory(document.getElementById('history'), async (url, body) => {
+                requests.push({url, body}); return {workspace_id: 'w', creation_id: 'c', version_id: 'v'};
+              });
+              reader.target = {tab: '@a', pane: '%a', identity: 'original'};
+              const node = document.createElement('article'); reader.element.append(node);
+              reader.renderTurn(node, {id: 't', items: [{id: 'i', type: 'agentMessage',
+                text: '[Draft](</project/my draft.txt>) [Web](https://example.com)',
+                local_links: {'/project/my draft.txt': '/project/my draft.txt'}, link_before: 'older'}]});
+            }""")
+            page.get_by_role('link', name='Draft', exact=True).click()
+            page.wait_for_function('opened.length === 1')
+            self.assertEqual(page.url, 'about:blank')
+            self.assertEqual(page.evaluate('requests[0]'), {'url': '/api/history/file', 'body': {
+                'target': {'tab': '@a', 'pane': '%a', 'identity': 'original'},
+                'href': '/project/my draft.txt', 'turn_id': 't', 'item_id': 'i', 'before': 'older'}})
+            self.assertEqual(page.get_by_role('link', name='Web', exact=True).get_attribute('target'), '_blank')
+            page.evaluate("() => { reader.post = async () => {throw new Error('File missing')}; }")
+            page.get_by_role('link', name='Draft', exact=True).click()
+            page.wait_for_function("document.querySelector('.history-status').textContent.includes('File missing')")
+        finally:
+            page.close()
+
     def test_lazy_details_preserve_nodes_scroll_and_ignore_stale_response(self):
         page = self.browser.new_page(viewport={'width': 390, 'height': 844})
         try:
