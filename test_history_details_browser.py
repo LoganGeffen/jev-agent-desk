@@ -42,7 +42,7 @@ class HistoryDetailsBrowserTests(unittest.TestCase):
             self.assertEqual(page.get_by_role('link', name='Web', exact=True).get_attribute('target'), '_blank')
             page.evaluate("() => { reader.post = async () => {throw new Error('File missing')}; }")
             page.get_by_role('link', name='Draft', exact=True).click()
-            page.wait_for_function("document.querySelector('.history-status').textContent.includes('File missing')")
+            page.wait_for_function("document.querySelector('.history-file-status').textContent.includes('File missing')")
         finally:
             page.close()
 

@@ -135,14 +135,21 @@ class ConversationHistory {
             link.addEventListener('click', async event => {
               event.preventDefault();
               const target = this.target;
-              this.status.textContent = 'Opening file…';
+              let status = link.nextElementSibling;
+              if (!status?.classList.contains('history-file-status')) {
+                status = document.createElement('small');
+                status.className = 'history-file-status';
+                status.setAttribute('role', 'status');
+                link.after(status);
+              }
+              status.textContent = ' Opening file…';
               try {
                 const receipt = await this.post('/api/history/file', {target, href, turn_id: turn.id, item_id: item.id, before: item.link_before});
                 if (this.target !== target) return;
-                this.status.textContent = '';
+                status.textContent = ' Saved in Visuals.';
                 this.element.dispatchEvent(new CustomEvent('desk-open-output', {bubbles: true, detail: {target, receipt}}));
               } catch (error) {
-                if (this.target === target) this.status.textContent = 'File unavailable: ' + error.message;
+                if (this.target === target) status.textContent = ' File unavailable: ' + error.message;
               }
             });
           } else { link.target = '_blank'; link.rel = 'noopener noreferrer'; }

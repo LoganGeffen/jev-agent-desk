@@ -47,6 +47,26 @@ class LinkedFileTests(unittest.TestCase):
                 self.publish(self.root / '.claude' / 'settings.json')
         self.assertEqual(self.app.visual.register.call_count, 1)
 
+    def test_export_outside_workspace_requires_configured_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            exports = Path(directory)
+            png = exports / 'exploded.png'
+            png.write_bytes(b'PNG fixture')
+            with self.assertRaisesRegex(ValueError, 'outside'):
+                self.publish(png)
+            with patch.dict('os.environ', {'JEV_EXPORT_ROOTS': str(exports)}):
+                self.publish(png)
+                body = self.app.visual.register.call_args.args[0]
+                self.assertEqual(body['kind'], 'image')
+                self.assertEqual(base64.b64decode(body['files'][0]['data']), b'PNG fixture')
+                with self.assertRaises(ValueError):
+                    self.publish(exports / '.private' / 'image.png')
+                link = exports / 'alias.png'
+                link.symlink_to(png)
+                with self.assertRaises(OSError):
+                    self.publish(link)
+            self.assertEqual(self.app.visual.register.call_count, 1)
+
     def test_stale_reply_does_not_read_or_publish(self):
         self.app.conversation_history.return_value = {'turns': []}
         with self.assertRaises(ValueError):

@@ -478,7 +478,8 @@ and dispatches `/api/visual/*` plus version-scoped `/visual-preview/*` capabilit
 `openat`-style descriptor traversal with `O_NOFOLLOW`, then uploads bounded bytes.
 The server does not proxy arbitrary URLs. An explicit click on a local file link
 in conversation history uses `/api/history/file`: it rechecks the exact reply and
-pane, then snapshots a supported regular file inside the conversation workspace.
+pane, then snapshots a supported regular file inside the conversation workspace
+or an explicitly configured `JEV_EXPORT_ROOTS` folder (colon-separated absolute paths).
 Home-directory conversations also support legacy exports under `.claude/workspace`;
 other hidden paths, credential-shaped names, traversal and symlinks are rejected.
 The saved immutable receipt opens in Visuals. Merely rendering a reply never reads

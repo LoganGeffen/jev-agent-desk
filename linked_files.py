@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from urllib.parse import unquote
@@ -38,8 +39,10 @@ def publish_link(app, target, href, turn_id, item_id, before=None):
     legacy = Path.home() / '.claude' / 'workspace'
     if path.is_relative_to(legacy) and root == Path.home():
         root = legacy
-    if not path.is_relative_to(root) or '..' in path.parts:
-        raise ValueError('Linked file is outside this conversation workspace')
+    roots = [root, *(Path(value).expanduser() for value in os.environ.get('JEV_EXPORT_ROOTS', '').split(os.pathsep) if value)]
+    root = next((candidate for candidate in roots if candidate.is_absolute() and path.is_relative_to(candidate)), None)
+    if root is None or '..' in path.parts:
+        raise ValueError('Linked file is outside this conversation workspace and configured export folders')
     if root != legacy:
         safe_components(root.parts)
     safe_components(path.relative_to(root).parts)
