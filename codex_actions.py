@@ -161,16 +161,25 @@ def interrupt_turn(socket, agent):
     raise TimeoutError("Interrupt sent, but the session still shows a running turn")
 
 
+def leave_scrollback(socket, pane):
+    if tmux(socket, 'display-message', '-p', '-t', pane, '#{pane_in_mode}') == '1':
+        tmux(socket, 'send-keys', '-X', '-t', pane, 'cancel')
+        if tmux(socket, 'display-message', '-p', '-t', pane, '#{pane_in_mode}') == '1':
+            raise RuntimeError('Could not leave terminal scrollback; submission is unconfirmed')
+
+
 def send_message(socket, agent, text):
     check_target(socket, agent)
     window, pane = agent["window_id"], agent["pane_id"]
     if not agent.get('preserve_focus'):
         focus(socket, window, pane, agent.get("view_session", "tabs"))
+    leave_scrollback(socket, pane)
     tmux(socket, "load-buffer", "-b", "jev-message", "-", input=text)
     tmux(socket, "paste-buffer", "-b", "jev-message", "-d", "-p", "-t", pane)
     # Codex needs the bracketed paste processed before Enter submits it.
     time.sleep(0.2)
     check_target(socket, agent)
+    leave_scrollback(socket, pane)
     tmux(socket, "send-keys", "-t", pane, "Enter")
 
 

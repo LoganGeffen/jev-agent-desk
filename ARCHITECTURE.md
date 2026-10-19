@@ -28,7 +28,9 @@ The browser polls terminal status independently of Jarvis state. Jarvis polling 
 a compact receipt/playback projection and revision ETags; unchanged revisions return
 304 without a body. Full provider context and evidence stay in the internal ledger.
 Direct-send diagnostics observe only the captured target window so unrelated tabs
-do not delay input delivery or change the selected tab.
+do not delay input delivery or change the selected tab. Provider send adapters leave
+tmux scrollback mode before paste and Enter: paste bypasses that mode, but Enter
+otherwise goes to scrollback controls instead of the agent.
 
 **Modules.**
 

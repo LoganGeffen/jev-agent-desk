@@ -4,7 +4,7 @@ import re
 import time
 
 from claude_runtime import read_binding
-from codex_actions import focus, latest_reply, tmux
+from codex_actions import focus, latest_reply, leave_scrollback, tmux
 from pane_identity import process_identity
 
 
@@ -118,10 +118,12 @@ def send_message(socket, agent, text):
     check_target(socket, agent)
     if not agent.get('preserve_focus'):
         focus(socket, agent['window_id'], agent['pane_id'], agent.get('view_session', 'tabs'))
+    leave_scrollback(socket, agent['pane_id'])
     tmux(socket, 'load-buffer', '-b', 'jev-claude-message', '-', input=text)
     tmux(socket, 'paste-buffer', '-b', 'jev-claude-message', '-d', '-p', '-t', agent['pane_id'])
     time.sleep(.2)
     check_target(socket, agent)
+    leave_scrollback(socket, agent['pane_id'])
     tmux(socket, 'send-keys', '-t', agent['pane_id'], 'Enter')
 
 

@@ -71,6 +71,15 @@ class LiteralPaneTests(DisposableDesk):
             self.assertEqual(self.received('Controller'), b'')
             browser.close()
 
+    def test_send_leaves_scrollback_and_delivers_enter(self):
+        from codex_actions import tmux
+        tmux(self.socket, 'copy-mode', '-t', self.target['pane'])
+        self.assertEqual(tmux(self.socket, 'display-message', '-p', '-t', self.target['pane'], '#{pane_in_mode}'), '1')
+        result = self.app.submit_literal('/clear', request_id='scrolled', capture_target=self.target)
+        self.assertEqual(result['delivery'], 'submitted', result)
+        self.assertEqual(self.received('Dog Data'), b'\x1b[200~/clear\x1b[201~\r')
+        self.assertEqual(tmux(self.socket, 'display-message', '-p', '-t', self.target['pane'], '#{pane_in_mode}'), '0')
+
     def test_send_does_not_wait_for_unrelated_panes(self):
         original = self.app.panes
         def selected_only(window):
