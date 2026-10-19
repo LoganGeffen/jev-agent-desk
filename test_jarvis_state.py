@@ -14,6 +14,22 @@ class StateTests(unittest.TestCase):
         self.id = self.turn['turn_id']
         self.state.set_subject(self.id, DOG)
 
+    def test_browser_snapshot_preserves_receipts_without_provider_context(self):
+        turn = self.state.turns[self.id]
+        turn['tool_results'] = {'huge': 'x' * 100000}
+        turn['result'] = {'text': 'Submitted', 'tool_calls': ['x' * 100000],
+                          'readback': {'original': 'Exact reply'}}
+        self.state.evidence['large'] = {'output': 'x' * 100000}
+        self.state.playbacks['p'] = {'client_id': 'client', 'epoch': 1, 'status': 'cancelled', 'alignment': 'x' * 100000}
+        browser = self.state.browser_snapshot()
+        self.assertLess(encoded_size(browser), 3000)
+        self.assertEqual(browser['turns'][self.id]['result'], {'text': 'Submitted', 'readback': {'original': 'Exact reply'}})
+        self.assertEqual(browser['playbacks']['p']['status'], 'cancelled')
+        self.assertEqual(browser['requests'], self.state.requests)
+        browser['turns'][self.id]['result']['text'] = 'changed'
+        self.assertEqual(turn['result']['text'], 'Submitted')
+        self.assertIn('tool_results', self.state.snapshot()['turns'][self.id])
+
     def test_literal_span_and_snapshot_are_exact_and_detached(self):
         draft = self.state.prepare_literal(self.id, 10, len(self.turn['user_text']))
         self.assertEqual(draft['text'], 'café\n x = 1;  ')

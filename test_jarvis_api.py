@@ -44,6 +44,21 @@ class ApiTests(DisposableDesk):
         return self.post('/api/jarvis/turn', {'session_id': self.session, 'text': text,
                                            'request_id': request_id, 'source': source, **fields})
 
+    def test_poll_etag_avoids_retransmitting_unchanged_state(self):
+        with urlopen(self.url + '/api/jarvis/state', timeout=5) as response:
+            etag = response.headers['ETag']
+            state = json.load(response)
+        self.assertNotIn('evidence', state)
+        request = Request(self.url + '/api/jarvis/state', headers={'If-None-Match': etag})
+        with self.assertRaises(HTTPError) as unchanged:
+            urlopen(request, timeout=5)
+        self.assertEqual(unchanged.exception.code, 304)
+        self.assertEqual(unchanged.exception.read(), b'')
+        self.app.jarvis.state.begin_turn('New request', 'poll-new')
+        with urlopen(request, timeout=5) as response:
+            self.assertNotEqual(response.headers['ETag'], etag)
+            self.assertIn('poll-new', json.load(response)['requests'])
+
     def test_explicit_subject_controls_context_delivery_and_duplicate_identity(self):
         target = self.targets['Controller']
         captured = {key: target[key] for key in ('tab', 'pane', 'identity')}
@@ -103,7 +118,9 @@ class ApiTests(DisposableDesk):
         self.assertNotIn('entire task is done', events[0]['text'])
         stored = self.get()['turns'][receipt['turn_id']]['result']
         self.assertEqual(stored['text'], receipt['text'])
-        self.assertEqual(stored['raw_model_text'], 'Sent everything. The entire task is done.')
+        self.assertNotIn('raw_model_text', stored)
+        internal = self.app.jarvis.state.snapshot()['turns'][receipt['turn_id']]['result']
+        self.assertEqual(internal['raw_model_text'], 'Sent everything. The entire task is done.')
         self.turn('What happened?', 'follow')
         self.assertEqual(contexts[-1]['recent_turns'][-1]['assistant_text'], receipt['text'])
         self.assertIn(body.encode(), self.received('Dog Data'))
@@ -254,7 +271,7 @@ class ApiTests(DisposableDesk):
             response = urlopen(request, timeout=5)
             try:
                 self.assertEqual(json.loads(response.readline())['text'], prefix)
-                stored = self.get()['playbacks'][playback['playback_id']]
+                stored = self.app.jarvis.state.snapshot()['playbacks'][playback['playback_id']]
                 self.assertEqual(stored['generated_text'], prefix)
                 self.assertEqual(stored['source_ref']['original'], receipt['readback']['original'])
                 self.assertTrue(stored['rendition_pending'])
@@ -279,7 +296,8 @@ class ApiTests(DisposableDesk):
                 release.set()
                 response.read()
                 response.close()
-        final_record = self.get()['playbacks'][playback['playback_id']]
+        self.assertEqual(self.get()['playbacks'][playback['playback_id']]['status'], 'cancelled')
+        final_record = self.app.jarvis.state.snapshot()['playbacks'][playback['playback_id']]
         self.assertEqual(final_record['generated_text'], prefix)
         self.assertEqual(final_record['status'], 'cancelled')
 

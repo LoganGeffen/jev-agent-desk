@@ -1280,7 +1280,7 @@
     }
 
     async function poll() {
-      try { await Promise.all([refresh(), jarvis.refresh().catch(() => {})]); }
+      try { await refresh(); }
       catch (error) {
         const status = document.querySelector('.rail-status');
         status.dataset.state = 'offline';
@@ -1289,6 +1289,11 @@
         visuals.offline();
       }
       setTimeout(poll, 500);
+    }
+
+    async function pollJarvis() {
+      try { await jarvis.refresh(); } catch {}
+      setTimeout(pollJarvis, 1000);
     }
 
     function setSubmitting(pending) {
@@ -1659,6 +1664,7 @@
     });
     if (speechRecords.length) retainSpeech(speechRecords[0]);
     poll();
+    pollJarvis();
   </script>
 </body>
 </html>

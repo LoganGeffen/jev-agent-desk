@@ -423,6 +423,23 @@ class JarvisState:
             self.changed()
             return copy.deepcopy(playback)
 
+    def browser_snapshot(self):
+        with self.lock:
+            fields = ('turn_id', 'request_id', 'mode', 'source', 'status', 'user_text',
+                      'subject', 'resolved_subject', 'interrupted', 'error')
+            return copy.deepcopy({
+                'session_id': self.session_id, 'revision': self.revision, 'subject': self.subject,
+                'requests': self.requests, 'actions': self.actions,
+                'playbacks': {key: {name: value[name] for name in ('turn_id', 'client_id', 'epoch', 'status', 'heard_prefix') if name in value}
+                              for key, value in self.playbacks.items()},
+                'turns': {key: {**{name: value[name] for name in fields if name in value},
+                                'result': {name: value['result'][name] for name in
+                                           ('text', 'readback', 'view_target', 'available_readback')
+                                           if name in (value.get('result') or {})}}
+                          for key, value in self.turns.items()},
+                'jobs': {key: {name: value[name] for name in ('turn_id', 'status', 'subject') if name in value}
+                         for key, value in self.jobs.items()}})
+
     def snapshot(self):
         with self.lock:
             return copy.deepcopy({key: getattr(self, key) for key in (

@@ -970,3 +970,32 @@ test('visual reference is a separate payload field and does not replace text, su
   assert.equal(s.posts()[0].body.capture_target, undefined);
   assert.equal(s.client.snapshot.subject.tab, '@b');
 });
+
+test('unchanged polling uses ETag and still reconciles lost requests', async () => {
+  const s = setup();
+  let requests = 0;
+  s.client.fetch = async (url, options) => {
+    requests++;
+    if (requests === 1) return {...json(snapshot()), headers: {get: name => name === 'ETag' ? '"s1:1"' : null}};
+    assert.equal(options.headers['If-None-Match'], '"s1:1"');
+    return {status: 304, json: () => { throw new Error('304 has no JSON body'); }};
+  };
+  await s.client.refresh();
+  let reconciled = 0;
+  s.client.pending.set('pending', {id: 'pending'});
+  s.client.reconcile = () => { reconciled++; };
+  await s.client.refresh();
+  assert.equal(reconciled, 1);
+  assert.equal(s.client.snapshot.session_id, 's1');
+});
+
+test('status polling continues when Jarvis polling stalls', async () => {
+  const source = read('index.html');
+  const timers = [];
+  const context = vm.createContext({refresh: async () => {}, jarvis: {refresh: () => new Promise(() => {})},
+    setTimeout: (callback, delay) => timers.push({name: callback.name, delay})});
+  vm.runInContext(source.slice(source.indexOf('    async function poll()'), source.indexOf('    function setSubmitting')), context);
+  vm.runInContext('pollJarvis()', context);
+  await vm.runInContext('poll()', context);
+  assert.deepEqual(timers, [{name: 'poll', delay: 500}]);
+});

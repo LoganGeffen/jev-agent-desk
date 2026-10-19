@@ -295,7 +295,7 @@ class Playground:
                                'tab_name': name})
         return agents
 
-    def observe(self, view_tab=None, view_pane=None):
+    def observe(self, view_tab=None, view_pane=None, *, target_only=False):
         rows = tmux(self.socket, "list-windows", "-t", f"={self.view_session}", "-F",
                     "#{window_id}\t#{window_index}\t#{window_name}\t#{window_active}"
                     "\t#{window_activity}")
@@ -303,6 +303,8 @@ class Playground:
         selected = None
         for row in rows.splitlines():
             window_id, index, name, active, activity = row.split("\t")
+            if target_only and window_id != view_tab:
+                continue
             panes = self.panes(window_id)
             codex = any(pane['codex'] for pane in panes)
             state = activity_state(panes)
@@ -312,7 +314,7 @@ class Playground:
                          "activity": int(activity or 0)})
             if active == "1":
                 selected = window_id
-        if self.independent_selection:
+        if self.independent_selection and not target_only:
             if self.selected_window not in {tab["id"] for tab in tabs}:
                 self.selected_window = selected
             selected = self.selected_window
@@ -404,7 +406,9 @@ class Playground:
         if getattr(self, "visual", None):
             for tab in snapshot["tabs"]:
                 tab["workspace_id"] = self.visual.workspace(tab["id"])
-        return {**snapshot, "latest": self.latest, "read_output": self.read_output,
+        return {**snapshot, "latest": {key: value for key, value in self.latest.items()
+                           if key not in ('before', 'after', 'input', 'response', 'execution')} if self.latest else None,
+                "read_output": self.read_output,
                 'pending_close': self.pending_close,
                 'pending_clarification': self.pending_clarification,
                 'request_results': list(self.recent_requests.values()),
@@ -441,7 +445,7 @@ class Playground:
                     pane = self.validate_pane(capture_target['tab'], capture_target['pane'], capture_target['identity'])
                     if not pane.get('agent') or not pane.get('thread_id'):
                         raise ValueError('This pane has no confirmed agent conversation. Your words were not sent.')
-                    before = self.observe(capture_target['tab'], capture_target['pane'])
+                    before = self.observe(capture_target['tab'], capture_target['pane'], target_only=True)
                     event['before'] = before
                     tab = next(tab for tab in before['tabs'] if tab['id'] == capture_target['tab'])
                     event['target_label'] = f"{tab['name']} · pane {pane['number']}"
@@ -455,7 +459,7 @@ class Playground:
             except Exception as error:
                 event['error'] = f'{type(error).__name__}: {error}'
             try:
-                event['after'] = self.observe()
+                event['after'] = self.observe(capture_target['tab'], capture_target['pane'], target_only=True)
             except Exception as error:
                 event['observation_error'] = str(error)
             event['elapsed_ms'] = round((time.monotonic() - started) * 1000)
@@ -1054,9 +1058,11 @@ def make_server(playground, port=0, public_origin=None):
             pass
 
     class Handler(BaseHTTPRequestHandler):
-        def send(self, code, body, content_type="application/json"):
+        def send(self, code, body, content_type="application/json", headers=None):
             data = body if isinstance(body, bytes) else json.dumps(body).encode()
             self.send_response(code)
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
@@ -1111,7 +1117,12 @@ def make_server(playground, port=0, public_origin=None):
                 self.send(200, Path(__file__).with_name("index.html").read_bytes(),
                           "text/html; charset=utf-8")
             elif self.path == "/api/jarvis/state":
-                self.send(200, playground.jarvis.snapshot())
+                state = playground.jarvis.state
+                with state.lock:
+                    etag = f'"{state.session_id}:{state.revision}"'
+                    snapshot = None if self.headers.get('If-None-Match') == etag else state.browser_snapshot()
+                self.send(304 if snapshot is None else 200, b'' if snapshot is None else snapshot,
+                          headers={'ETag': etag})
             elif urlsplit(self.path).path == "/api/state":
                 try:
                     query = parse_qs(urlsplit(self.path).query)

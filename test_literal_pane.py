@@ -71,6 +71,16 @@ class LiteralPaneTests(DisposableDesk):
             self.assertEqual(self.received('Controller'), b'')
             browser.close()
 
+    def test_send_does_not_wait_for_unrelated_panes(self):
+        original = self.app.panes
+        def selected_only(window):
+            self.assertEqual(window, self.target['tab'])
+            return original(window)
+        with patch.object(self.app, 'panes', side_effect=selected_only):
+            result = self.app.submit_literal('exact', request_id='focused', capture_target=self.target)
+        self.assertEqual(result['delivery'], 'submitted', result)
+        self.assertEqual([tab['id'] for tab in result['before']['tabs']], [self.target['tab']])
+
     def test_missing_and_stale_targets_never_fall_back_to_selected_pane(self):
         with patch('server.send_message') as send:
             for target in (None, {}, {**self.target, 'identity': ''}):
