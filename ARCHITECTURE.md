@@ -26,7 +26,10 @@ jarvis_state.JarvisState  <-> jarvis_store.JarvisStore (SQLite)
 
 The browser polls terminal status independently of Jarvis state. Jarvis polling uses
 a compact receipt/playback projection and revision ETags; unchanged revisions return
-304 without a body. Full provider context and evidence stay in the internal ledger.
+304 without a body. Both status requests have an eight-second deadline covering
+headers and body. Returning to the foreground, restoring the network, or restoring
+a page triggers fresh reads; these recovery events never replay message submissions.
+Full provider context and evidence stay in the internal ledger.
 Direct-send diagnostics observe only the captured target window so unrelated tabs
 do not delay input delivery or change the selected tab. Provider send adapters leave
 tmux scrollback mode before paste and Enter: paste bypasses that mode, but Enter

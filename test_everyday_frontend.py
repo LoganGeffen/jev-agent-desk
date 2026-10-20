@@ -145,6 +145,22 @@ class EverydayFrontendTests(unittest.TestCase):
         self.assertEqual(desktop.evaluate('currentState.selected'), '@a')
         self.assertFalse(phone.evaluate('document.documentElement.scrollWidth > innerWidth'))
 
+    def test_mobile_startup_recovers_from_stalled_status_without_reopening(self):
+        page = self.page(mobile=True)
+        attempts = []
+        def stalled(route):
+            attempts.append(route)
+            if len(attempts) > 2:
+                self.route(route)
+        page.route('**/api/state*', stalled)
+        page.reload()
+        page.wait_for_function('currentState !== null', timeout=15000)
+        self.assertGreater(len(attempts), 2)
+        self.assertEqual(page.locator('#connection').inner_text(), 'Live')
+        with page.expect_request("**/api/state*"):
+            page.evaluate("window.dispatchEvent(new Event('online'))")
+        self.assertFalse(any(path == '/api/request' for path, _ in self.posts))
+
     def test_mic_activation_and_destination_persist_independently(self):
         page = self.page(mobile=True)
         self.assertEqual(page.evaluate('voice.activation'), 'tap')

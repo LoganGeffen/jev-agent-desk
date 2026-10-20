@@ -994,7 +994,7 @@ test('status polling continues when Jarvis polling stalls', async () => {
   const timers = [];
   const context = vm.createContext({refresh: async () => {}, jarvis: {refresh: () => new Promise(() => {})},
     setTimeout: (callback, delay) => timers.push({name: callback.name, delay})});
-  vm.runInContext(source.slice(source.indexOf('    async function poll()'), source.indexOf('    function setSubmitting')), context);
+  vm.runInContext(source.slice(source.indexOf('    async function poll()'), source.indexOf('    function resumeConnection')), context);
   vm.runInContext('pollJarvis()', context);
   await vm.runInContext('poll()', context);
   assert.deepEqual(timers, [{name: 'poll', delay: 500}]);

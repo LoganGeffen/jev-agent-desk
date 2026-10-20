@@ -45,16 +45,22 @@ class JarvisClient {
   }
   async refresh() {
     const startedAt = this.now();
-    const response = await this.fetch('/api/jarvis/state', {headers: this.etag ? {'If-None-Match': this.etag} : {}});
-    if (response.status === 304) {
-      for (const entry of [...this.pending.values()]) this.reconcile(entry, startedAt);
-      return true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await this.fetch('/api/jarvis/state', {signal: controller.signal, headers: this.etag ? {'If-None-Match': this.etag} : {}});
+      if (response.status === 304) {
+        for (const entry of [...this.pending.values()]) this.reconcile(entry, startedAt);
+        return true;
+      }
+      const snapshot = await response.json();
+      if (!response.ok) throw new Error(snapshot.error || 'Jarvis state unavailable');
+      const adopted = this.adopt(snapshot, startedAt);
+      if (adopted) this.etag = response.headers?.get('ETag') || null;
+      return adopted;
+    } finally {
+      clearTimeout(timeout);
     }
-    const snapshot = await response.json();
-    if (!response.ok) throw new Error(snapshot.error || 'Jarvis state unavailable');
-    const adopted = this.adopt(snapshot, startedAt);
-    if (adopted) this.etag = response.headers?.get('ETag') || null;
-    return adopted;
   }
   adopt(snapshot, startedAt = this.now()) {
     if (!snapshot || typeof snapshot.session_id !== 'string' || !Number.isInteger(snapshot.revision)) return false;

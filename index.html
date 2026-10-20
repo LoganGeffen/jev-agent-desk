@@ -1267,8 +1267,10 @@
     async function refresh() {
       const generation = deviceView.generation;
       const sequence = ++refreshSequence;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
       try {
-        const response = await fetch('/api/state' + deviceView.query);
+        const response = await fetch('/api/state' + deviceView.query, {signal: controller.signal});
         const state = await response.json();
         if (generation !== deviceView.generation || sequence < appliedRefresh) return;
         if (!response.ok) throw new Error(state.error);
@@ -1276,6 +1278,8 @@
         render(state);
       } catch (error) {
         if (generation === deviceView.generation && sequence >= appliedRefresh) throw error;
+      } finally {
+        clearTimeout(timeout);
       }
     }
 
@@ -1295,6 +1299,15 @@
       try { await jarvis.refresh(); } catch {}
       setTimeout(pollJarvis, 1000);
     }
+
+    function resumeConnection() {
+      if (document.visibilityState === 'hidden') return;
+      refresh().catch(() => {});
+      jarvis.refresh().catch(() => {});
+    }
+    window.addEventListener('online', resumeConnection);
+    window.addEventListener('pageshow', resumeConnection);
+    document.addEventListener('visibilitychange', resumeConnection);
 
     function setSubmitting(pending) {
       submitting = pending;
