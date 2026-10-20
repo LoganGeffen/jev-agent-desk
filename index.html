@@ -970,7 +970,7 @@
       }).catch(() => {});
     }
 
-    function render(state, selectSubject = false) {
+    function render(state, selectSubject = false, fresh = false) {
       state = deviceView.adopt(state);
       if (currentState && (currentState.selected !== state.selected || currentState.selected_pane !== state.selected_pane)) {
         $('result').textContent = '';
@@ -1010,7 +1010,7 @@
       status.dataset.state = state.api_configured ? 'live' : 'limited';
       $('connection').textContent = state.api_configured ? 'Live' : 'Jev unavailable';
       renderTabs(state);
-      pixel.update(state);
+      pixel.update(state, fresh);
 
       renderPanes(state);
       if (!selecting) visuals.update(state);
@@ -1288,7 +1288,7 @@
         if (generation !== deviceView.generation || sequence < appliedRefresh) return;
         if (!response.ok) throw new Error(state.error);
         appliedRefresh = sequence;
-        render(state);
+        render(state, false, true);
       } catch (error) {
         if (generation === deviceView.generation && sequence >= appliedRefresh) throw error;
       } finally {

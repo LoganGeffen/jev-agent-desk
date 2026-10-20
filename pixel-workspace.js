@@ -101,9 +101,9 @@ class PixelWorkspace {
     this.render();
   }
 
-  update(state) {
+  update(state, fresh = false) {
     this.state = state;
-    this.connected = true;
+    if (fresh) this.connected = true;
     this.render();
   }
 

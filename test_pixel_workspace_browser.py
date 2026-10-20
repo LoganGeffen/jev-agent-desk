@@ -206,6 +206,13 @@ class PixelWorkspaceBrowserTests(unittest.TestCase):
         page.wait_for_function('!pixel.connected')
         self.assertEqual(page.locator('.pixel-station[data-status="offline"]').count(), 9)
         self.assertEqual(page.locator('.pixel-station:disabled').count(), 9)
+        self.assertFalse(page.evaluate('''() => {
+          document.getElementById('mode-jarvis').click();
+          render(currentState);
+          return pixel.connected;
+        }'''))
+        self.assertEqual(page.locator('.pixel-station:disabled').count(), 9)
+        self.assertEqual(page.locator('.pixel-hands').first.evaluate('node => getComputedStyle(node).animationName'), 'none')
         page.screenshot(path=str(EVIDENCE / 'offline.png'))
         self.disconnected = False
         page.wait_for_function('pixel.connected')
