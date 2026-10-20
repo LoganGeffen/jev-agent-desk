@@ -467,6 +467,7 @@
     }
   </style>
   <link rel="stylesheet" href="/visual-workspace.css">
+  <link rel="stylesheet" href="/pixel-workspace.css">
 </head>
 <body>
   <div id="app" class="tabs-collapsed">
@@ -488,11 +489,13 @@
       <nav id="tabs" aria-label="Session tabs"></nav>
     </aside>
     <button id="rail-dismiss" type="button" aria-label="Close tabs"></button>
+    <section id="pixel-room" aria-label="Pixel workspace" hidden></section>
     <main id="workspace">
       <header id="workspace-bar">
         <button id="tabs-toggle" type="button" aria-expanded="false" aria-controls="session-rail">Tabs</button>
         <button id="mobile-title" type="button" title="Rename selected tab"></button>
         <details id="tab-menu" hidden><summary aria-label="Tab actions" title="Tab actions">⋯</summary><div><button id="close-current-tab" type="button">Close tab</button></div></details>
+        <button id="pixel-toggle" type="button" aria-pressed="false" aria-controls="pixel-room">Room</button>
         <div id="view-switch"><button id="conversation-toggle" type="button" aria-pressed="true" aria-controls="panes">Conversation</button><button id="visual-toggle" type="button" aria-pressed="false" aria-controls="visual-workspace">Visuals</button></div>
       </header>
       <div id="workspace-body">
@@ -582,6 +585,7 @@
   <script src="/visual-workspace.js"></script>
   <script src="/device-view.js"></script>
   <script src="/notifications.js"></script>
+  <script src="/pixel-workspace.js"></script>
   <script>
     const $ = id => document.getElementById(id);
     const deviceView = new DeviceView();
@@ -589,6 +593,14 @@
       serviceWorker: navigator.serviceWorker, NotificationApi: window.Notification, location, history,
       onChange: renderNotifications});
     const visuals = new VisualWorkspace($('visual-workspace'), $('visual-toggle'), {conversationToggle: $('conversation-toggle'), clientId: deviceView.clientId, selectPane: (tab, pane) => selectTab(tab, pane)});
+    const pixel = new PixelWorkspace($('pixel-room'), $('pixel-toggle'), {
+      select: async (tab, pane) => {
+        await selectTab(tab, pane);
+        setInputMode('direct');
+        visuals.close();
+      },
+      focusMessage: () => { setInputMode('direct'); $('phone-text').focus(); }
+    });
     let refreshSequence = 0;
     let appliedRefresh = 0;
     const activityLabels = {
@@ -998,6 +1010,7 @@
       status.dataset.state = state.api_configured ? 'live' : 'limited';
       $('connection').textContent = state.api_configured ? 'Live' : 'Jev unavailable';
       renderTabs(state);
+      pixel.update(state);
 
       renderPanes(state);
       if (!selecting) visuals.update(state);
@@ -1291,6 +1304,7 @@
         $('connection').textContent = 'Offline';
         for (const element of paneViews.values()) element.history.live?.update({state: 'unknown', reason: 'Connection lost'}, '');
         visuals.offline();
+        pixel.offline();
       }
       setTimeout(poll, 500);
     }

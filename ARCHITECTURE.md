@@ -253,6 +253,19 @@ target before selection, then closes Visuals for that tab; a missing or replaced
 target produces a visible stale message without fallback. Open state stays in the
 push database and never updates the audio heard ledger.
 
+## Pixel room
+
+`pixel-workspace.js` and `pixel-workspace.css` add `/?view=pixel` to the existing
+browser document. `render(state)` feeds the room after `DeviceView.adopt`; it has
+no independent poller or send transport. Stations use stable pane seats and exact
+identity-bound click handlers. Group moves follow the current group projection;
+activity changes never sort stations. A replaced identity creates a new character,
+and a late click on the old character is rejected against the latest snapshot.
+The existing selection, draft, voice, history, output and delivery paths remain
+shared. Poll failure calls `pixel.offline()`, which disables selection and replaces
+all activity states until a fresh snapshot arrives. Room/Desk changes only layout
+and the `view` query parameter.
+
 ## Minecraft client
 
 `minecraft_bridge.py` is an optional native WebSocket view of the same `Playground`

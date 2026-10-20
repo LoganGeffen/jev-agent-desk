@@ -154,6 +154,20 @@ record. The Jarvis ledger in the run directory does survive a restart or crash (
 [Runtime store and recovery](#runtime-store-and-recovery)); legacy direct-mode
 pending requests and pane selection are not restored.
 
+## Pixel room
+
+Open `/?view=pixel` on your existing Desk URL, or choose **Room** in the header.
+Each pane has a character and desk in its tab group. Click or tap a character to
+select it and use **Pane** input; the existing microphone, history, originals,
+readback, Escape and Visuals remain available. **Desk** returns to the full chat
+view without losing your draft. On phones Room keeps the overview above the
+composer; Desk opens the full conversation and Visuals.
+
+Search highlights desks without moving them; `/` focuses search and arrow keys
+move between characters. Activity comes from the same pane observations as Desk.
+“Reply ready” describes a completed reply, not overall task completion. Unknown
+or disconnected sessions never animate as working.
+
 ## Minecraft interface
 
 An optional AgentCraft client presents the same identified Desk conversations as

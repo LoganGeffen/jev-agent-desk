@@ -28,7 +28,7 @@ def fixture_state():
     return state
 
 
-STATIC_FILES = ('index.html', 'voice.js', 'wake.js', 'readback.js', 'jarvis.js', 'terminal.js',
+STATIC_FILES = ('index.html', 'pixel-workspace.js', 'pixel-workspace.css', 'voice.js', 'wake.js', 'readback.js', 'jarvis.js', 'terminal.js',
                 'visual-workspace.js', 'visual-workspace.css', 'device-view.js', 'notifications.js',
                 'service-worker.js', 'managed-browser.js', 'visual-readers.js', 'vendor/marked.min.js', 'vendor/purify.min.js')
 SUBJECT_B = {'tab': '@b', 'pane': '%b', 'identity': 'b:original', 'label': 'B · pane 1'}

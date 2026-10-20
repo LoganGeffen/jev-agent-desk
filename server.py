@@ -1137,7 +1137,7 @@ def make_server(playground, port=0, public_origin=None):
                 self.send(200, Path(__file__).with_name("manifest.json").read_bytes(), "application/manifest+json")
             elif self.path in ("/icon-192.png", "/icon-512.png"):
                 self.send(200, Path(__file__).with_name(self.path[1:]).read_bytes(), "image/png")
-            elif self.path in ("/visual-workspace.js", "/visual-workspace.css", "/vendor/marked.min.js", "/vendor/purify.min.js", "/vendor/pdfjs/pdf.mjs", "/vendor/pdfjs/pdf.worker.mjs"):
+            elif self.path in ("/pixel-workspace.js", "/pixel-workspace.css", "/visual-workspace.js", "/visual-workspace.css", "/vendor/marked.min.js", "/vendor/purify.min.js", "/vendor/pdfjs/pdf.mjs", "/vendor/pdfjs/pdf.worker.mjs"):
                 asset = Path(__file__).parent / self.path[1:]
                 self.send(200, asset.read_bytes(), "text/css" if asset.suffix == '.css' else "text/javascript")
             elif self.path.startswith("/wake-assets/"):
