@@ -196,6 +196,9 @@ class PixelWorkspaceBrowserTests(unittest.TestCase):
         page.evaluate('window.oldCharacter = document.querySelector(\'.pixel-station[data-pane="%b"]\')')
         next(tab for tab in self.state['tabs'] if tab['id'] == '@b')['panes'][0]['identity'] = 'b:replacement'
         page.wait_for_function('phoneTarget().identity === "b:replacement"')
+        page.locator('.pixel-station[data-pane="%b"]').focus()
+        page.keyboard.press('ArrowRight')
+        self.assertEqual(page.evaluate('document.activeElement.dataset.pane'), '%c')
         page.evaluate('oldCharacter.click(); voice.finishDraft()')
         self.assertIn('session changed', page.locator('#pixel-message').inner_text().lower())
         self.assertEqual(len([body for path, body in self.posts if path == '/api/request']), 2)

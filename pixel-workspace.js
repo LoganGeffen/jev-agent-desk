@@ -226,7 +226,10 @@ class PixelWorkspace {
       desks.style.setProperty('--desk-columns', occupants.length > 6 ? 4 : 3);
       for (const record of occupants) {
         const button = this.station(record);
-        if (button.parentNode !== desks) desks.append(button);
+        if (button.parentNode !== desks) {
+          const next = [...desks.children].find(item => Number(item.style.order) > record.slot);
+          desks.insertBefore(button, next || null);
+        }
         button.style.order = record.slot;
       }
       room.hidden = !occupants.length;
