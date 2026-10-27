@@ -103,6 +103,23 @@ test('unfinished socket closure is an error, never a completed readback', () => 
   assert.ok(s.sources[0].stopped);
 });
 
+test('HTML responses report the HTTP status without exposing the page or claiming non-delivery', async () => {
+  const s = setup(); s.player.stop();
+  for (const status of [200, 502, 524, 530]) {
+    const response = new Response('<!DOCTYPE html><title>Proxy error</title>',
+      {status, headers: {'content-type': 'text/html; charset=UTF-8'}});
+    await assert.rejects(s.context.readJSONStream(response, () => assert.fail('Unexpected text')), error => {
+      assert.match(error.message, new RegExp(`HTTP ${status}`));
+      assert.match(error.message, /connection/);
+      assert.doesNotMatch(error.message, /DOCTYPE|Proxy error|Nothing was sent/);
+      return true;
+    });
+  }
+  const response = new Response(JSON.stringify({error: 'Recipient unavailable'}),
+    {status: 409, headers: {'content-type': 'application/json'}});
+  assert.equal((await s.context.readJSONStream(response)).error, 'Recipient unavailable');
+});
+
 test('NDJSON exposes text before outcome and rejects a truncated result', async () => {
   const s = setup(); s.player.stop();
   let release;

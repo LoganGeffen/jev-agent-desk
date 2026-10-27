@@ -195,7 +195,11 @@ ReadbackPlayer.ALIGNMENT_MARGIN_MS = 50;
 ReadbackPlayer.ALIGNMENT_DRIFT = .01;
 
 async function readJSONStream(response, onText) {
-  if (!response.headers?.get('content-type')?.includes('application/x-ndjson')) return response.json();
+  const contentType = response.headers?.get('content-type') || '';
+  if (contentType.includes('text/html')) {
+    throw new Error(`Jev's connection returned an unexpected web page (HTTP ${response.status}). Try reconnecting.`);
+  }
+  if (!contentType.includes('application/x-ndjson')) return response.json();
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let pending = '', result;

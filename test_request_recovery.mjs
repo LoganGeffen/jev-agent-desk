@@ -76,6 +76,27 @@ test('provider error is displayed and busy clears without waiting for refresh', 
   assert.equal(s.elements.get('result').textContent, 'TypeSafe HTTP 503');
 });
 
+test('HTML gateway failure preserves exact words and target without retrying or restoring an unsafe draft', async () => {
+  let calls = 0;
+  const s = setup(async () => {
+    calls++;
+    return new Response('<!DOCTYPE html><title>Gateway unavailable</title>',
+      {status: 502, headers: {'content-type': 'text/html'}});
+  });
+  vm.runInContext(readFileSync(new URL('./readback.js', import.meta.url), 'utf8'), s.context);
+  const target = {tab: '@dna', pane: '%dna', identity: 'dna-conversation'};
+  const words = 'Please work on the transcript and audios for lessons 2/3.';
+  await s.context.submit(words, target);
+  const record = [...s.records.values()][0];
+  assert.equal(record.text, words);
+  assert.equal(record.target, target);
+  assert.match(record.status, /Outcome unknown.*HTTP 502.*saved in History.*not retried/);
+  assert.equal(s.elements.get('result').textContent, record.status);
+  assert.equal(s.context.busy(), false);
+  assert.equal(calls, 1);
+  assert.deepEqual(s.restored, []);
+});
+
 test('unfinished request still prevents concurrent dispatch', async () => {
   let calls = 0;
   const s = setup(() => { calls++; return new Promise(() => {}); });
