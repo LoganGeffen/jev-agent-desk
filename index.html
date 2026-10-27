@@ -1525,7 +1525,7 @@
       } catch (error) {
         observerPlayback?.stop();
         if (voice.playing === observerPlayback) voice.playing = null;
-        const status = 'Outcome unknown. ' + error.message + ' Your words are saved in History. Check the recipient before sending again; this request was not retried.';
+        const status = 'Outcome unknown. ' + error.message;
         retainSpeech({id, status});
         showError(new Error(status));
         voice.speak('I have not confirmed the outcome. Your words are saved. Check the recipient before sending again.', generation);

@@ -90,7 +90,7 @@ test('HTML gateway failure preserves exact words and target without retrying or 
   const record = [...s.records.values()][0];
   assert.equal(record.text, words);
   assert.equal(record.target, target);
-  assert.match(record.status, /Outcome unknown.*HTTP 502.*saved in History.*not retried/);
+  assert.match(record.status, /Outcome unknown.*HTTP 502/);
   assert.equal(s.elements.get('result').textContent, record.status);
   assert.equal(s.context.busy(), false);
   assert.equal(calls, 1);
