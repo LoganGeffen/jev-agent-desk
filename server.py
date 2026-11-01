@@ -42,6 +42,10 @@ from browser_http import create_browser, get_route as browser_get, post_route as
 from browser_runtime import BrowserError
 
 
+WORKSPACE_ASSETS = ('/workspace.js', '/workspace.css', '/mcp-app-host.js', '/vendor/ext-apps-host.js')
+WORKSPACE_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css'}
+
+
 TERMINAL_KEYS = {
     "Enter", "Escape", "BSpace", "Tab", "BTab", "Up", "Down", "Left", "Right",
     "Home", "End", "DC", "IC", "PPage", "NPage",
@@ -1066,7 +1070,7 @@ def make_server(playground, port=0, public_origin=None):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
-            if urlsplit(self.path).path == "/" and content_type.startswith("text/html"):
+            if urlsplit(self.path).path in ("/", "/workspace") and content_type.startswith("text/html"):
                 self.send_header("Content-Security-Policy", "frame-src 'self' blob:; frame-ancestors 'none'")
             self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
@@ -1116,6 +1120,13 @@ def make_server(playground, port=0, public_origin=None):
             elif urlsplit(self.path).path == "/":
                 self.send(200, Path(__file__).with_name("index.html").read_bytes(),
                           "text/html; charset=utf-8")
+            elif urlsplit(self.path).path == "/workspace" or self.path in WORKSPACE_ASSETS:
+                name = 'workspace.html' if urlsplit(self.path).path == '/workspace' else self.path[1:]
+                asset = Path(__file__).parent / name
+                if asset.is_file():
+                    self.send(200, asset.read_bytes(), WORKSPACE_TYPES[asset.suffix])
+                else:
+                    self.send(404, {"error": "Not found"})
             elif self.path == "/api/jarvis/state":
                 state = playground.jarvis.state
                 with state.lock:
@@ -1445,7 +1456,7 @@ def make_server(playground, port=0, public_origin=None):
                 request = body["request"]
                 if not isinstance(request, str) or not request.strip():
                     raise ValueError("A nonempty request string is required")
-            except PushError as error:
+            except (PushError, VisualError) as error:
                 self.send(error.status, {"error": str(error)})
                 return
             except (ValueError, KeyError, TypeError) as error:

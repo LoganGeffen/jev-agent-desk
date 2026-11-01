@@ -565,7 +565,17 @@ workspace. Archive routes read original workspace IDs without reopening tmux
 ownership. The reference inbox validates stored version identity, then binds
 context to the actual validated recipient at delivery without changing the
 literal message. Its context contains the original delivered message separately
-from immutable source provenance.
+from immutable source provenance. An optional selection (`text`, `element` or
+`app_context`, at most 4000 characters, no control characters) must name the same
+version as its reference and is part of the request's conflict check: a request ID
+cannot gain or change a reference after submission. `desk_context` marks it
+untrusted quoted data.
+
+An HTML version published with `mcp_app` metadata is also an MCP Apps resource
+(`ui://desk/<creation>/<version>`, `text/html;profile=mcp-app`). Desk is the host:
+the resource body is served only through the existing version capability, so its
+declared CSP domain lists are empty, and `/api/visual/app` supplies the stored
+tool input/result. The browser bridge, not the server, answers View requests.
 
 `managed_apps.py` owns bounded app processes, cwd/command/build identity,
 listener readiness, isolated browser profiles and saved screenshots. Runtime

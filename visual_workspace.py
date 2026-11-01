@@ -29,6 +29,10 @@ KINDS = {'html': {'.html', '.htm'}, 'markdown': {'.md', '.markdown'},
          'image': {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif'},
          'file': {'.docx', '.xlsx', '.pptx', '.zip', '.json', '.xml', '.yaml', '.yml', '.svg', '.mp4', '.webm'}}
 EXTENSIONS = set().union(*KINDS.values()) | {'.js', '.mjs', '.css', '.svg', '.woff', '.woff2', '.ttf', '.json'}
+SELECTION_KINDS = {'text', 'element', 'app_context'}
+MAX_SELECTION = 4000
+MAX_APP_DATA = 64 * 1024
+APP_MIME = 'text/html;profile=mcp-app'
 
 
 class ViewerClosed(Exception):
@@ -50,6 +54,42 @@ def visible(value, label):
     if not isinstance(value, str) or not 1 <= len(value.strip()) <= 120 or any(ord(c) < 32 for c in value):
         raise VisualError(f'A visible {label} of at most 120 characters is required')
     return value.strip()
+
+
+def selection(value, version):
+    fields(value, {'kind', 'value', 'version_id'})
+    text = value['value']
+    if not isinstance(value['kind'], str) or value['kind'] not in SELECTION_KINDS:
+        raise VisualError('Unsupported selection kind')
+    if not isinstance(text, str) or not 1 <= len(text) <= MAX_SELECTION or not text.strip():
+        raise VisualError(f'A selection of 1 to {MAX_SELECTION} characters is required')
+    if any(ord(c) < 32 and c not in '\t\n\r' or ord(c) == 127 for c in text):
+        raise VisualError('Selection contains control characters')
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        raise VisualError('Selection is not valid text') from None
+    if value['version_id'] != version:
+        raise VisualError('Selection belongs to a different version', 409)
+    return {'kind': value['kind'], 'value': text, 'version_id': version}
+
+
+def app_meta(value):
+    fields(value, set(), {'structured_content', 'prefers_border'})
+    if 'prefers_border' in value and type(value['prefers_border']) is not bool:
+        raise VisualError('prefers_border must be a boolean')
+    if 'structured_content' in value:
+        data = value['structured_content']
+        if not isinstance(data, dict) or len(json.dumps(data, separators=(',', ':'), allow_nan=False)) > MAX_APP_DATA:
+            raise VisualError('structured_content must be a JSON object of at most 64 KiB')
+    return value
+
+
+def app_resource(creation, version, meta):
+    ui = {'csp': {'connectDomains': [], 'resourceDomains': [], 'frameDomains': [], 'baseUriDomains': []}}
+    if 'prefers_border' in meta:
+        ui['prefersBorder'] = meta['prefers_border']
+    return {'uri': f'ui://desk/{creation}/{version}', 'mimeType': APP_MIME, '_meta': {'ui': ui}}
 
 
 def safe_path(value):
@@ -144,6 +184,7 @@ class VisualWorkspace:
                 CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, creation TEXT NOT NULL, number INTEGER NOT NULL, created_at TEXT NOT NULL, entrypoint TEXT NOT NULL, byte_size INTEGER NOT NULL, source TEXT NOT NULL, token TEXT UNIQUE NOT NULL);
                 CREATE TABLE IF NOT EXISTS files(version TEXT NOT NULL, path TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(version,path));
                 CREATE TABLE IF NOT EXISTS publications(workspace TEXT NOT NULL, receipt_key TEXT NOT NULL, digest TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(workspace,receipt_key));
+                CREATE TABLE IF NOT EXISTS apps(version TEXT PRIMARY KEY, meta TEXT NOT NULL);
             ''')
         self.path.chmod(0o600)
 
@@ -193,7 +234,7 @@ class VisualWorkspace:
         return {**live, 'agent_process': agent_process(live)}
 
     def register(self, body, app_source=None):
-        fields(body, {'target', 'title', 'kind', 'mode', 'entrypoint', 'files'}, {'creation_id', 'receipt_key'})
+        fields(body, {'target', 'title', 'kind', 'mode', 'entrypoint', 'files'}, {'creation_id', 'receipt_key', 'mcp_app'})
         pane = self.target(body['target'])
         workspace = self.workspace(body['target']['tab'])
         title = visible(body['title'], 'creation title')
@@ -201,6 +242,11 @@ class VisualWorkspace:
         if kind not in KINDS or body['mode'] not in ('captured', 'imported'):
             raise VisualError('Unsupported creation kind or provenance mode')
         entrypoint = safe_path(body['entrypoint'])
+        mcp_app = body.get('mcp_app')
+        if mcp_app is not None:
+            if kind != 'html':
+                raise VisualError('Only HTML creations can be MCP Apps')
+            app_meta(mcp_app)
         if PurePosixPath(entrypoint).suffix.lower() not in KINDS[kind]:
             raise VisualError('Entrypoint type does not match creation kind')
         if not isinstance(body['files'], list) or not 1 <= len(body['files']) <= MAX_FILES:
@@ -254,6 +300,8 @@ class VisualWorkspace:
             db.execute('INSERT INTO versions VALUES(?,?,?,?,?,?,?,?)', (version, creation, number,
                 datetime.now(timezone.utc).isoformat(), entrypoint, size, json.dumps(source), secrets.token_urlsafe(32)))
             db.executemany('INSERT INTO files VALUES(?,?,?)', [(version, name, data) for name, data in files.items()])
+            if mcp_app is not None:
+                db.execute('INSERT INTO apps VALUES(?,?)', (version, json.dumps(mcp_app, sort_keys=True)))
             receipt = {'workspace_id': workspace, 'creation_id': creation, 'version_id': version}
             if receipt_key:
                 db.execute('INSERT INTO publications VALUES(?,?,?,?)', (workspace, receipt_key, digest, json.dumps(receipt)))
@@ -276,6 +324,9 @@ class VisualWorkspace:
                     item.update(source=json.loads(version['source']), content_url='/api/visual/content?' + query,
                                 download_url='/api/visual/download?' + query,
                                 preview_url='/visual-preview/' + version['token'] + '/' + quote(version['entrypoint']) if creation['kind'] == 'html' else None)
+                    app = db.execute('SELECT meta FROM apps WHERE version=?', (version['id'],)).fetchone()
+                    item['mcp_app'] = {'resource': app_resource(row['id'], version['id'], json.loads(app['meta'])),
+                                       'data_url': '/api/visual/app?' + query} if app else None
                     item['assets'] = {file['path']: '/visual-preview/' + version['token'] + '/' + quote(file['path']) for file in db.execute('SELECT path FROM files WHERE version=?', (version['id'],)) if file['path'] != version['entrypoint']}
                     creation['versions'].append(item)
                 creations.append(creation)
@@ -301,14 +352,31 @@ class VisualWorkspace:
                                 'closed': row['id'] not in active, 'creations_count': row['count']} for row in rows]}
 
     def reference(self, value):
-        fields(value, {'workspace_id', 'creation_id', 'version_id'}, {'source'})
+        fields(value, {'workspace_id', 'creation_id', 'version_id'}, {'source', 'selection'})
+        if not all(isinstance(value[key], str) for key in ('workspace_id', 'creation_id', 'version_id')):
+            raise VisualError('Output reference identifiers must be strings')
         with self.db() as db:
             row = db.execute('SELECT v.source,v.entrypoint,c.title,c.kind FROM versions v JOIN creations c ON c.id=v.creation WHERE v.id=? AND c.id=? AND c.workspace=?',
                              (value['version_id'], value['creation_id'], value['workspace_id'])).fetchone()
         if not row:
             raise VisualError('Referenced saved version does not exist', 404)
-        return {key: value[key] for key in ('workspace_id', 'creation_id', 'version_id')} | {
+        result = {key: value[key] for key in ('workspace_id', 'creation_id', 'version_id')} | {
             'title': row['title'], 'kind': row['kind'], 'entrypoint': row['entrypoint'], 'source': json.loads(row['source'])}
+        if 'selection' in value:
+            result['selection'] = selection(value['selection'], value['version_id'])
+        return result
+
+    def app(self, workspace, version):
+        with self.db() as db:
+            row = db.execute('SELECT a.meta,c.id,c.title FROM apps a JOIN versions v ON v.id=a.version JOIN creations c ON c.id=v.creation WHERE v.id=? AND c.workspace=?',
+                             (version, workspace)).fetchone()
+        if row is None:
+            raise VisualError('MCP App version not found in this workspace', 404)
+        meta = json.loads(row['meta'])
+        result = {'content': [{'type': 'text', 'text': row['title']}]}
+        if 'structured_content' in meta:
+            result['structuredContent'] = meta['structured_content']
+        return {'resource': app_resource(row['id'], version, meta), 'tool_input': {'arguments': {}}, 'tool_result': result}
 
     def content(self, workspace, version, download=False):
         with self.db() as db:
@@ -526,6 +594,8 @@ def get_route(handler, visual, public_origin):
         download = parsed.path.endswith('/download')
         data, mime, filename = visual.content(**args({'workspace', 'version'}), download=download)
         send_bytes(handler, data, mime, filename if download else None)
+    elif parsed.path == '/api/visual/app':
+        handler.send(200, visual.app(**args({'workspace', 'version'})))
     elif parsed.path == '/api/visual/live':
         visual.stream(handler, **args({'workspace', 'attachment', 'generation'}))
     else:
