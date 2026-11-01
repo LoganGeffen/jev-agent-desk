@@ -1,0 +1,21 @@
+Official MCP Apps SDK: @modelcontextprotocol/ext-apps 2.0.4 (MIT)
+Source: https://github.com/modelcontextprotocol/ext-apps
+Host entry: vendor/ext-apps-host-entry.mjs
+Browser fixture entry: test-fixtures/workspace/mcp-app-entry.mjs
+Bundled with esbuild 0.28.2, browser IIFE, minified. No runtime CDN dependency.
+
+Rebuild in a disposable directory (keep node_modules outside this repo):
+mkdir -p /tmp/jev-sdk-build
+Copy vendor/ext-apps-package-lock.json to /tmp/jev-sdk-build/package-lock.json.
+Create /tmp/jev-sdk-build/package.json with:
+{"private":true,"dependencies":{"@modelcontextprotocol/ext-apps":"2.0.4","esbuild":"0.28.2"}}
+npm ci --prefix /tmp/jev-sdk-build --no-audit --no-fund
+Copy each entry into /tmp/jev-sdk-build, then:
+/tmp/jev-sdk-build/node_modules/.bin/esbuild /tmp/jev-sdk-build/ext-apps-host-entry.mjs --bundle --minify --format=iife --outfile=vendor/ext-apps-host.js
+/tmp/jev-sdk-build/node_modules/.bin/esbuild /tmp/jev-sdk-build/mcp-app-entry.mjs --bundle --minify --format=iife --outfile=test-fixtures/workspace/mcp-app.js
+
+Bundled dependency license notices: ext-apps-LICENSE.txt.
+The local host supports initialization, tool input/results, bounded local context,
+and inline display mode. Tools, resources, messages, links, and remote network
+access are unavailable. Versions, iframe source and pane identity fence all context.
+No hosted ChatGPT or Claude visual import is implemented.

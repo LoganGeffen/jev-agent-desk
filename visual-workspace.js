@@ -4,7 +4,9 @@ class VisualWorkspace {
     this.toggle = toggle;
     this.conversationToggle = options.conversationToggle;
     this.options = options;
-    try { this.preferences = JSON.parse(localStorage.getItem('jev-visual-preferences') || '{}'); } catch { this.preferences = {}; }
+    this.storageKey = options.storageKey || 'jev-visual-preferences';
+    this.root.classList.add('visual-workspace');
+    try { this.preferences = JSON.parse(localStorage.getItem(this.storageKey) || '{}'); } catch { this.preferences = {}; }
     this.context = null;
     this.epoch = 0;
     this.previewEpoch = 0;
@@ -22,12 +24,19 @@ class VisualWorkspace {
       <section id="visual-creations" class="visual-panel" role="tabpanel" aria-labelledby="visual-creations-tab">
         <details class="creation-picker" hidden><summary>Saved outputs <span class="creation-selected"></span></summary><div class="creation-menu"><div class="creation-list" role="group" aria-label="Saved outputs"></div><div class="visual-provenance"></div></div></details><div class="reader-mode"><button type="button" data-reader="read" aria-pressed="true">Read</button><button type="button" data-reader="source" aria-pressed="false">Source</button><label class="image-zoom-label" hidden>Local zoom<select class="image-zoom"><option value="fit">Fit</option><option value="1">100%</option><option value="2">200%</option><option value="3">300%</option></select></label></div><div class="visual-preview"></div>
       </section>
-      <section id="visual-live" class="visual-panel" role="tabpanel" aria-labelledby="visual-live-tab" hidden><div class="managed-browser" hidden></div><div class="legacy-browser visual-panel">
+      <section id="visual-live" class="visual-panel visual-live-panel" role="tabpanel" aria-labelledby="visual-live-tab" hidden><div class="managed-browser" hidden></div><div class="legacy-browser visual-panel">
         <p class="visual-status" role="status"></p>
         <div class="visual-live-stage"><canvas aria-label="Live browser view" hidden></canvas><p class="visual-message"></p></div>
         <div class="visual-live-footer"><span>View only · follows the selected pane</span><button type="button" class="visual-retry" hidden>Reconnect view</button></div></div>
       <section class="visual-apps" hidden></section></section>`;
-    this.find = selector => this.root.querySelector(selector);
+    if (options.idPrefix) {
+      for (const node of this.root.querySelectorAll('[id], [aria-controls], [aria-labelledby]')) {
+        for (const attribute of ['id', 'aria-controls', 'aria-labelledby']) {
+          if (node.hasAttribute(attribute)) node.setAttribute(attribute, options.idPrefix + '-' + node.getAttribute(attribute));
+        }
+      }
+    }
+    this.find = selector => this.root.querySelector(options.idPrefix ? selector.replace(/#visual-/g, '#' + options.idPrefix + '-visual-') : selector);
     this.preview = this.find('.visual-preview');
     this.canvas = this.find('.legacy-browser canvas');
     if (typeof ManagedBrowserView !== 'undefined') this.browser = new ManagedBrowserView(this.find('.managed-browser'), {clientId: options.clientId || crypto.randomUUID(), activity: (id, mode) => this.activity(id, mode), preference: () => this.preference(), save: () => this.savePreferences()});
@@ -37,8 +46,20 @@ class VisualWorkspace {
     this.find('.image-zoom').onchange = event => { this.readingPreference().imageZoom = event.target.value; this.savePreferences(); this.zoomImage(); };
     this.preview.onscroll = () => { if (this.previewKey) { this.readingPreference().scroll = this.preview.scrollTop; this.savePreferences(); } };
     addEventListener('message', event => {
-      if (!this.readerFrame || event.source !== this.readerFrame.contentWindow || event.data?.type !== 'jev-reader-scroll' || event.data.token !== this.readerToken || !Number.isFinite(event.data.y)) return;
-      this.readingPreference().scroll = Math.max(0, event.data.y); this.savePreferences();
+      const data = event.data;
+      if (!this.readerFrame || event.source !== this.readerFrame.contentWindow || data?.token !== this.readerToken) return;
+      if (data.type === 'jev-reader-scroll' && Number.isFinite(data.y)) {
+        this.readingPreference().scroll = Math.max(0, data.y); this.savePreferences();
+      }
+      if (data.version !== this.choice().version) return;
+      if (data.type === 'jev-reader-state' && Array.isArray(data.fields) && data.fields.length <= 100 && JSON.stringify(data.fields).length <= 32000 && Number.isFinite(data.y)) {
+        this.readingPreference().fields = data.fields; this.readingPreference().scroll = Math.max(0, data.y); this.savePreferences();
+      }
+      if (data.type === 'jev-reader-selection' && data.request === this.selectionRequest?.id) {
+        const selection = data.selection;
+        const valid = selection && ['text', 'element'].includes(selection.kind) && typeof selection.value === 'string' && selection.value.trim() && selection.value.length <= 4000 && selection.version_id === this.choice().version;
+        this.selectionRequest.resolve(valid ? selection : null); this.selectionRequest = null;
+      }
     });
     for (const mode of ['creations', 'live']) {
       const button = this.find(`#visual-${mode}-tab`);
@@ -157,7 +178,7 @@ class VisualWorkspace {
         this.choices.set(data.workspace_id, this.preference(data.workspace_id));
         const preference = this.preference();
         this.mode = preference.mode || 'creations';
-        this.open = preference.closed === true ? false : preference.open ?? false;
+        this.open = this.options.alwaysOpen || (preference.closed === true ? false : preference.open ?? false);
         this.setMode(this.mode, false); this.renderOpen();
       }
       const latest = data.creations.flatMap(item => item.versions).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))[0];
@@ -226,6 +247,10 @@ class VisualWorkspace {
     const {creation, version} = selected;
     choice.creation = creation.id;
     choice.version = version.id;
+    if (this.options.pinRevisions) {
+      if (outputs[0].version.id !== version.id) { this.pendingMode = 'creations'; this.toggle.textContent = 'Visuals · new'; }
+      else if (this.pendingMode === 'creations') { this.pendingMode = null; this.toggle.textContent = 'Visuals'; }
+    }
     this.savePreferences();
     const signature = JSON.stringify([this.workspace.workspace_id, this.workspace.creations]);
     if (signature !== this.creationSignature) {
@@ -260,9 +285,12 @@ class VisualWorkspace {
     for (const button of this.root.querySelectorAll('[data-reader]')) button.setAttribute('aria-pressed', String(button.dataset.reader === readerMode));
     const key = `${this.workspace.workspace_id}:${version.id}:${readerMode}`;
     if (this.previewKey !== key) this.renderVersion(creation, version, key);
+    this.options.onReference?.();
   }
 
   clearPreview() {
+    this.appBridge?.close(); this.appBridge = null;
+    this.selectionRequest?.resolve(null); this.selectionRequest = null;
     this.pdf?.destroy(); this.pdf = null; this.readerFrame = null; this.readerToken = null;
     this.previewEpoch += 1;
     this.previewRequest?.abort();
@@ -279,7 +307,7 @@ class VisualWorkspace {
     const epoch = this.previewEpoch;
     this.empty('Loading saved version…');
     try {
-      if (creation.kind === 'html' && this.preference().readerMode !== 'source') {
+      if (creation.kind === 'html' && this.preference().readerMode !== 'source' && !this.options.pinRevisions) {
         const frame = this.frame(creation.title, 'allow-scripts');
         frame.src = this.deskUrl(version.preview_url, '/visual-preview/');
         this.preview.replaceChildren(frame);
@@ -291,10 +319,26 @@ class VisualWorkspace {
       if (['markdown', 'text', 'html'].includes(creation.kind)) {
         const text = await response.text();
         if (epoch !== this.previewEpoch) return;
+        if (creation.kind === 'html' && this.preference().readerMode !== 'source' && this.options.pinRevisions) {
+          const frame = this.frame(creation.title, 'allow-scripts');
+          const document = interactiveDocument(text, version, this.readingPreference());
+          this.readerFrame = frame; this.readerToken = document.token;
+          this.preview.replaceChildren(frame);
+          if (version.mcp_app && typeof McpAppHost !== 'undefined') {
+            this.appBridge = new McpAppHost(frame, version, {
+              current: () => epoch === this.previewEpoch && this.readerFrame === frame,
+              saveContext: value => { this.readingPreference().appContext = value; this.savePreferences(); },
+            });
+            await this.appBridge.connect();
+            if (epoch !== this.previewEpoch) return;
+          }
+          frame.srcdoc = document.html;
+          return;
+        }
         if (creation.kind === 'markdown' && this.preference().readerMode !== 'source' && window.marked && window.DOMPurify) {
           try {
             const frame = this.frame(creation.title, 'allow-scripts allow-popups allow-popups-to-escape-sandbox');
-            const markdown = markdownDocument(text, version, this.readingPreference().scroll || 0);
+            const markdown = markdownDocument(text, version, this.readingPreference().scroll || 0, this.options.pinRevisions ? this.readingPreference() : null);
             this.readerFrame = frame; this.readerToken = markdown.token;
             frame.srcdoc = markdown.html;
             this.preview.replaceChildren(frame);
@@ -454,6 +498,7 @@ class VisualWorkspace {
   }
 
   preference(id = this.workspace?.workspace_id || this.context?.workspace_id || this.context?.tab || 'initial') {
+    if (this.options.pinRevisions && this.context) id += ':' + JSON.stringify([this.context.tab, this.context.pane, this.context.identity]);
     return this.preferences[id] ||= {};
   }
 
@@ -464,7 +509,7 @@ class VisualWorkspace {
   }
 
   savePreferences() {
-    try { localStorage.setItem('jev-visual-preferences', JSON.stringify(this.preferences)); } catch {}
+    try { localStorage.setItem(this.storageKey, JSON.stringify(this.preferences)); } catch {}
   }
 
   close() {
@@ -476,7 +521,12 @@ class VisualWorkspace {
     const preference = this.preference();
     const key = 'seen_' + mode;
     if (preference[key] === id) return;
+    const previous = preference[key];
     preference[key] = id;
+    if (this.options.pinRevisions) {
+      if (previous && previous !== id) { this.pendingMode = mode; this.toggle.textContent = 'Visuals · new'; }
+      this.savePreferences(); return;
+    }
     if (!this.open || preference.historical || this.mode !== mode) {
       this.pendingMode = mode;
       this.toggle.textContent = 'Visuals · new'; this.savePreferences(); return;
@@ -495,6 +545,27 @@ class VisualWorkspace {
     const choice = this.choice(), creation = this.workspace.creations.find(item => item.id === choice.creation);
     const version = creation?.versions.find(item => item.id === choice.version);
     return version ? {workspace_id: this.workspace.workspace_id, creation_id: creation.id, version_id: version.id, source: Object.fromEntries(['provider', 'thread_id', 'pane', 'identity'].filter(key => version.source?.[key] !== undefined).map(key => [key, version.source[key]]))} : null;
+  }
+
+  async captureSelection() {
+    const reference = this.reference();
+    if (!reference) return null;
+    if (this.appBridge && this.readingPreference().appContext) return {...reference, selection:{kind:'app_context', value:this.readingPreference().appContext, version_id:reference.version_id}};
+    if (this.readerFrame && this.readerToken) {
+      this.selectionRequest?.resolve(null);
+      const id = crypto.randomUUID(), frame = this.readerFrame, token = this.readerToken;
+      const selection = await new Promise(resolve => {
+        this.selectionRequest = {id, resolve};
+        frame.contentWindow.postMessage({type:'jev-reader-selection-request', token, version:reference.version_id, request:id}, '*');
+        setTimeout(() => { if (this.selectionRequest?.id === id) { this.selectionRequest = null; resolve(null); } }, 2000);
+      });
+      if (this.readerFrame !== frame || this.readerToken !== token || this.reference()?.version_id !== reference.version_id) return null;
+      return selection ? {...reference, selection} : null;
+    }
+    const selected = getSelection();
+    if (!selected?.rangeCount || !this.preview.contains(selected.anchorNode) || !this.preview.contains(selected.focusNode)) return null;
+    const value = selected.toString().trim().slice(0, 4000);
+    return value ? {...reference, selection:{kind:'text', value, version_id:reference.version_id}} : null;
   }
 
   zoomImage() {

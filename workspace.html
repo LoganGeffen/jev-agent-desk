@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Jevdesk · Workspace</title>
+  <link rel="stylesheet" href="/visual-workspace.css">
+  <link rel="stylesheet" href="/workspace.css">
+</head>
+<body>
+  <header class="desk-header"><a href="/">Jevdesk</a><span>Workspace</span><p id="connection" role="status">Connecting…</p></header>
+  <main id="sessions" aria-label="Session workspace"></main>
+  <template id="session-template">
+    <section class="session-pane" aria-label="Session pane">
+      <header class="session-heading"><select class="session-picker" aria-label="Conversation"></select><span class="pane-activity"></span><button class="new-visual" type="button">Visuals</button></header>
+      <div class="session-content">
+        <section class="conversation-column" aria-label="Conversation"><div class="history-view" tabindex="0" aria-label="Conversation history"></div></section>
+        <section class="creation-column" aria-label="Creation and browser"><div class="pane-visual"></div></section>
+      </div>
+      <form class="pane-composer">
+        <p class="recipient" role="status"></p>
+        <div class="selection-context" hidden><span></span><button class="clear-selection" type="button" aria-label="Clear selected context">Clear</button></div>
+        <textarea class="pane-draft" rows="2" aria-label="Message to this conversation" placeholder="Ask this conversation…"></textarea>
+        <div class="composer-actions"><button class="ask-selection" type="button">Ask about selection</button><button class="new-message" type="button" hidden>New message</button><button class="review-target" type="button" hidden>Use current identity</button><button class="send-message" type="submit">Send</button></div>
+        <p class="send-status" role="status"></p>
+      </form>
+    </section>
+  </template>
+  <script src="/vendor/marked.min.js"></script>
+  <script src="/vendor/purify.min.js"></script>
+  <script src="/terminal.js"></script>
+  <script src="/visual-readers.js"></script>
+  <script src="/managed-browser.js"></script>
+  <script src="/vendor/ext-apps-host.js"></script>
+  <script src="/mcp-app-host.js"></script>
+  <script src="/visual-workspace.js"></script>
+  <script src="/workspace.js"></script>
+</body>
+</html>
