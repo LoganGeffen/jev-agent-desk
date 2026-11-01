@@ -3,8 +3,20 @@ function visualEscape(value) {
 }
 
 function markdownDocument(text, version, scroll = 0, saved = null) {
-  const html = DOMPurify.sanitize(marked.parse(text), {ALLOWED_TAGS: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'strong', 'em', 'del', 'blockquote', 'ul', 'ol', 'li', 'pre', 'code', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'a', 'img'], ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'start', 'colspan', 'rowspan']});
+  const html = DOMPurify.sanitize(marked.parse(text), {ALLOWED_TAGS: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'strong', 'em', 'del', 'blockquote', 'ul', 'ol', 'li', 'pre', 'code', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'a', 'img', 'sup', 'sub', 'input'], ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'start', 'colspan', 'rowspan', 'type', 'checked', 'disabled']});
   const documentCopy = new DOMParser().parseFromString(html, 'text/html');
+  for (const input of documentCopy.querySelectorAll('input')) {
+    if (input.type !== 'checkbox') { input.remove(); continue; }
+    input.disabled = true;
+    input.setAttribute('aria-label', input.closest('li')?.textContent.trim() || 'Task status');
+  }
+  const headings = new Set();
+  for (const heading of documentCopy.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+    const slug = heading.textContent.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s+/g, '-') || 'section';
+    let id = slug, suffix = 2;
+    while (headings.has(id)) id = `${slug}-${suffix++}`;
+    heading.id = id; headings.add(id);
+  }
   const assets = version.assets || {};
   const captured = path => {
     const normalized = new URL(path, new URL(version.entrypoint || 'document.md', 'https://captured.invalid/')).pathname.slice(1);
@@ -15,6 +27,7 @@ function markdownDocument(text, version, scroll = 0, saved = null) {
   };
   for (const link of documentCopy.querySelectorAll('a')) {
     const href = link.getAttribute('href') || '';
+    if (href.startsWith('#') && headings.has(href.slice(1))) continue;
     let url = captured(href);
     if (/^https?:\/\//i.test(href)) url = new URL(href).href;
     if (url) { link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer'; }
@@ -31,7 +44,7 @@ function markdownDocument(text, version, scroll = 0, saved = null) {
   const policy = `default-src 'none'; style-src 'unsafe-inline'; img-src data: ${assetUrls.join(' ')}; script-src 'nonce-${token}'; form-action 'none'; base-uri 'none'`;
   const position = Number.isFinite(scroll) ? Math.max(0, scroll) : 0;
   const bridge = saved ? `(${interactiveFrameRuntime.toString()})(${visualScriptData({token, version:version.id, saved})});` : `let timer;addEventListener('scroll',()=>{clearTimeout(timer);timer=setTimeout(()=>parent.postMessage({type:'jev-reader-scroll',token:'${token}',y:scrollY},'*'),100)});addEventListener('load',()=>scrollTo(0,${position}));`;
-  return {token, html: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${visualEscape(policy)}"><style>html{color-scheme:light;font:15px/1.65 system-ui,sans-serif;color:#23392c;background:#fff}body{margin:0;padding:24px;overflow-wrap:anywhere}h1,h2,h3{line-height:1.25}h1{font-size:27px}h2{font-size:21px}pre{padding:14px;background:#f2f5f3;border-radius:6px;white-space:pre-wrap}code{font-size:13px}blockquote{margin-left:0;padding-left:14px;border-left:3px solid #b6cec0;color:#536c5e}table{border-collapse:collapse;display:block;max-width:100%;overflow:auto;font-size:13px}td,th{padding:7px;border:1px solid #dce5df;text-align:left}a{color:#287247}img{display:block;max-width:100%;height:auto;margin:12px 0}</style></head><body>${documentCopy.body.innerHTML}<script nonce="${token}">${bridge}</script></body></html>`};
+  return {token, html: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${visualEscape(policy)}"><style>html{color-scheme:light;font:15px/1.65 system-ui,sans-serif;color:#23392c;background:#fff}body{margin:0;padding:24px;overflow-wrap:anywhere}h1,h2,h3{line-height:1.25}h1{font-size:27px}h2{font-size:21px}pre{padding:14px;background:#f2f5f3;border-radius:6px;white-space:pre-wrap}code{font-size:13px}blockquote{margin-left:0;padding-left:14px;border-left:3px solid #b6cec0;color:#536c5e}table{border-collapse:collapse;display:block;max-width:100%;overflow:auto;font-size:13px}td,th{padding:7px;border:1px solid #dce5df;text-align:left}a{color:#287247}img{display:block;max-width:100%;height:auto;margin:12px 0}</style></head><body>${documentCopy.body.innerHTML}<script nonce="${token}">${bridge}addEventListener("click",event=>{const link=event.target.closest('a[href^="#"]');if(!link)return;const heading=document.getElementById(link.getAttribute("href").slice(1));if(heading){event.preventDefault();heading.scrollIntoView();}});</script></body></html>`};
 }
 
 class PdfReader {
@@ -164,7 +177,7 @@ function interactiveFrameRuntime(config) {
   addEventListener('pagehide', snapshot);
   addEventListener('load', () => {
     widgets().forEach((node, index) => {
-      const saved = config.saved.fields?.[index]; if (!saved) return;
+      const saved = config.saved.fields?.[index]; if (!saved || node.disabled) return;
       if (node.tagName === 'DETAILS') node.open = !!saved.open;
       else { if (typeof saved.value === 'string') node.value = saved.value; if (['checkbox', 'radio'].includes(node.type)) node.checked = !!saved.checked; }
     });

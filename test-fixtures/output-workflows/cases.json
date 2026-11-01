@@ -1,0 +1,115 @@
+[
+  {
+    "id": "comparison",
+    "file": "comparison.md",
+    "kind": "markdown",
+    "title": "Compare methods",
+    "source": {
+      "provider": "codex",
+      "session": "01a130b8-887b-7073-ac12-b7c570c3eef0",
+      "lines": [
+        9,
+        117,
+        124,
+        127
+      ]
+    },
+    "observed_need": "Compare requirements, then simplify the confusing steps.",
+    "continuation": "Select a requirement and ask about its effect on the decision.",
+    "selector": "tbody tr:first-child td:last-child"
+  },
+  {
+    "id": "lesson",
+    "file": "lesson.md",
+    "kind": "markdown",
+    "title": "Read an explanation",
+    "source": {
+      "provider": "codex",
+      "session": "01a130b8-887b-7073-ac12-b7c570c3eef0",
+      "lines": [
+        124,
+        127
+      ]
+    },
+    "observed_need": "A staged explanation instead of an overwhelming product comparison.",
+    "continuation": "Navigate to a stage and ask about the exact passage without losing the lesson.",
+    "selector": "p:has-text('Capture and washing')"
+  },
+  {
+    "id": "tasks",
+    "file": "tasks.md",
+    "kind": "markdown",
+    "title": "Review commitments",
+    "source": {
+      "provider": "codex",
+      "session": "01a16482-5be6-70c2-aaff-788d54e9b18f",
+      "lines": [
+        10,
+        67,
+        74,
+        319,
+        326,
+        342
+      ]
+    },
+    "observed_need": "Do not drop unresolved tasks or confuse old items with completed ones.",
+    "continuation": "Distinguish completed and unresolved items, then ask about an unresolved item in the saved revision.",
+    "selector": "li:has-text('Review the unresolved')"
+  },
+  {
+    "id": "lineage",
+    "file": "lineage.html",
+    "kind": "html",
+    "title": "Review an inheritance figure",
+    "source": {
+      "provider": "codex",
+      "session": "01a1786d-3aee-7d53-a301-755435959095",
+      "lines": [
+        67,
+        70,
+        332,
+        1045,
+        1055
+      ]
+    },
+    "observed_need": "A clear standalone illustration, not merely an attractive image.",
+    "continuation": "Inspect a marker, preserve a revision note, and send that context to the originating session.",
+    "selector": "#evidence"
+  },
+  {
+    "id": "quiz",
+    "file": "quiz.html",
+    "kind": "html",
+    "title": "Continue a lesson",
+    "source": {
+      "provider": "codex",
+      "session": "01a17863-5365-7a92-931d-399e2b72b42b",
+      "lines": [
+        749
+      ]
+    },
+    "observed_need": "The historical assistant output offered transcripts, exercises and quizzes alongside recorded sections; this is evidence of the output shape, not proof of its teaching quality.",
+    "continuation": "Keep the selected answer, reasoning and open explanation across switching and reload.",
+    "selector": "#evidence"
+  },
+  {
+    "id": "video",
+    "file": "clip.webm",
+    "kind": "file",
+    "title": "Recorded teaching clip",
+    "source": {
+      "provider": "codex",
+      "session": "01a11d92-30bd-7b43-b13a-fd7f9757c6cc",
+      "lines": [
+        9,
+        1047,
+        1056,
+        1078,
+        1085
+      ]
+    },
+    "observed_need": "Teaching video with captions and chapter seeking was offered; user could not open it on their laptop.",
+    "continuation": "Play a saved clip locally, return paused at the same time, and ask about that position in the exact revision.",
+    "fixture": "Generated in Chromium from synthetic canvas frames; no historical media copied."
+  }
+]

@@ -278,7 +278,7 @@ class VisualWorkspace {
       source.thread_id && `conversation …${source.thread_id.slice(-8)}`, source.pane && `pane ${source.pane}`, this.size(version.byte_size)].filter(Boolean).join(' · ');
     const readerMode = this.preference().readerMode || 'read';
     const sourceAvailable = ['html', 'markdown'].includes(creation.kind);
-    this.find('.reader-mode').hidden = !sourceAvailable && creation.kind !== 'image';
+    this.find('.reader-mode').hidden = !sourceAvailable && creation.kind !== 'image' && !this.options.pinRevisions;
     this.find('[data-reader="read"]').hidden = !sourceAvailable;
     this.find('[data-reader="source"]').hidden = !sourceAvailable;
     this.find('.image-zoom-label').hidden = creation.kind !== 'image';
@@ -293,6 +293,8 @@ class VisualWorkspace {
     this.selectionRequest?.resolve(null); this.selectionRequest = null;
     this.pdf?.destroy(); this.pdf = null; this.readerFrame = null; this.readerToken = null;
     this.previewEpoch += 1;
+    const video = this.preview.querySelector('video');
+    if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
     this.previewRequest?.abort();
     this.previewRequest = null;
     this.previewKey = null;
@@ -353,6 +355,27 @@ class VisualWorkspace {
       }
       const bytes = await response.arrayBuffer();
       if (epoch !== this.previewEpoch) return;
+      const mediaType = response.headers.get('Content-Type')?.split(';')[0];
+      if (creation.kind === 'file' && ['video/mp4', 'video/webm'].includes(mediaType)) {
+        const video = document.createElement('video');
+        video.controls = true; video.playsInline = true; video.preload = 'metadata';
+        video.setAttribute('aria-label', creation.title);
+        const saved = this.readingPreference();
+        video.onloadedmetadata = () => {
+          if (epoch !== this.previewEpoch) return;
+          const position = Number.isFinite(saved.mediaTime) ? Math.max(0, saved.mediaTime) : 0;
+          video.currentTime = Number.isFinite(video.duration) ? Math.min(position, video.duration) : position;
+        };
+        video.ontimeupdate = video.onpause = () => {
+          if (epoch !== this.previewEpoch) return;
+          saved.mediaTime = video.currentTime; this.savePreferences();
+        };
+        video.onerror = () => { if (epoch === this.previewEpoch) this.empty('Video preview unavailable', 'This browser could not decode the saved video.'); };
+        this.blobUrl = URL.createObjectURL(new Blob([bytes], {type:mediaType}));
+        video.src = this.blobUrl;
+        this.preview.replaceChildren(video);
+        return;
+      }
       if (!['image', 'pdf'].includes(creation.kind)) throw new Error('Preview unavailable for this file type.');
       const mime = creation.kind === 'pdf' ? 'application/pdf' : response.headers.get('Content-Type')?.split(';')[0];
       if (creation.kind === 'image' && !['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif'].includes(mime)) throw new Error('Preview unavailable for this image format.');
@@ -550,6 +573,8 @@ class VisualWorkspace {
   async captureSelection() {
     const reference = this.reference();
     if (!reference) return null;
+    const video = this.preview.querySelector('video');
+    if (video?.readyState >= 2) return {...reference, selection:{kind:'text', value:`Video position: ${video.currentTime.toFixed(1)} seconds`, version_id:reference.version_id}};
     if (this.appBridge && this.readingPreference().appContext) return {...reference, selection:{kind:'app_context', value:this.readingPreference().appContext, version_id:reference.version_id}};
     if (this.readerFrame && this.readerToken) {
       this.selectionRequest?.resolve(null);

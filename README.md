@@ -917,3 +917,39 @@ Claude visualizers or expose a general remote MCP resource host. See
 
 The workspace regressions use synthetic providers and disposable tmux sessions:
 `python -m unittest test_workspace_context test_workspace_browser test_session_workspace_flow`.
+
+### Historical output workflow checks
+
+`test-fixtures/output-workflows/cases.json` records bounded original-session
+locators, the observed need, and the next interaction for six sanitized cases:
+comparison tables, staged explanations, commitment reviews, inheritance figures,
+lesson quizzes, and recorded teaching clips. Fixture wording and data are invented;
+the session locators establish workflow provenance, not current scientific facts.
+
+Run from the configured test environment:
+
+```sh
+OUTPUT_WORKFLOW_RUN=review python -m unittest test_output_workflows
+python -m unittest test_workspace_browser test_workspace_context test_session_workspace_flow test_visual_workspace test_visual_workspace_browser test_visual_integration
+```
+
+Screenshots and case results go to `.run/output-workflows/review/`. These tests use
+real loopback HTTP and disposable tmux recipients with synthetic providers. They
+check exact selected context, explicit delivery, pinned revisions, independent
+drafts, native-control retention, and desktop/mobile overflow. The surrounding
+regressions cover PDF search/zoom, images, source text, official MCP Apps context,
+identity replacement, malicious frames, and uncertain-delivery no-replay.
+
+Markdown preserves read-only task checkmarks, superscripts/subscripts, and local
+heading links. Saved MP4/WebM files use native playback when the browser supports
+their codec. Playback starts paused and restores the position for the exact saved
+revision; Ask about selection attaches its timestamp. This is separate from agent
+readback. The synthetic WebM test proves playback/position, not speech quality,
+caption synchronization, remote laptop access, or all codecs. Arbitrary application
+state, external document editing, and subjective teaching/diagram clarity remain
+outside the automated guarantees. The corpus is representative, not an exhaustive
+replay of every historical chat.
+
+In each workspace pane, **Expand output** gives the creation the full reading
+area while preserving the draft and the other pane. **Show conversation** restores
+the transcript. This preference is retained separately for each captured session.

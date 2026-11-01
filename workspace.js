@@ -18,6 +18,14 @@ class SessionPane {
       onReference: () => { if (this.visual) this.renderComposer(); },
       selectPane: (tab, pane) => this.choose(desk.targets().find(target => target.tab === tab && target.pane === pane)),
     });
+    this.expandOutput = document.createElement('button');
+    this.expandOutput.type = 'button'; this.expandOutput.className = 'expand-output';
+    this.expandOutput.onclick = () => {
+      if (!this.record) return;
+      this.record.outputExpanded = !this.record.outputExpanded;
+      desk.persist(); this.renderComposer();
+    };
+    this.visual.find('.reader-mode').append(this.expandOutput);
     this.root.addEventListener('pointerdown', () => desk.select(this));
     this.root.addEventListener('focusin', () => desk.select(this));
     this.find('.session-picker').onchange = event => this.choose(JSON.parse(event.target.value));
@@ -156,6 +164,11 @@ class SessionPane {
   renderComposer() {
     const record = this.record, target = record?.draftTarget || this.saved.target;
     const valid = this.valid(target);
+    this.root.classList.toggle('output-expanded', !!record?.outputExpanded);
+    if (this.expandOutput) {
+      this.expandOutput.textContent = record?.outputExpanded ? 'Show conversation' : 'Expand output';
+      this.expandOutput.setAttribute('aria-pressed', String(!!record?.outputExpanded));
+    }
     this.find('.recipient').textContent = target ? `${valid ? 'To' : 'Held · recipient changed or unavailable'} ${this.desk.label(target)}` : 'Choose an available agent conversation.';
     this.find('.recipient').title = target?.identity || '';
     this.find('.send-message').disabled = !valid || !record?.draft?.trim() || !!record?.attempt;
