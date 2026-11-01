@@ -887,3 +887,33 @@ structured reference context for the actual message recipient through the manage
 `desk_context` tool; the user's terminal message remains byte-for-byte unchanged.
 The saved output's author never becomes delivery authority. Explicit selection
 receipts include `view_target`, including recovered Jarvis receipts.
+
+### Parallel session workspace
+
+Open `/workspace` (or **Workspace** in the session rail) for two independently
+usable conversation and creation panes. Choose each session explicitly; drag the
+middle divider to resize. Activity colors do not move focus or reorder sessions.
+Each pane keeps its own draft, selected immutable revision, and reading position.
+New revisions remain available in Saved outputs without replacing the version
+being read. Selected context is available through `desk_context` to agents launched
+with Desk’s managed tools; attaching an existing terminal conversation does not
+install those tools. **Ask about selection** attaches visible context; **Send** delivers the
+exact draft to its captured session. Changed identities hold delivery, and uncertain
+submissions never replay automatically.
+
+This first slice supports two panes. Drafts and view preferences are local to the
+browser. HTML previews restore ordinary form fields, open details, and scroll;
+arbitrary JavaScript model or canvas state is not restored. Artifact-provided
+context is untrusted, including text reported by interactive HTML. The composer
+shows it for review before sending.
+
+Locally published HTML can opt into the official MCP Apps SDK bridge through
+`mcp_app` metadata on `desk_publish_file` or `desk_create_document`. The host
+supports initialization, tool input/results, and bounded model context attached
+only by explicit Ask/Send. It denies tool calls, resource reads, direct messages,
+external links, and network access. This does not embed proprietary ChatGPT or
+Claude visualizers or expose a general remote MCP resource host. See
+`vendor/ext-apps-SOURCES.txt` for pinned SDK source and reproducible bundles.
+
+The workspace regressions use synthetic providers and disposable tmux sessions:
+`python -m unittest test_workspace_context test_workspace_browser test_session_workspace_flow`.

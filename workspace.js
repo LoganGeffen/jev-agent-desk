@@ -156,14 +156,16 @@ class SessionPane {
   renderComposer() {
     const record = this.record, target = record?.draftTarget || this.saved.target;
     const valid = this.valid(target);
-    this.find('.recipient').textContent = target ? `${valid ? 'To' : 'Held · recipient changed or unavailable'} ${this.desk.label(target)} · ${target.identity}` : 'Choose an available agent conversation.';
+    this.find('.recipient').textContent = target ? `${valid ? 'To' : 'Held · recipient changed or unavailable'} ${this.desk.label(target)}` : 'Choose an available agent conversation.';
+    this.find('.recipient').title = target?.identity || '';
     this.find('.send-message').disabled = !valid || !record?.draft?.trim() || !!record?.attempt;
     this.find('.ask-selection').disabled = !valid || !!record?.attempt || !this.visual?.reference();
     this.find('.new-message').hidden = !record?.attempt || record.attempt.state === 'pending';
     this.find('.review-target').hidden = !this.currentTarget() || this.valid(this.saved.target);
     const selection = record?.reference?.selection;
     this.find('.selection-context').hidden = !selection;
-    this.find('.selection-context span').textContent = selection ? `${selection.kind}: ${selection.value}` : '';
+    this.find('.selection-context span').textContent = selection ? `Artifact context: ${selection.value}` : '';
+    this.find('.selection-context span').title = selection?.value || '';
     if (record?.attempt) this.status(record.attempt.state === 'pending' ? 'Sending exact text…' : record.attempt.state === 'submitted' ? 'Input submitted. Task completion is not established.' : 'Delivery uncertain. Not resent. Check the conversation before starting a new message.');
     else if (record?.status) this.status(record.status);
   }

@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).parent
-SCRATCH = Path('/home/logan/.codex/scratch/jev-workspace-build-20261101')
+SCRATCH = ROOT / '.run' / 'workspace-proof'
 
 
 def target(letter, identity=None):
