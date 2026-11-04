@@ -137,6 +137,19 @@ in that turn and late predecessor messages remain captured. Retained bindings ar
 bounded at 100; capacity holds happen before launch/commit. The `continuity` source
 publishes only controller phase, errors and active binding metadata to awareness.
 
+The active in-place context path is `context_hook.py`. It is connected through the
+already trusted native Desk hook's configurable status callback. It delegates the
+old status callback, preserves Desk presentation context, and independently selects
+the configured main project session for memory injection. It does not depend on a
+Desk registry entry, so the same backend hooks can serve desktop conversations.
+`UserPromptSubmit` and `SessionStart` (including post-compaction `compact`) deliver
+bounded read-only snapshots as labelled developer-context reference data. Exact
+host-captured user intake remains separate. Three scopes are queried concurrently;
+short deadlines produce explicit unavailability rather than false fresh state.
+Receipts contain hashes/IDs and availability, never a second copy of private text.
+Automatic chat replacement remains disabled; this path renews context in the same
+conversation. Native task-context delivery is distinct from physical voice output.
+
 ## Jarvis path
 
 ```text

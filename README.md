@@ -115,10 +115,37 @@ next bounded batch. Failed analysis keeps its events pending for a later attempt
 A fresh conversation in this project gets the same configured memory tools and
 bootstrap instructions to read context/status. This reconnects durable memory;
 it does not move trusted user-message capture to a different native thread.
-The optional host rollover controller below handles interactive successor launch
-and capture binding. Codex continues to own compaction inside each conversation.
+The active desktop context path uses the existing native `SessionStart` and
+`UserPromptSubmit` hooks. The host status-hook adapter fetches a small, read-only
+snapshot from the project/work/personal monitors before a prompt and again after
+native compaction (`SessionStart` with `source=compact`). It combines this with the
+existing Desk guidance. It also works when the session has no Desk connection.
 
-The installed `jev-rollover.service` uses the existing `manage-session-handoff`
+Snapshots carry timestamps, source freshness/errors, mandate revisions, compact
+current records and explicit omission counts. Source text is quoted reference data;
+it never becomes a new user instruction or an automatic task to replay. Full
+originals remain accessible through the read tools. A scope that times out is
+labelled unavailable. Queries run concurrently with short socket deadlines, and
+hook output is bounded. No additional model inference runs to prepare a snapshot.
+
+The installed launcher is `~/bin/jev-persistent-context-hook`; its profile and
+receipts are private under `.run/context-sync/`. Only the
+configured project’s main conversations receive memory. Subagents and other
+projects retain their prior hook behavior. The existing trusted hook definition is
+unchanged: its status callback delegates the prior status adapter, then supplies
+context. Metadata receipts record the snapshot ID/hash, scope availability and
+event, without copying private memory contents into another log.
+
+This refreshes the task model's context on native prompt/compaction events; it does
+not push audio or inject text continuously during an ongoing model request. The
+desktop app owns the voice interface and its delivery of task results. Hook behavior
+is documented in [OpenAI's native hooks reference](https://learn.chatgpt.com/docs/hooks).
+
+Automatic chat replacement is disabled. You can keep the same desktop conversation;
+Codex owns its compaction and the hook restores current memory afterward. The host
+rollover controller below remains a separate optional implementation.
+
+The disabled `jev-rollover.service` uses the existing `manage-session-handoff`
 workflow. After 40 completed turns it waits for a completed, unchanged source turn
 and 30 seconds of quiet, builds a sealed checkpoint from primary repository/native
 records and scoped memory endpoints, then launches an adjacent interactive Codex
