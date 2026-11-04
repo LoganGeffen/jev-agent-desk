@@ -12,6 +12,7 @@ from typing import Any, Iterable
 from .models import Provider
 from .runtime import TeamRuntime
 from .scheduler import TeamScheduler
+from . import memory
 
 MAX_REQUEST_BYTES = 1024 * 1024
 
@@ -111,16 +112,21 @@ class ReadSocket:
             if trailing or not line:
                 raise ValueError
             payload = json.loads(line)
-            if not isinstance(payload, dict) or set(payload) != {'tool', 'scope'}:
+            if not isinstance(payload, dict) or set(payload) - {'tool', 'scope', 'arguments'} or not {'tool', 'scope'} <= payload.keys():
                 raise ValueError
             if payload['scope'] != self.scope:
                 return {'error': 'scope denied'}
+            arguments = payload.get('arguments', {})
+            if payload['tool'] in memory.READ_SCHEMAS:
+                return {'result': memory.read(self.runtime, self.scope, payload['tool'], arguments)}
+            if arguments != {}:
+                raise ValueError
             if payload['tool'] == 'team_context':
                 return {'result': self.runtime.context(self.scope)}
             if payload['tool'] == 'team_status':
                 return {'result': self.runtime.status(self.scope)}
             return {'error': 'unknown tool'}
-        except (TimeoutError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        except (TimeoutError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError, KeyError):
             return {'error': 'invalid request'}
 
 

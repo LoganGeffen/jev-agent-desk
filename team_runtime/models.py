@@ -53,6 +53,7 @@ class RoleContext:
     pending_events: Sequence[Mapping[str, Any]]
     findings: Sequence[Mapping[str, Any]]
     holes: Sequence[Mapping[str, Any]]
+    context_window: Mapping[str, Any] = field(default_factory=dict)
 
 
 class Provider(Protocol):

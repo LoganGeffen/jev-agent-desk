@@ -72,7 +72,7 @@ Connect the Codex app through a project-scoped `.codex/config.toml` entry:
 command = "/absolute/project/path/.venv/bin/python"
 args = ["-m", "team_runtime.mcp", "--socket", "/absolute/state/path/monitor.sock", "--scope", "project"]
 cwd = "/absolute/project/path"
-enabled_tools = ["team_context", "team_status"]
+enabled_tools = ["team_context", "team_status", "team_recall", "team_record"]
 ```
 
 Reload MCP tools or open a new app conversation if the existing session has already
@@ -86,6 +86,38 @@ Capture happens on polling, not immediately at speech time. Voice is captured on
 when the Codex app persists a textual user message; raw audio is not transcribed by
 the monitor. New conversations must be bound explicitly rather than inferred from
 nearby sessions. Missing history or changed source identity stops that source.
+
+Context is rebuilt from the shared database for each background analysis and each
+context read. `team_context` returns a bounded working view: current decisions,
+open commitments, recent user messages, pending evidence and recent findings/gaps.
+Each collection has at most 8 records within a 12 KiB budget. Oversized rows become
+explicit previews; `context_window` reports totals, omissions and paging positions.
+Identical findings/gaps are consolidated in this view by text and evidence refs;
+the archive retains every original. This is a working view, not a complete memory dump.
+
+`team_recall` searches or pages retained collections using literal query words,
+including processed source events and superseded decisions. Pass `next_before` as
+`before` to continue. The `pending_events` collection name selects all source events
+in recall; only the default working view filters it to pending items. `team_record`
+reads a record's exact JSON in chunks; pass `next_offset` and the returned `version`
+to continue. A changed record rejects continuation rather than mixing versions.
+Both tools are read-only and use the server's fixed scope. No histories are deleted.
+
+Background runs freeze at most 8 source events, with explicit previews for oversized
+events. Incomplete previews or omitted user instructions/current decisions/open
+commitments force a durable coverage gap and a partial result. Events outside the
+frozen batch remain pending. `team_status` also bounds task/effect/gap histories and
+reports totals instead of growing indefinitely. Native sessions are short-lived;
+only their results and evidence progress persist.
+If a successful/partial batch leaves a backlog, its role immediately schedules the
+next bounded batch. Failed analysis keeps its events pending for a later attempt.
+
+A fresh conversation in this project gets the same configured memory tools and
+bootstrap instructions to read context/status. This reconnects durable memory;
+it does not move trusted user-message capture to a different native thread.
+Session transfer still needs the existing explicit handoff workflow and thread
+binding. This service does not replace Codex's native conversation compaction or
+create automatic app-thread rollover.
 
 Connected-source examples (use account/link IDs verified from the native tool catalog):
 

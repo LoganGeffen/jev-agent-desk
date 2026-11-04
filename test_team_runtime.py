@@ -361,7 +361,7 @@ class ConversationAndDemoTests(RuntimeCase):
         runtime = self.runtime()
         tools = ConversationTools(runtime)
         names = [schema['name'] for schema in tools.schemas()]
-        self.assertEqual(names, ['team_context', 'team_status'])
+        self.assertEqual(names, ['team_context', 'team_status', 'team_recall', 'team_record'])
         for schema in tools.schemas():
             self.assertNotIn('authenticated', schema['input_schema']['properties'])
         text = 'Please keep watching this project and tell me naturally when it changes.'
@@ -389,7 +389,7 @@ class ConversationAndDemoTests(RuntimeCase):
         self.assertEqual({item['status'] for item in output['role_outcomes']}, {'complete', 'partial'})
         self.assertEqual(output['read_status'], 'verified_success')
         self.assertEqual(output['effect_status'], 'verified_success')
-        self.assertEqual(output['conversation_tools'], ['team_context', 'team_status'])
+        self.assertEqual(output['conversation_tools'], ['team_context', 'team_status', 'team_recall', 'team_record'])
         self.assertTrue(demo_db.exists())
         reopened = TeamRuntime(demo_db)
         self.addCleanup(reopened.close)

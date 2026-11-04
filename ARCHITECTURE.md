@@ -100,6 +100,17 @@ startup recovery. Uncertain/partial effect reconciliation remains unimplemented.
 Source connectors expose explicit snapshot limits and failures; there is no claim
 of complete message history, complete coverage beyond configured snapshot windows, or uptime while the host is asleep.
 
+`memory.py` owns bounded database reads shared by the conversation tools, MCP and
+background role contexts. Working collections are limited by rows and serialized
+bytes, preserve current decision/stale-work labels, and report omitted records.
+Archive reads use scope-fenced rowid keyset pagination and literal word search;
+detail reads return version-checked chunks of the original JSON. Neither read path
+changes authority or removes stored history. Status bounds its historical lists too.
+The scheduler freezes at most eight events per run and records a durable partial
+coverage hole when content or authoritative context is omitted. Only that frozen
+batch is consumed, independently per role. Repeated identical findings and holes
+collapse only in the working view; archive records and evidence remain intact.
+
 ## Jarvis path
 
 ```text

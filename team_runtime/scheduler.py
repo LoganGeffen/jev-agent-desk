@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from typing import Any
 
-from .models import Provider
+from .models import Provider, Hole
 from .runtime import TeamRuntime
 
 
@@ -27,6 +28,9 @@ class TeamScheduler:
         submitted = []
         for task in tasks:
             context = self.runtime.role_context(task['task_id'])
+            task['_context_gaps'] = [name for name, window in context.context_window.items()
+                if window.get('content_omitted') or
+                (name in {'decisions', 'commitments', 'user_intents'} and window.get('next_before'))]
             future = self._pool.submit(self.provider.run, task['role'], context)
             self._futures[future] = task
             submitted.append(future)
@@ -41,6 +45,10 @@ class TeamScheduler:
                 task['task_id'], task['owner_id'], task['owner_generation'],
                 f'{task["role"]} provider failed: {type(error).__name__}',
             )
+        if task.get('_context_gaps'):
+            result = replace(result, holes=tuple(result.holes) + (Hole(
+                'Analysis used a bounded preview; full review remains outstanding for: ' +
+                ', '.join(task['_context_gaps']) + '. Originals remain available through team_recall/team_record.'),))
         return self.runtime.commit_role_result(
             task['task_id'], task['owner_id'], task['owner_generation'], result,
             consume_events=True,

@@ -16,9 +16,9 @@ class ConversationBoundaryTests(unittest.TestCase):
 
     def test_model_catalog_contains_reads_only(self):
         schemas = self.tools.schemas()
-        self.assertEqual([item['name'] for item in schemas], ['team_context', 'team_status'])
+        self.assertEqual([item['name'] for item in schemas], ['team_context', 'team_status', 'team_recall', 'team_record'])
         for item in schemas:
-            self.assertEqual(set(item['input_schema']['properties']), {'scope'})
+            self.assertIn('scope', item['input_schema']['properties'])
             self.assertFalse(item['input_schema']['additionalProperties'])
 
     def test_model_intent_cannot_create_authority(self):

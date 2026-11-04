@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+from . import memory
 
 from .models import (
     AuthenticationRequired,
@@ -756,9 +757,10 @@ class TeamRuntime:
         limit: int = 10,
         *,
         require_events: bool = False,
-        event_limit: int = 100,
+        event_limit: int = 8,
     ) -> list[dict[str, Any]]:
         now = time.time() if now is None else now
+        event_limit = min(event_limit, 8)
         scheduled: list[str] = []
         with self._transaction() as connection:
             due = connection.execute(
@@ -831,7 +833,7 @@ class TeamRuntime:
             ).fetchone()
             if run:
                 rows = self.connection.execute(
-                    '''SELECT e.event_id,e.source_id,e.item_id,e.revision,e.payload,
+                    '''SELECT e.rowid AS record_id,e.event_id,e.source_id,e.item_id,e.revision,e.payload,
                               e.evidence_ref,e.accepted_at
                        FROM task_source_events t
                        JOIN source_events e ON e.event_id=t.event_id
@@ -840,18 +842,25 @@ class TeamRuntime:
                 ).fetchall()
                 pending_events = [dict(row) | {'payload': _decode(row['payload'])} for row in rows]
             else:
-                pending_events = self.pending_events(task['scope'])[:100]
+                pending_events = self.memory_page(task['scope'], 'pending_events', current_only=True)['records']
+            working = memory.working_context(self.connection, task['scope'])
+            pending_events = [memory.preview(event, budget=12 * 1024) for event in pending_events]
+            working['context_window']['pending_events'] = {
+                'included': len(pending_events),
+                'content_omitted': any(event.get('content_omitted') for event in pending_events),
+                'coverage': 'Frozen task events only; each oversized event is explicitly previewed.'}
             return RoleContext(
                 task_id=task_id,
                 scope=task['scope'],
                 role=task['role'],
                 mandate_revision=task['mandate_revision'],
-                user_intents=self.user_intents(task['scope']),
-                decisions=self.decisions(task['scope']),
-                commitments=self.commitments(task['scope']),
+                user_intents=working['user_intents'],
+                decisions=working['decisions'],
+                commitments=working['commitments'],
                 pending_events=pending_events,
-                findings=self.findings(task['scope']),
-                holes=self.holes(task['scope']),
+                findings=working['findings'],
+                holes=working['holes'],
+                context_window=working['context_window'],
             )
 
     def commit_role_result(
@@ -947,6 +956,15 @@ class TeamRuntime:
                                    WHERE event_id=?""",
                                 (event['event_id'],),
                             )
+                    backlog = connection.execute(
+                        '''SELECT 1 FROM source_events e WHERE e.scope=? AND e.disposition='pending'
+                           AND NOT EXISTS (SELECT 1 FROM role_event_consumption c
+                             WHERE c.responsibility_id=? AND c.event_id=e.event_id) LIMIT 1''',
+                        (task['scope'], run['responsibility_id']),
+                    ).fetchone()
+                    if backlog:
+                        connection.execute('UPDATE responsibilities SET next_run_at=0 WHERE responsibility_id=?',
+                                           (run['responsibility_id'],))
         return {
             'commit_id': commit_id,
             'task_id': task_id,
@@ -1154,8 +1172,8 @@ class TeamRuntime:
 
     def status(self, scope: str) -> dict[str, Any]:
         with self.lock:
-            responsibilities = [dict(row) for row in self.connection.execute(
-                'SELECT * FROM responsibilities WHERE scope=? ORDER BY responsibility_id', (scope,)
+            responsibilities = [memory.preview(dict(row)) for row in self.connection.execute(
+                'SELECT * FROM responsibilities WHERE scope=? ORDER BY responsibility_id LIMIT 32', (scope,)
             ).fetchall()]
             role_progress = [dict(row) for row in self.connection.execute(
                 '''SELECT r.responsibility_id,r.role,r.next_run_at,r.last_task_id,
@@ -1168,33 +1186,42 @@ class TeamRuntime:
                                WHERE c.responsibility_id=r.responsibility_id
                                  AND c.event_id=e.event_id
                              )) AS pending_events
-                   FROM responsibilities r WHERE r.scope=? ORDER BY r.responsibility_id''',
+                   FROM responsibilities r WHERE r.scope=? ORDER BY r.responsibility_id LIMIT 32''',
                 (scope,),
             ).fetchall()]
-            effects = [dict(row) for row in self.connection.execute(
-                '''SELECT operation_id,task_id,tool_name,status,target_id,created_at
-                   FROM effect_attempts WHERE scope=? ORDER BY created_at''', (scope,)
-            ).fetchall()]
+            task_page = self.memory_page(scope, 'tasks')
+            effect_page = self.memory_page(scope, 'effects')
+            hole_page = self.memory_page(scope, 'holes', current_only=True)
+            sources = [memory.preview(dict(row)) for row in self.connection.execute(
+                '''SELECT s.*,c.cursor FROM source_monitor_status s LEFT JOIN source_cursors c
+                   ON c.scope=s.scope AND c.source_id=s.source_id WHERE s.scope=? ORDER BY s.source_id LIMIT 32''', (scope,))]
+            source_total = self.connection.execute('SELECT count(*) FROM source_monitor_status WHERE scope=?', (scope,)).fetchone()[0]
+            responsibility_total = self.connection.execute('SELECT count(*) FROM responsibilities WHERE scope=?', (scope,)).fetchone()[0]
             return {
                 'scope': scope,
                 'mandate_revision': self.mandate_revision(scope),
-                'sources': self.source_statuses(scope),
+                'sources': sources,
                 'responsibilities': responsibilities,
-                'role_progress': role_progress,
-                'tasks': self.tasks(scope),
-                'effects': effects,
-                'pending_holes': self.holes(scope),
+                'role_progress': [memory.preview(row) for row in role_progress],
+                'tasks': task_page['records'],
+                'effects': effect_page['records'],
+                'pending_holes': hole_page['records'],
+                'context_window': {'tasks': {k:v for k,v in task_page.items() if k != 'records'},
+                                   'effects': {k:v for k,v in effect_page.items() if k != 'records'},
+                                   'holes': {k:v for k,v in hole_page.items() if k != 'records'},
+                                   'sources_total': source_total,
+                                   'responsibilities_total': responsibility_total},
             }
+
+    def memory_page(self, scope, collection, **arguments):
+        with self.lock:
+            return memory.page(self.connection, scope, collection, **arguments)
+
+    def memory_record(self, scope, collection, record_id, **arguments):
+        with self.lock:
+            return memory.record(self.connection, scope, collection, record_id, **arguments)
 
     def context(self, scope: str) -> dict[str, Any]:
         with self.lock:
-            return {
-                'scope': scope,
-                'mandate_revision': self.mandate_revision(scope),
-                'user_intents': self.user_intents(scope),
-                'decisions': self.decisions(scope),
-                'commitments': self.commitments(scope),
-                'pending_events': self.pending_events(scope),
-                'findings': self.findings(scope),
-                'holes': self.holes(scope),
-            }
+            return {'scope': scope, 'mandate_revision': self.mandate_revision(scope),
+                    **memory.working_context(self.connection, scope)}
