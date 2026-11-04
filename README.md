@@ -41,12 +41,12 @@ effect boundary. It prints the resulting decisions, commitments, findings, holes
 and receipts as JSON. No credentials, live inference, existing conversations, or
 external communication are used.
 
-Native conversation adapters can expose `ConversationTools.schemas()` and call
-`team_context`, `team_status`, or `team_intent` with a runtime-supplied
-`UserPrincipal`. The model never supplies authentication. `team_intent` stores the
-authenticated user's exact natural language; it is not a keyword workflow and does
-not let model interpretation mutate decisions or grants. See
-[Architecture](ARCHITECTURE.md#persistent-team-runtime-opt-in) for the authority and
+Native conversation adapters can expose `ConversationTools.schemas()` for scoped,
+authenticated `team_context` and `team_status` reads. The trusted host captures the
+user's exact original turn through `TeamRuntime.record_user_intent`, outside the
+model tool interface. Roles and later turns retrieve those source-linked intents.
+No model-generated text becomes an authenticated directive. See
+[Architecture](ARCHITECTURE.md#persistent-team-runtime-opt-in) for authority and
 recovery boundaries.
 
 ## Install and try the interface

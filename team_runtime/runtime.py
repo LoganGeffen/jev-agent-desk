@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 import json
+import fcntl
 import sqlite3
 import threading
 import time
@@ -49,18 +50,30 @@ def _id(prefix: str) -> str:
 
 class TeamRuntime:
     def __init__(self, path: str | Path, tools: Iterable[Tool] = ()):
-        path = Path(path)
+        path = Path(path).resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.lock = threading.RLock()
-        self.connection = sqlite3.connect(path, check_same_thread=False, timeout=5)
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute('PRAGMA journal_mode=WAL')
-        self.connection.execute('PRAGMA synchronous=FULL')
-        self.connection.execute('PRAGMA foreign_keys=ON')
-        self.tools = {tool.name: tool for tool in tools}
-        self._create_schema()
-        self.recover()
+        self._owner_file = open(str(path) + '.owner', 'a')
+        try:
+            fcntl.flock(self._owner_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._owner_file.close()
+            raise RuntimeError(f'team database already has an active runtime: {path}') from None
+        try:
+            self.connection = sqlite3.connect(path, check_same_thread=False, timeout=5)
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute('PRAGMA journal_mode=WAL')
+            self.connection.execute('PRAGMA synchronous=FULL')
+            self.connection.execute('PRAGMA foreign_keys=ON')
+            self.tools = {tool.name: tool for tool in tools}
+            self._create_schema()
+            self.recover()
+        except BaseException:
+            if hasattr(self, 'connection'):
+                self.connection.close()
+            self._owner_file.close()
+            raise
 
     def _create_schema(self) -> None:
         self.connection.executescript('''
@@ -275,6 +288,7 @@ class TeamRuntime:
     def close(self) -> None:
         with self.lock:
             self.connection.close()
+            self._owner_file.close()
 
     def recover(self) -> int:
         with self._transaction() as connection:
@@ -654,6 +668,12 @@ class TeamRuntime:
                 scheduled.append(task_id)
         return [self.task(task_id) for task_id in scheduled]
 
+    def user_intents(self, scope: str) -> list[dict[str, Any]]:
+        with self.lock:
+            return [dict(row) for row in self.connection.execute(
+                'SELECT * FROM user_intents WHERE scope=? ORDER BY created_at', (scope,)
+            ).fetchall()]
+
     def role_context(self, task_id: str) -> RoleContext:
         task = self.task(task_id)
         return RoleContext(
@@ -661,6 +681,7 @@ class TeamRuntime:
             scope=task['scope'],
             role=task['role'],
             mandate_revision=task['mandate_revision'],
+            user_intents=self.user_intents(task['scope']),
             decisions=self.decisions(task['scope']),
             commitments=self.commitments(task['scope']),
             pending_events=self.pending_events(task['scope']),
@@ -705,7 +726,7 @@ class TeamRuntime:
                 connection.execute(
                     'INSERT INTO findings VALUES (?,?,?,?,?,?,?,?)',
                     (_id('finding'), commit_id, task_id, task['scope'], finding.text,
-                     _json(list(finding.evidence_refs)), current, now),
+                     _json(list(finding.evidence_refs)), int(owner_current), now),
                 )
             for hole in result.holes:
                 connection.execute(
@@ -738,10 +759,11 @@ class TeamRuntime:
         )
 
     def findings(self, scope: str, include_stale: bool = False) -> list[dict[str, Any]]:
-        query = 'SELECT * FROM findings WHERE scope=?'
+        query = '''SELECT f.*,w.mandate_revision,w.status AS work_status FROM findings f
+                   JOIN work_commits w ON w.commit_id=f.commit_id WHERE f.scope=?'''
         if not include_stale:
-            query += ' AND current=1'
-        query += ' ORDER BY created_at'
+            query += ' AND f.current=1'
+        query += ' ORDER BY f.created_at'
         rows = self.connection.execute(query, (scope,)).fetchall()
         return [dict(row) | {'evidence_refs': _decode(row['evidence_refs'])} for row in rows]
 
@@ -832,6 +854,15 @@ class TeamRuntime:
                         raise Fenced('target generation is stale or outside the task')
                 elif target_id is not None:
                     raise Fenced('read tool does not accept a target')
+                if tool.effectful:
+                    unresolved = connection.execute(
+                        """SELECT operation_id FROM effect_attempts
+                           WHERE scope=? AND target_id=? AND effectful=1
+                             AND status IN ('attempting','uncertain','partial_success') LIMIT 1""",
+                        (task['scope'], target_id),
+                    ).fetchone()
+                    if unresolved:
+                        raise EffectConflict('target has an in-flight or unreconciled effect')
                 attempt_id = _id('attempt')
                 now = time.time()
                 connection.execute(
@@ -845,23 +876,23 @@ class TeamRuntime:
                      target['exact_identity'] if target else None, tool_name, tool.version,
                      arguments_json, int(tool.effectful), now, now),
                 )
-            trusted_target = None if target is None else {
-                'target_id': target['target_id'],
-                'scope': target['scope'],
-                'exact_identity': target['exact_identity'],
-                'generation': target['generation'],
-            }
-            try:
-                result = tool.invoke(arguments, target=trusted_target)
-                if result.status not in TOOL_STATUSES:
-                    raise ValueError(f'unknown tool status {result.status}')
-            except ConfirmedToolFailure as error:
-                result = ToolResult('known_failure', {'error': str(error)})
-            except Exception as error:
-                self._finish_effect(attempt_id, ToolResult('uncertain', {'error': type(error).__name__}))
-                return self._effect_by_operation(operation_id)
-            self._finish_effect(attempt_id, result)
+        trusted_target = None if target is None else {
+            'target_id': target['target_id'],
+            'scope': target['scope'],
+            'exact_identity': target['exact_identity'],
+            'generation': target['generation'],
+        }
+        try:
+            result = tool.invoke(arguments, target=trusted_target)
+            if result.status not in TOOL_STATUSES:
+                raise ValueError(f'unknown tool status {result.status}')
+        except ConfirmedToolFailure as error:
+            result = ToolResult('known_failure', {'error': str(error)})
+        except Exception as error:
+            self._finish_effect(attempt_id, ToolResult('uncertain', {'error': type(error).__name__}))
             return self._effect_by_operation(operation_id)
+        self._finish_effect(attempt_id, result)
+        return self._effect_by_operation(operation_id)
 
     def _finish_effect(self, attempt_id: str, result: ToolResult) -> None:
         now = time.time()
@@ -932,6 +963,7 @@ class TeamRuntime:
         return {
             'scope': scope,
             'mandate_revision': self.mandate_revision(scope),
+            'user_intents': self.user_intents(scope),
             'decisions': self.decisions(scope),
             'commitments': self.commitments(scope),
             'pending_events': self.pending_events(scope),

@@ -14,7 +14,8 @@ is not imported by the server or browser application.
 scoped source batch -> TeamRuntime.accept_batch -> SQLite events + cursor
 authenticated user  -> intent/correction/commitment -> scoped mandate revision
 TeamScheduler -> two due responsibilities -> injected Provider -> versioned work commits
-native adapter -> ConversationTools -> context/status/exact-intent records
+native adapter -> ConversationTools -> authenticated context/status reads
+host-captured original turn -> record_user_intent -> durable exact-intent records
 owned task -> execute_tool -> live grant/mandate/owner/target checks
            -> durable attempt -> injected Tool -> durable classified receipt
 ```
@@ -37,8 +38,10 @@ The scheduler claims due awareness and task-coordination responsibilities and ru
 their injected provider calls concurrently. Findings, unresolved holes, and
 proposals are append-only versioned commits. One role's provider failure becomes a
 visible hole without discarding another role's result. A result returned after an
-owner replacement or user correction is retained as stale evidence but is not
-current shared state.
+owner replacement is retained as stale evidence. After a user correction, findings
+remain retrievable with their original mandate revision and stale status; proposals
+remain stale and effects are fenced. Conversation therefore preserves independent
+evidence without treating it as authority under the changed instruction.
 
 Every tool invocation resolves the registered adapter version and rechecks the
 task's owner generation, current scope mandate, exact target generation, and live
@@ -46,12 +49,19 @@ role grant. Authority fields come from SQLite, not provider arguments. The attem
 commits before invocation. Verified, known-failed, partial, and explicitly
 uncertain results receive receipts. A process loss after the effect leaves an
 attempt without a receipt; startup marks it uncertain, and its operation ID cannot
-execute again.
+execute again. An in-flight, uncertain, or partially successful effect blocks further
+effects on that scoped target, even with a different operation ID or replacement
+owner. This slice has no reconciliation API; these targets remain blocked.
+
+Tool invocation runs outside the database lock after its durable attempt is
+admitted. User corrections can be recorded while a tool is running; they fence
+subsequent calls but cannot retract an already admitted external operation. Its
+receipt records the original attempt and mandate, not completion of a newer task.
 
 This slice intentionally has no real source, provider, or communication adapter;
 no daemon supervision; no automatic reconciliation of uncertain effects; and no
-frontend wiring. It requires one `TeamRuntime` process per database so grant checks
-and effect invocation share one in-process boundary. Native subscription behavior,
+frontend wiring. A nonblocking OS file lock enforces one active `TeamRuntime` per database before
+startup recovery. Provider reasoning and independent tool calls can run concurrently. Native subscription behavior,
 continuous host availability, real account access, and physical voice remain
 unverified and belong to separate integration probes.
 

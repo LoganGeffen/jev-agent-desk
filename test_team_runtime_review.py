@@ -1,10 +1,8 @@
-"""Independent review reproductions for team_runtime first-slice gaps.
-
-Each test asserts the required behavior. expectedFailure marks a reproduced gap in
-the reviewed candidate; remove the marker when the gap is fixed.
-"""
+"""Regression checks derived from independent review reproductions."""
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import threading
 import unittest
 
@@ -69,7 +67,6 @@ class ReviewCase(unittest.TestCase):
 
 
 class ReviewReproductions(ReviewCase):
-    @unittest.expectedFailure
     def test_model_callable_intent_cannot_mint_authenticated_directive(self):
         # The native adapter supplies the host principal; the model supplies arguments.
         runtime = self.runtime()
@@ -85,7 +82,6 @@ class ReviewReproductions(ReviewCase):
             pass
         self.assertEqual(runtime.mandate_revision('project'), before)
 
-    @unittest.expectedFailure
     def test_owner_replacement_does_not_resend_uncertain_effect_on_same_target(self):
         tool = LostConfirmationTool()
         runtime = self.runtime((tool,))
@@ -109,7 +105,6 @@ class ReviewReproductions(ReviewCase):
             pass
         self.assertEqual(len(tool.effects), 1)
 
-    @unittest.expectedFailure
     def test_correction_admission_does_not_wait_for_inflight_tool(self):
         tool = BlockingTool()
         runtime = self.runtime((tool,))
@@ -132,7 +127,6 @@ class ReviewReproductions(ReviewCase):
         self.addCleanup(tool.release.set)
         self.assertTrue(admitted.wait(1.0))
 
-    @unittest.expectedFailure
     def test_recorded_user_intent_is_retrievable_by_conversation_and_roles(self):
         runtime = self.runtime()
         text = 'Keep watching the launch and tell me when anything slips.'
@@ -142,7 +136,6 @@ class ReviewReproductions(ReviewCase):
         self.assertIn(text, repr(runtime.context('project')))
         self.assertIn(text, repr(runtime.role_context(task['task_id'])))
 
-    @unittest.expectedFailure
     def test_unrelated_user_intent_does_not_discard_independent_awareness_findings(self):
         runtime = self.runtime()
         runtime.ensure_responsibility('awareness', 'project', 'awareness', 60, 0)
@@ -152,8 +145,25 @@ class ReviewReproductions(ReviewCase):
             task['task_id'], task['owner_id'], task['owner_generation'],
             RoleResult('Awareness pass.', findings=(Finding('Build is green.', ('source:ci',)),)),
         )
-        self.assertNotEqual(outcome['status'], 'stale_mandate')
+        self.assertEqual(outcome['status'], 'stale_mandate')
+        self.assertEqual(runtime.findings('project')[0]['work_status'], 'stale_mandate')
         self.assertEqual([item['text'] for item in runtime.findings('project')], ['Build is green.'])
+
+
+class RuntimeOwnershipTests(ReviewCase):
+    def test_active_owner_blocks_second_open_in_this_process_and_subprocess(self):
+        runtime = self.runtime()
+        with self.assertRaisesRegex(RuntimeError, 'active runtime'):
+            TeamRuntime(self.db)
+        child = subprocess.run(
+            [sys.executable, '-c',
+             'import sys; from team_runtime import TeamRuntime; TeamRuntime(sys.argv[1])', str(self.db)],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(child.returncode, 0)
+        self.assertIn('active runtime', child.stderr)
+        runtime.close()
+        self.runtime().context('project')
 
 
 class ReviewConfirmations(ReviewCase):

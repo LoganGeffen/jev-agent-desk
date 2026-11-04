@@ -183,7 +183,7 @@ class AuthorityTests(RuntimeCase):
         self.assertEqual(commit['status'], 'stale_mandate')
         self.assertEqual(runtime.decisions('project', 'route')[0]['value'], 'corrected')
         self.assertEqual(runtime.proposals('project')[-1]['status'], 'stale')
-        self.assertEqual(runtime.findings('project'), [])
+        self.assertEqual(runtime.findings('project')[0]['work_status'], 'stale_mandate')
         self.assertEqual(runtime.findings('project', include_stale=True)[0]['text'], 'Old route analysis')
         self.assertEqual(board, [])
         self.assertIsNone(runtime.effect('stale-effect'))
@@ -301,6 +301,13 @@ class EffectBoundaryTests(RuntimeCase):
         )
         self.assertEqual(partial_receipt['status'], 'partial_success')
         self.assertEqual(partial_receipt['output']['missing'], ['secondary-index'])
+        other_target = runtime.register_target(self.principal, 'other-target', 'project', 'other-v1')
+        other_task = runtime.claim_task(
+            runtime.create_task('project', 'operator', 'Independent target', 'other-target')['task_id'], 'owner-a'
+        )
+        arguments = dict(task_id=other_task['task_id'], owner_id='owner-a',
+                         owner_generation=other_task['owner_generation'], target_id='other-target',
+                         target_generation=other_target['generation'])
         uncertain = runtime.execute_tool(
             operation_id='lost', tool_name=lost.name, arguments={'two': 2}, **arguments
         )
@@ -354,21 +361,18 @@ class ConversationAndDemoTests(RuntimeCase):
         runtime = self.runtime()
         tools = ConversationTools(runtime)
         names = [schema['name'] for schema in tools.schemas()]
-        self.assertEqual(names, ['team_context', 'team_status', 'team_intent'])
+        self.assertEqual(names, ['team_context', 'team_status'])
         for schema in tools.schemas():
             self.assertNotIn('authenticated', schema['input_schema']['properties'])
         text = 'Please keep watching this project and tell me naturally when it changes.'
-        recorded = tools.call(
-            'team_intent', {'scope': 'project', 'text': text, 'source_ref': 'native:turn:1'},
-            self.principal,
-        )
+        recorded = runtime.record_user_intent(self.principal, 'project', text, 'native:turn:1')
         self.assertEqual(recorded['text'], text)
         self.assertEqual(tools.call('team_context', {'scope': 'project'}, self.principal)['mandate_revision'], 1)
         self.assertEqual(tools.call('team_status', {'scope': 'project'}, self.principal)['scope'], 'project')
         with self.assertRaises(AuthenticationRequired):
-            tools.call(
-                'team_intent', {'scope': 'project', 'text': 'untrusted', 'source_ref': 'model:1'},
+            runtime.record_user_intent(
                 UserPrincipal('model', False, frozenset({'project'})),
+                'project', 'untrusted', 'model:1',
             )
         with self.assertRaises(ScopeDenied):
             tools.call('team_context', {'scope': 'other'}, UserPrincipal('user', True, frozenset({'project'})))
@@ -385,7 +389,7 @@ class ConversationAndDemoTests(RuntimeCase):
         self.assertEqual({item['status'] for item in output['role_outcomes']}, {'complete', 'partial'})
         self.assertEqual(output['read_status'], 'verified_success')
         self.assertEqual(output['effect_status'], 'verified_success')
-        self.assertEqual(output['conversation_tools'], ['team_context', 'team_status', 'team_intent'])
+        self.assertEqual(output['conversation_tools'], ['team_context', 'team_status'])
         self.assertTrue(demo_db.exists())
         reopened = TeamRuntime(demo_db)
         self.addCleanup(reopened.close)

@@ -47,6 +47,7 @@ class RoleContext:
     scope: str
     role: str
     mandate_revision: int
+    user_intents: Sequence[Mapping[str, Any]]
     decisions: Sequence[Mapping[str, Any]]
     commitments: Sequence[Mapping[str, Any]]
     pending_events: Sequence[Mapping[str, Any]]
