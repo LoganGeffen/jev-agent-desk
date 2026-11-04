@@ -22,32 +22,79 @@ This is a developer prototype for **Linux or WSL2**, using Linux `/proc` and tmu
 It is a local control service, not a hosted multi-user application. Anyone with
 access to its endpoint can interact with the attached terminals.
 
-## Persistent team foundation (opt-in)
+## Continuous team monitor
 
-`team_runtime` is a separate stdlib-only first slice for a persistent coordinating
-team. It does not change or start the Jarvis, Pane, voice, tmux, or browser paths.
-Run its synthetic end-to-end demo against a disposable database:
+The separate `team_runtime` service polls configured sources, persists changed
+snapshots, and runs awareness and task-coordination analysts through the existing
+Codex sign-in. Each role consumes evidence independently; unchanged polls do not
+start new inference. Source status includes last success, errors and coverage.
+The native Codex app supplies voice. No separate audio frontend is needed.
 
 ```sh
-team_demo_dir=$(mktemp -d)
-python -m team_runtime demo --db "$team_demo_dir/team.sqlite3"
-python -m unittest -v test_team_runtime.py
+python -m team_runtime serve --config /absolute/path/to/config.json
+python -m unittest test_team_runtime test_team_runtime_review test_team_native_probe \
+  test_team_conversation_boundary test_team_sources test_team_monitor_interfaces test_team_monitor
 ```
 
-The demo durably accepts a scoped source event, records a source-linked user
-correction and an open commitment, runs awareness and task-coordination roles in
-parallel, and sends synthetic read and state-changing calls through the fenced
-effect boundary. It prints the resulting decisions, commitments, findings, holes,
-and receipts as JSON. No credentials, live inference, existing conversations, or
-external communication are used.
+The JSON config uses absolute source paths. `db` and `socket` may be relative to
+the config file. Keep the socket directory private (`chmod 700`). Example:
 
-Native conversation adapters can expose `ConversationTools.schemas()` for scoped,
-authenticated `team_context` and `team_status` reads. The trusted host captures the
-user's exact original turn through `TeamRuntime.record_user_intent`, outside the
-model tool interface. Roles and later turns retrieve those source-linked intents.
-No model-generated text becomes an authenticated directive. See
-[Architecture](ARCHITECTURE.md#persistent-team-runtime-opt-in) for authority and
-recovery boundaries.
+```json
+{
+  "db": "team.sqlite3",
+  "socket": "monitor.sock",
+  "scope": "project",
+  "poll_seconds": 60,
+  "role_seconds": 300,
+  "provider_timeout": 120,
+  "sources": [
+    {"kind": "git", "id": "project-git", "path": "/absolute/project/path"},
+    {"kind": "github", "id": "project-github", "repository": "owner/repository"},
+    {"kind": "agent_runs", "id": "project-agents", "path": "/absolute/agent-runs/path",
+     "project": "/absolute/project/path", "additional_projects": []}
+  ]
+}
+```
+
+Git reads HEAD and tracked working-tree status without reading file contents or
+fetching remotes. GitHub uses the existing `gh` login to read issue/PR metadata;
+it does not send messages or modify records. Agent-run ingestion reads selected
+lifecycle fields only for exact configured working directories. These are periodic
+snapshots with explicit coverage limits, not complete event streams. Slack, Gmail
+and Drive are not configured by this service.
+
+Connect the Codex app through a project-scoped `.codex/config.toml` entry:
+
+```toml
+[mcp_servers.persistent_team]
+command = "/absolute/project/path/.venv/bin/python"
+args = ["-m", "team_runtime.mcp", "--socket", "/absolute/state/path/monitor.sock", "--scope", "project"]
+cwd = "/absolute/project/path"
+enabled_tools = ["team_context", "team_status"]
+```
+
+Reload MCP tools or open a new app conversation if the existing session has already
+loaded its catalog. The tools read state from the running service; they report an
+error if it is unavailable. The model cannot create authenticated user instructions
+through this read-only bridge. A trusted host must separately capture original user
+turns using `TeamRuntime.record_user_intent`. Spoken requests are not automatically
+copied into durable team memory by this integration.
+
+The local installed service is `jev-team-monitor.service` under the user systemd
+manager. Inspect it with `systemctl --user status jev-team-monitor`, restart it with
+`systemctl --user restart jev-team-monitor`, or stop it with
+`systemctl --user stop jev-team-monitor`. The process can outlive a conversation,
+but monitoring pauses when the host/WSL or user service manager is stopped.
+
+The original synthetic demo remains available:
+
+```sh
+python -m team_runtime demo --db /tmp/disposable-team.sqlite3
+```
+
+See [Architecture](ARCHITECTURE.md#persistent-team-runtime-opt-in) and the
+[native probe](NATIVE_TEAM_PROBE.md) for the authority and recovery boundaries.
+Native MCP configuration follows the [official Codex host documentation](https://learn.chatgpt.com/docs/extend/mcp).
 
 ## Install and try the interface
 

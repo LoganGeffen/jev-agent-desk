@@ -24,7 +24,8 @@ class NativeProviderTests(unittest.TestCase):
             decode_result(value, {'real'})
 
     def test_native_command_has_no_tools_and_uses_ephemeral_isolated_directory(self):
-        context = RoleContext('task', 'scope', 'awareness', 0, (), (), (), (), (), ())
+        context = RoleContext('task', 'scope', 'awareness', 0, (), (), (), (),
+                              tuple({'text': str(i), 'evidence_refs': []} for i in range(51)), ())
         class Process:
             returncode = 0
             def __init__(self, command, **kwargs):
@@ -37,7 +38,9 @@ class NativeProviderTests(unittest.TestCase):
                 assert 'web_search="disabled"' in command
                 assert 'OPENAI_API_KEY' not in kwargs['env']
             def communicate(self, payload, timeout):
-                assert b'CONTEXT_JSON' in payload
+                data = json.loads(payload.split(b'CONTEXT_JSON:\n', 1)[1])
+                assert data['history_window']['findings']['older_omitted'] == 1
+                assert len(data['findings']) == 50
                 self.output.write_text(json.dumps({'summary': 'No new evidence', 'findings': [], 'holes': []}))
         with patch('team_runtime.native_provider.subprocess.Popen', Process):
             result = CodexProvider().run('awareness', context)

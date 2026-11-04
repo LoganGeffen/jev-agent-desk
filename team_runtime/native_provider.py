@@ -51,6 +51,11 @@ class CodexProvider:
         if role not in {'awareness', 'task_coordination'}:
             raise ValueError('unsupported role')
         data = asdict(context)
+        data['history_window'] = {}
+        for key in ('findings', 'holes'):
+            total = len(data[key])
+            data[key] = data[key][-50:]
+            data['history_window'][key] = {'included': len(data[key]), 'older_omitted': max(0, total - 50)}
         references = set()
         for collection in ('pending_events', 'decisions', 'commitments', 'user_intents', 'findings', 'holes'):
             for item in data[collection]:

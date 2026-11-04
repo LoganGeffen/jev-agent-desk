@@ -58,12 +58,31 @@ admitted. User corrections can be recorded while a tool is running; they fence
 subsequent calls but cannot retract an already admitted external operation. Its
 receipt records the original attempt and mandate, not completion of a newer task.
 
-This slice intentionally has no real source, provider, or communication adapter;
-no daemon supervision; no automatic reconciliation of uncertain effects; and no
-frontend wiring. A nonblocking OS file lock enforces one active `TeamRuntime` per database before
-startup recovery. Provider reasoning and independent tool calls can run concurrently. Native subscription behavior,
-continuous host availability, real account access, and physical voice remain
-unverified and belong to separate integration probes.
+The continuous monitor runs separately from the app conversation. It polls git,
+GitHub issue/PR metadata and selected agent-run lifecycle records, deduplicates
+unchanged snapshots and commits source cursors with events. Per-role consumption
+is durable; evidence is processed only after the enabled roles consume it. Provider
+failures leave evidence pending. Restart interrupts abandoned role tasks so they can
+be retried without overlapping an active owner.
+
+The two analysts use bounded ephemeral Codex calls with existing CLI authentication,
+read-only sandboxing, no user config or project instructions, and shell, apps,
+plugins and web search disabled. They produce findings and holes; they cannot admit
+user authority or execute effects. Recent analyst history is limited to 50 findings
+and 50 holes per prompt, with omitted counts stated explicitly. The full records
+remain in SQLite. Source intake and the private read socket continue while analysts
+run. The supervisor owns process restart and shutdown of child processes.
+
+A private Unix socket exposes only context/status for one configured scope. The
+stdio MCP bridge forwards those reads from the native Codex app. Physical voice is
+owned by that app. This bridge does not capture original user turns or push audible
+notifications into an existing app conversation.
+
+A nonblocking OS file lock enforces one active `TeamRuntime` per database before
+startup recovery. Uncertain/partial effect reconciliation remains unimplemented.
+Source connectors expose explicit snapshot limits and failures; there is no claim
+of complete message history, remote account coverage beyond the configured GitHub
+repository, or uptime while the host is asleep.
 
 ## Jarvis path
 
