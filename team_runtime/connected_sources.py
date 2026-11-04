@@ -14,7 +14,7 @@ import time
 import tomllib
 
 from .models import SourceEvent, UserPrincipal
-from .sources import SourceBatch, SourceCoverageError, snapshot_batch
+from .sources import SourceBatch, SourceCoverageError, snapshot_batch, read_metadata
 
 
 READ_TOOLS = {'gmail.get_profile', 'gmail.search_emails', 'google_drive.recent_documents', 'slack.slack_read_channel', 'slack.slack_search_public_and_private', 'google_drive.search'}
@@ -240,12 +240,18 @@ class NativeUserSource:
             raise
 
     def _poll(self, cursor):
+        if self.config.get('binding_path'):
+            return self._poll_bindings(cursor)
         self.client.start()
         thread = self.config['thread_id']
         metadata = self.client.rpc('thread/read', {'threadId': thread})['thread']
         if metadata['id'] != thread or Path(metadata['cwd']).resolve() != Path(self.config['project']).resolve():
             raise SourceCoverageError('native thread identity changed')
         previous = json.loads(cursor) if cursor else None
+        if previous and previous.get('thread_id', thread) != thread:
+            raise SourceCoverageError('native cursor belongs to another thread')
+        if previous is None and self.config.get('after_turn_id'):
+            previous = {'anchor': self.config['after_turn_id']}
         turns, page_cursor, found = [], None, False
         for _ in range(10):
             args = {'threadId': thread, 'sortDirection': 'desc', 'limit': 20, 'itemsView': 'summary'}
@@ -272,6 +278,11 @@ class NativeUserSource:
             for item in turn['items']:
                 if item.get('type') != 'userMessage':
                     continue
+                if item['id'] in self.config.get('excluded_user_item_ids', []):
+                    expected = self.config.get('excluded_user_item_digests', {}).get(item['id'])
+                    if expected and hashlib.sha256(json.dumps(item['content'], sort_keys=True).encode()).hexdigest() != expected:
+                        raise SourceCoverageError('excluded bootstrap content changed')
+                    continue
                 for index, part in enumerate(item['content']):
                     if part.get('type') != 'text':
                         continue
@@ -282,7 +293,39 @@ class NativeUserSource:
                     events.append(SourceEvent(hashlib.sha256(identity.encode()).hexdigest(), identity, 1,
                                               {'kind': 'native_user_text', 'text': text}, 'native-user:' + identity))
         latest_user_items = [item for item in latest['items'] if item.get('type') == 'userMessage']
-        updated = json.dumps({'anchor': latest['id'], 'digest': hashlib.sha256(json.dumps(latest_user_items, sort_keys=True).encode()).hexdigest()}, sort_keys=True)
+        updated = json.dumps({'thread_id': thread, 'anchor': latest['id'], 'digest': hashlib.sha256(json.dumps(latest_user_items, sort_keys=True).encode()).hexdigest()}, sort_keys=True)
         if updated == cursor:
             return None
         return SourceBatch(updated, tuple(events))
+
+    def _poll_bindings(self, cursor):
+        binding = read_metadata(Path(self.config['binding_path']))
+        entries = binding['entries']
+        if (binding['project'] != str(Path(self.config['project']).resolve()) or
+                type(binding['generation']) is not int or binding['generation'] < 0 or
+                not isinstance(entries, list) or not 1 <= len(entries) <= 100 or
+                len({item['thread_id'] for item in entries}) != len(entries) or
+                binding['active_thread'] not in {item['thread_id'] for item in entries}):
+            raise SourceCoverageError('invalid native binding')
+        old = json.loads(cursor) if cursor else {}
+        if old.get('generation', 0) > binding['generation']:
+            raise SourceCoverageError('native binding generation regressed')
+        cursors = old.get('threads', {})
+        if old and 'threads' not in old:
+            cursors = {self.config['thread_id']: cursor}
+        updated, events = dict(cursors), []
+        for item in entries:
+            if item['thread_id'] != self.config['thread_id'] and (
+                    not item.get('after_turn_id') or not item.get('excluded_user_item_ids') or
+                    set(item.get('excluded_user_item_digests', {})) != set(item['excluded_user_item_ids'])):
+                raise SourceCoverageError('successor capture floor missing')
+            config = {key: value for key, value in self.config.items() if key != 'binding_path'}
+            config.update({key: item[key] for key in ('thread_id', 'after_turn_id',
+                'excluded_user_item_ids', 'excluded_user_item_digests') if key in item})
+            child = NativeUserSource(self.source_id, self.scope, config, self.client)
+            batch = child.poll(cursors.get(item['thread_id']))
+            if batch is not None:
+                updated[item['thread_id']] = batch.cursor
+                events.extend(batch.events)
+        result = json.dumps({'generation': binding['generation'], 'threads': updated}, sort_keys=True)
+        return None if result == cursor else SourceBatch(result, tuple(events))

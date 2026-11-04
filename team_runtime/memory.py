@@ -47,7 +47,8 @@ def preview(row, budget=ROW_BYTES):
         return row
     keep = {key: value for key, value in row.items() if key.endswith('_id') or key in
             {'record_id', 'scope', 'revision', 'mandate_revision', 'authority', 'status',
-             'work_status', 'evidence_ref', 'evidence_refs', 'source_ref'}}
+             'work_status', 'evidence_ref', 'evidence_refs', 'source_ref', 'last_error',
+             'last_success_at', 'last_poll_at', 'poll_count', 'accepted_events'}}
     if len(encoded(keep).encode()) > budget // 2:
         keep = {'record_id': row.get('record_id')}
     keep['preview'] = original.encode()[:budget // 3].decode('utf-8', errors='ignore')

@@ -68,12 +68,12 @@ be retried without overlapping an active owner.
 The two analysts use bounded ephemeral Codex calls with existing CLI authentication,
 read-only sandboxing, no user config or project instructions, and shell, apps,
 plugins and web search disabled. They produce findings and holes; they cannot admit
-user authority or execute effects. Recent analyst history is limited to 50 findings
-and 50 holes per prompt, with omitted counts stated explicitly. The full records
+user authority or execute effects. Working collections use the bounded memory view
+described below, with omitted counts stated explicitly. The full records
 remain in SQLite. Source intake and the private read socket continue while analysts
 run. The supervisor owns process restart and shutdown of child processes.
 
-A private Unix socket exposes only context/status for one configured scope. The
+A private Unix socket exposes bounded context/status and read-only archive retrieval for one configured scope. The
 stdio MCP bridge forwards those reads from the native Codex app. Physical voice is
 owned by that app. The bridge does not push audible notifications. A separately configured trusted
 `NativeUserSource` reads summary turns from the exact designated native thread,
@@ -110,6 +110,32 @@ The scheduler freezes at most eight events per run and records a durable partial
 coverage hole when content or authoritative context is omitted. Only that frozen
 batch is consumed, independently per role. Repeated identical findings and holes
 collapse only in the working view; archive records and evidence remain intact.
+
+`rollover.py` is a separate host controller, not a model-callable mutation tool.
+Its durable phases are idle → preparing → launching → waiting → activating → idle,
+with held/uncertain outcomes that preserve the current source. Launch intent is
+fsynced before the external operation. Only reciprocal matching tmux metadata can
+reconcile a completed launch after a crash; otherwise no automatic retry occurs.
+`rollover_packet.py` uses the installed sealed handoff workflow and exact source
+runtime. A narrow tmux shim suppresses the launcher's eager pane focus until the
+host validates readiness. This is an interactive CLI/Desk adapter; desktop app
+selected-thread control is outside this adapter's capabilities.
+
+The host independently checks pane PID/start time and native session metadata from
+that pane's process tree. Neither a receipt nor model-supplied thread ID establishes
+receiver identity. Activation rechecks the receipt, live scoped memory, repository
+HEAD, recorded successor process identity and uncommitted source boundary. The
+atomic binding commit precedes the host-owned activation marker; recovery completes
+that same generation rather than creating another successor. The receipt gate
+checks loading acknowledgments and identity; it does not prove semantic understanding.
+
+`NativeUserSource` supports a private generation-stamped binding registry. Per-thread
+cursors commit together with original-user events, and cursors fence native thread
+identity. Successors start at the independently verified first bootstrap turn, with
+exact generated user-item IDs/content digests excluded from authority. Late steering
+in that turn and late predecessor messages remain captured. Retained bindings are
+bounded at 100; capacity holds happen before launch/commit. The `continuity` source
+publishes only controller phase, errors and active binding metadata to awareness.
 
 ## Jarvis path
 

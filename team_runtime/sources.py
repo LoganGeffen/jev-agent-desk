@@ -22,6 +22,20 @@ class SourceBatch:
     events: tuple[SourceEvent, ...]
 
 
+class ContinuitySource:
+    def __init__(self, source_id, scope, directory):
+        self.source_id, self.scope, self.directory = source_id, scope, Path(directory)
+
+    def poll(self, cursor):
+        status = read_metadata(self.directory / 'state.json')
+        bindings = read_metadata(self.directory / 'bindings.json')
+        payload = {'kind': 'continuity_status', 'phase': status['phase'], 'reason': status.get('reason'),
+                   'last_error': status.get('last_error'),
+                   'active_thread': bindings['active_thread'], 'generation': bindings['generation'],
+                   'coverage': 'Host rollover state only. A waiting/held/uncertain handoff is not an active successor.'}
+        return snapshot_batch(self.source_id, self.scope, cursor, payload, f'continuity:{self.directory}')
+
+
 def snapshot_batch(source_id, scope, previous, payload, evidence_ref):
     encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     digest = hashlib.sha256(encoded.encode()).hexdigest()
@@ -127,6 +141,8 @@ def sources_from_config(config):
             sources.append(source_type(item['id'], scope, item, native_client))
         elif item['kind'] == 'git':
             sources.append(GitSource(item['id'], scope, item['path']))
+        elif item['kind'] == 'continuity':
+            sources.append(ContinuitySource(item['id'], scope, item['directory']))
         elif item['kind'] == 'github':
             sources.append(GitHubSource(item['id'], scope, item['repository']))
         elif item['kind'] == 'agent_runs':

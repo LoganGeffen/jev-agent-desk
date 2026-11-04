@@ -148,9 +148,14 @@ def main(argv: list[str] | None = None) -> int:
     demo.add_argument('--db', type=Path, required=True)
     serve = subparsers.add_parser('serve', help='run the continuous team monitor')
     serve.add_argument('--config', type=Path, required=True)
+    rollover = subparsers.add_parser('rollover', help='run the host-owned interactive conversation continuity controller')
+    rollover.add_argument('--config', type=Path, required=True)
     arguments = parser.parse_args(argv)
     if arguments.command == 'demo':
         print(json.dumps(run_demo(arguments.db), indent=2, ensure_ascii=False))
     elif arguments.command == 'serve':
         run_service(arguments.config)
+    elif arguments.command == 'rollover':
+        from .rollover import run
+        run(arguments.config)
     return 0

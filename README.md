@@ -115,9 +115,44 @@ next bounded batch. Failed analysis keeps its events pending for a later attempt
 A fresh conversation in this project gets the same configured memory tools and
 bootstrap instructions to read context/status. This reconnects durable memory;
 it does not move trusted user-message capture to a different native thread.
-Session transfer still needs the existing explicit handoff workflow and thread
-binding. This service does not replace Codex's native conversation compaction or
-create automatic app-thread rollover.
+The optional host rollover controller below handles interactive successor launch
+and capture binding. Codex continues to own compaction inside each conversation.
+
+The installed `jev-rollover.service` uses the existing `manage-session-handoff`
+workflow. After 40 completed turns it waits for a completed, unchanged source turn
+and 30 seconds of quiet, builds a sealed checkpoint from primary repository/native
+records and scoped memory endpoints, then launches an adjacent interactive Codex
+session with the same observed model and effort. This is explicitly authorized
+maintenance, not a diagnosis of context failure from a token count.
+
+The source keeps focus until the host validates the sealed receipt, live memory
+endpoints, current repository HEAD, exact successor pane/process/thread identity,
+and its bootstrap user-item IDs. The host then atomically advances the private
+capture binding and writes `ACTIVE.json` before focusing the successor. A waiting
+bootstrap can be activated while its first turn is still running. Generated
+bootstrap text is excluded from authenticated user intake, while later user input
+in that same turn remains capturable. Predecessor threads remain captured for late
+steering; original conversations and their records are retained.
+
+The controller journals launch intent before creating a pane. A restarted controller
+adopts only an exactly matching reciprocal handoff pair; uncertain outcomes never
+launch a duplicate automatically. Activation after a partial binding commit is
+idempotent and revalidates the receiver identity. Source changes during successor
+boot hold cutover. Readiness timeout or invalid identity leaves the source active.
+At 100 retained capture bindings the controller holds before creating another
+successor, preserving valid capture rather than discarding history. This limit and
+held/uncertain states need maintenance; the controller does not promise indefinite
+unattended operation. Rollover status enters work awareness as a `continuity` source.
+
+This adapter controls interactive tmux/Desk focus. It does not switch the selected
+chat in the native Codex desktop app or change its voice target. No automatic
+desktop thread-switch API is implemented. Physical voice remains app-owned.
+
+Host state/configuration lives privately under `.run/rollover/`. The installed service
+runs `python -m team_runtime rollover --config /absolute/private/config.json` with a
+single-owner lock. Its native input binding is read on each poll; ordinary work,
+personal and project monitoring continue independently. Regression checks:
+`python -m unittest test_team_rollover test_team_rollover_packet test_team_connected_sources`.
 
 Connected-source examples (use account/link IDs verified from the native tool catalog):
 

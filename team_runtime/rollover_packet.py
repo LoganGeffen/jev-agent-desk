@@ -6,6 +6,9 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
+import tempfile
+import shutil
 
 
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
@@ -30,9 +33,11 @@ class HandoffHost:
             environment['CODEX_SESSION_ID'] = binding['thread_id']
         return environment
 
-    def _call(self, *arguments, binding=None):
+    def _call(self, *arguments, binding=None, environment=None):
+        env = self._env(binding)
+        env.update(environment or {})
         result = subprocess.run([self.command, *map(str, arguments)], cwd=self.project,
-                                env=self._env(binding), capture_output=True, text=True, timeout=45)
+                                env=env, capture_output=True, text=True, timeout=45)
         if result.returncode:
             raise RuntimeError('handoff command rejected the operation')
         value = json.loads(result.stdout)
@@ -50,6 +55,8 @@ class HandoffHost:
     def prepare(self, binding, observation, directory):
         if not self.config.get('authorization_ref') or not self.config.get('objective'):
             raise ValueError('rollover requires host-recorded authorization and objective')
+        if observation.get('idle') is not True:
+            raise ValueError('source must have a completed turn before checkpoint preparation')
         base = Path(directory).resolve()
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
         result = self._call('init', '--project', self.project, '--provider', 'codex',
@@ -122,15 +129,54 @@ class HandoffHost:
 
     def launch(self, directory, binding):
         try:
-            return self._call('launch-adjacent', directory, '--source-pane', binding['pane'], binding=binding)
+            with tempfile.TemporaryDirectory(prefix='handoff-unfocused-') as temporary:
+                tmux = shutil.which('tmux')
+                if not tmux:
+                    raise ValueError('tmux unavailable')
+                shim = Path(temporary)/'tmux'
+                shim.write_text(f'#!{sys.executable}\nimport os,sys\n'
+                    'args=sys.argv[1:]\n'
+                    'if args[:1]==["select-pane"]: sys.exit(0)\n'
+                    f'os.execv({tmux!r},[{tmux!r},"-S",{self.socket!r},*args])\n')
+                shim.chmod(0o700)
+                return self._call('launch-adjacent', directory, '--source-pane', binding['pane'], binding=binding,
+                                  environment={'PATH': temporary + os.pathsep + os.environ.get('PATH', '')})
         finally:
             self.focus(binding['pane'])
+
+    def recover_launch(self, directory, binding):
+        packet = json.loads((Path(directory)/'HANDOFF.json').read_text())
+        values = [self._tmux('show-option', '-pqv', '-t', binding['pane'], key) for key in OPTIONS]
+        if values[:3] != [packet['handoff_id'], 'source', str(Path(directory).resolve())] or not values[3]:
+            return None
+        peer = values[3]
+        reciprocal = [self._tmux('show-option', '-pqv', '-t', peer, key) for key in OPTIONS]
+        if reciprocal != [packet['handoff_id'], 'successor', str(Path(directory).resolve()), binding['pane']]:
+            return None
+        self.inspect_successor(binding['pane'], expected_thread_id=binding['thread_id'])
+        self.inspect_successor(peer)
+        self.focus(binding['pane'])
+        return {'successor_pane': peer}
 
     def receipt(self, directory):
         try:
             return self._call('verify-receipt', directory).get('valid') is True
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             return False
+
+    def validate_context(self, directory):
+        from .mcp import request
+        endpoints = json.loads((Path(directory)/'MEMORY_ENDPOINTS.json').read_text())
+        if endpoints['project'] != str(self.project) or endpoints['memory_sockets'] != self.config.get('memory_sockets', {}):
+            raise ValueError('successor context source identity changed')
+        head = subprocess.run(['git', '-C', str(self.project), 'rev-parse', 'HEAD'],
+                              capture_output=True, text=True, timeout=5, check=True).stdout.strip()
+        if endpoints['git_head'] != head:
+            raise ValueError('repository changed during successor boot')
+        for scope, socket in endpoints['memory_sockets'].items():
+            for tool in ('team_context', 'team_status'):
+                if request(socket, scope, tool).get('scope') != scope:
+                    raise ValueError('successor context scope changed')
 
     def focus(self, pane):
         self._tmux('select-pane', '-t', pane)
@@ -146,7 +192,7 @@ class HandoffHost:
         expected = expected_thread_id
         if expected is None and pane == self.config.get('source_pane'):
             expected = self.config.get('thread_id')
-        pending, seen, sessions, argv_ids = [pid], set(), {}, set()
+        pending, seen, sessions, argv_ids, argv_owners = [pid], set(), {}, set(), {}
         while pending:
             child = pending.pop()
             if child in seen:
@@ -165,6 +211,7 @@ class HandoffHost:
                 for index, argument in enumerate(arguments):
                     if index and arguments[index-1] in {'resume', 'remote-control'} and UUID.fullmatch(argument):
                         argv_ids.add(argument)
+                        argv_owners[argument] = {'agent_pid': child, 'agent_start': self._process(child)}
                 for descriptor in (root/'fd').iterdir():
                     try:
                         path = descriptor.resolve(strict=True)
@@ -183,7 +230,8 @@ class HandoffHost:
                             continue
                         if Path(metadata.get('cwd', '')).resolve() != self.project:
                             continue
-                        sessions[thread] = {'thread_id': thread, 'project': str(self.project)}
+                        sessions[thread] = {'thread_id': thread, 'project': str(self.project),
+                                            'agent_pid': child, 'agent_start': self._process(child)}
                     except (OSError, json.JSONDecodeError):
                         continue
             except (FileNotFoundError, ProcessLookupError):
@@ -198,12 +246,15 @@ class HandoffHost:
                 client.start()
                 metadata = client.rpc('thread/read', {'threadId': thread})['thread']
                 if metadata['id'] == thread and Path(metadata['cwd']).resolve() == self.project:
-                    sessions[thread] = {'thread_id': thread, 'project': str(self.project)}
+                    sessions[thread] = {'thread_id': thread, 'project': str(self.project), **argv_owners[thread]}
             finally:
                 client.close()
         if len(sessions) != 1 or self._process(pid) != pane_start:
             raise ValueError('native pane identity is missing, ambiguous or changed')
-        return {**next(iter(sessions.values())), 'pane': pane, 'pane_pid': pid, 'process_start': pane_start}
+        native = next(iter(sessions.values()))
+        if self._process(native['agent_pid']) != native['agent_start']:
+            raise ValueError('native agent process changed')
+        return {**native, 'pane': pane, 'pane_pid': pid, 'process_start': pane_start}
 
     def release_pair(self, binding):
         pane = binding['pane']
