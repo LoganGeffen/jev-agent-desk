@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from typing import Any
 
 from .models import Provider
@@ -9,32 +9,54 @@ from .runtime import TeamRuntime
 
 class TeamScheduler:
     def __init__(self, runtime: TeamRuntime, provider: Provider, max_workers: int = 2):
+        if max_workers < 1:
+            raise ValueError('max_workers must be positive')
         self.runtime = runtime
         self.provider = provider
         self.max_workers = max_workers
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='team-role')
+        self._futures: dict[Future, dict[str, Any]] = {}
+
+    def submit_due(
+        self,
+        now: float | None = None,
+        *,
+        require_events: bool = False,
+    ) -> list[Future]:
+        tasks = self.runtime.schedule_due(now, require_events=require_events)
+        submitted = []
+        for task in tasks:
+            context = self.runtime.role_context(task['task_id'])
+            future = self._pool.submit(self.provider.run, task['role'], context)
+            self._futures[future] = task
+            submitted.append(future)
+        return submitted
+
+    def _finish(self, future: Future) -> dict[str, Any]:
+        task = self._futures.pop(future)
+        try:
+            result = future.result()
+        except Exception as error:
+            return self.runtime.fail_task(
+                task['task_id'], task['owner_id'], task['owner_generation'],
+                f'{task["role"]} provider failed: {type(error).__name__}',
+            )
+        return self.runtime.commit_role_result(
+            task['task_id'], task['owner_id'], task['owner_generation'], result,
+            consume_events=True,
+        )
+
+    def collect_completed(self) -> list[dict[str, Any]]:
+        outcomes = [self._finish(future) for future in tuple(self._futures) if future.done()]
+        return sorted(outcomes, key=lambda outcome: outcome['task_id'])
 
     def run_due(self, now: float | None = None) -> list[dict[str, Any]]:
-        tasks = self.runtime.schedule_due(now)
-        if not tasks:
+        submitted = self.submit_due(now)
+        if not submitted:
             return []
-        outcomes: list[dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix='team-role') as pool:
-            futures = {
-                pool.submit(self.provider.run, task['role'], self.runtime.role_context(task['task_id'])): task
-                for task in tasks
-            }
-            for future in as_completed(futures):
-                task = futures[future]
-                try:
-                    result = future.result()
-                except Exception as error:
-                    outcome = self.runtime.fail_task(
-                        task['task_id'], task['owner_id'], task['owner_generation'],
-                        f'{task["role"]} provider failed: {type(error).__name__}',
-                    )
-                else:
-                    outcome = self.runtime.commit_role_result(
-                        task['task_id'], task['owner_id'], task['owner_generation'], result
-                    )
-                outcomes.append(outcome)
+        outcomes = [self._finish(future) for future in as_completed(submitted)]
         return sorted(outcomes, key=lambda outcome: outcome['task_id'])
+
+    def close(self) -> list[dict[str, Any]]:
+        self._pool.shutdown(wait=True)
+        return self.collect_completed()

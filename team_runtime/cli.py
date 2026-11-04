@@ -2,15 +2,90 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
+import signal
 import time
 import uuid
+from pathlib import Path
+from typing import Any, Callable
 
 from .conversation import ConversationTools
 from .models import SourceEvent, UserPrincipal
+from .monitor import TeamMonitor
 from .runtime import TeamRuntime
 from .scheduler import TeamScheduler
 from .synthetic import SyntheticEffectTool, SyntheticReadTool, demo_provider
+
+
+def load_service_config(path: Path) -> dict[str, Any]:
+    try:
+        config = json.loads(path.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f'invalid service config: {type(error).__name__}') from error
+    if not isinstance(config, dict):
+        raise ValueError('service config must be an object')
+    required = {
+        'db', 'socket', 'scope', 'poll_seconds', 'role_seconds', 'provider_timeout', 'sources'
+    }
+    if set(config) != required:
+        raise ValueError(f'service config fields must be {sorted(required)}')
+    if not isinstance(config['scope'], str) or not config['scope'].strip():
+        raise ValueError('scope must be a non-empty string')
+    for field in ('poll_seconds', 'role_seconds', 'provider_timeout'):
+        value = config[field]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise ValueError(f'{field} must be positive')
+    if not isinstance(config['sources'], list) or not config['sources']:
+        raise ValueError('sources must be a non-empty list')
+    for source in config['sources']:
+        if not isinstance(source, dict) or not isinstance(source.get('kind'), str):
+            raise ValueError('each source must be an object with a kind')
+    for field in ('db', 'socket'):
+        value = config[field]
+        if not isinstance(value, str) or not value:
+            raise ValueError(f'{field} must be a path string')
+        resolved = Path(value)
+        if not resolved.is_absolute():
+            resolved = path.resolve().parent / resolved
+        config[field] = str(resolved.resolve())
+    if config['db'] == config['socket']:
+        raise ValueError('db and socket paths must differ')
+    return config
+
+
+def run_service(
+    config_path: Path,
+    *,
+    source_factory: Callable[[dict[str, Any]], Any] | None = None,
+    provider_factory: Callable[[float], Any] | None = None,
+) -> None:
+    config = load_service_config(config_path)
+    if source_factory is None:
+        from .sources import sources_from_config
+        source_factory = sources_from_config
+    if provider_factory is None:
+        from .native_provider import CodexProvider
+        provider_factory = lambda timeout: CodexProvider(timeout=timeout)
+    runtime = TeamRuntime(config['db'])
+    try:
+        monitor = TeamMonitor(
+            runtime,
+            source_factory(config),
+            provider_factory(config['provider_timeout']),
+            scope=config['scope'],
+            socket_path=config['socket'],
+            poll_seconds=config['poll_seconds'],
+            role_seconds=config['role_seconds'],
+        )
+        previous_handlers = {name: signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM)}
+        for name in previous_handlers:
+            signal.signal(name, lambda _number, _frame: monitor.stop())
+        try:
+            monitor.run()
+        finally:
+            for name, handler in previous_handlers.items():
+                signal.signal(name, handler)
+    finally:
+        runtime.close()
 
 
 def run_demo(path: Path) -> dict:
@@ -71,7 +146,11 @@ def main(argv: list[str] | None = None) -> int:
     subparsers = parser.add_subparsers(dest='command', required=True)
     demo = subparsers.add_parser('demo', help='run the synthetic durable-team slice')
     demo.add_argument('--db', type=Path, required=True)
+    serve = subparsers.add_parser('serve', help='run the continuous team monitor')
+    serve.add_argument('--config', type=Path, required=True)
     arguments = parser.parse_args(argv)
     if arguments.command == 'demo':
         print(json.dumps(run_demo(arguments.db), indent=2, ensure_ascii=False))
+    elif arguments.command == 'serve':
+        run_service(arguments.config)
     return 0

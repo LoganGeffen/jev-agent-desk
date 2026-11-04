@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import asdict
-from pathlib import Path
-import json
 import fcntl
+import json
 import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .models import (
@@ -18,7 +18,6 @@ from .models import (
     DecisionProposal,
     EffectConflict,
     Fenced,
-    Finding,
     GrantDenied,
     Hole,
     IntakeConflict,
@@ -31,7 +30,6 @@ from .models import (
     ToolResult,
     UserPrincipal,
 )
-
 
 TOOL_STATUSES = {'verified_success', 'known_failure', 'partial_success', 'uncertain'}
 
@@ -108,6 +106,16 @@ class TeamRuntime:
             );
             CREATE INDEX IF NOT EXISTS source_events_pending
                 ON source_events(scope, disposition, accepted_at);
+            CREATE TABLE IF NOT EXISTS source_monitor_status (
+                scope TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                last_poll_at REAL NOT NULL,
+                last_success_at REAL,
+                last_error TEXT,
+                poll_count INTEGER NOT NULL,
+                accepted_events INTEGER NOT NULL,
+                PRIMARY KEY (scope, source_id)
+            );
             CREATE TABLE IF NOT EXISTS mandates (
                 scope TEXT PRIMARY KEY,
                 revision INTEGER NOT NULL
@@ -193,6 +201,31 @@ class TeamRuntime:
                 enabled INTEGER NOT NULL,
                 version INTEGER NOT NULL,
                 last_task_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS responsibility_runs (
+                task_id TEXT PRIMARY KEY,
+                responsibility_id TEXT NOT NULL,
+                started_at REAL NOT NULL,
+                FOREIGN KEY (task_id) REFERENCES tasks(task_id),
+                FOREIGN KEY (responsibility_id) REFERENCES responsibilities(responsibility_id)
+            );
+            CREATE TABLE IF NOT EXISTS task_source_events (
+                task_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY (task_id, event_id),
+                FOREIGN KEY (task_id) REFERENCES tasks(task_id),
+                FOREIGN KEY (event_id) REFERENCES source_events(event_id)
+            );
+            CREATE TABLE IF NOT EXISTS role_event_consumption (
+                responsibility_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                consumed_at REAL NOT NULL,
+                PRIMARY KEY (responsibility_id, event_id),
+                FOREIGN KEY (responsibility_id) REFERENCES responsibilities(responsibility_id),
+                FOREIGN KEY (event_id) REFERENCES source_events(event_id),
+                FOREIGN KEY (task_id) REFERENCES tasks(task_id)
             );
             CREATE TABLE IF NOT EXISTS work_commits (
                 commit_id TEXT PRIMARY KEY,
@@ -296,13 +329,28 @@ class TeamRuntime:
                 "UPDATE effect_attempts SET status='uncertain', updated_at=? WHERE status='attempting'",
                 (time.time(),),
             )
+            interrupted = connection.execute(
+                """SELECT rr.responsibility_id FROM responsibility_runs rr
+                   JOIN tasks t ON t.task_id=rr.task_id WHERE t.status='running'"""
+            ).fetchall()
+            connection.execute(
+                """UPDATE tasks SET status='interrupted',updated_at=?
+                   WHERE status='running' AND task_id IN (SELECT task_id FROM responsibility_runs)""",
+                (time.time(),),
+            )
+            for row in interrupted:
+                connection.execute(
+                    'UPDATE responsibilities SET next_run_at=0 WHERE responsibility_id=?',
+                    (row['responsibility_id'],),
+                )
             return cursor.rowcount
 
     def current_cursor(self, scope: str, source_id: str) -> str | None:
-        row = self.connection.execute(
-            'SELECT cursor FROM source_cursors WHERE scope=? AND source_id=?', (scope, source_id)
-        ).fetchone()
-        return row['cursor'] if row else None
+        with self.lock:
+            row = self.connection.execute(
+                'SELECT cursor FROM source_cursors WHERE scope=? AND source_id=?', (scope, source_id)
+            ).fetchone()
+            return row['cursor'] if row else None
 
     def accept_batch(
         self,
@@ -363,7 +411,46 @@ class TeamRuntime:
                    ON CONFLICT(scope,source_id) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at''',
                 (scope, source_id, cursor, now),
             )
+            if inserted:
+                connection.execute(
+                    'UPDATE responsibilities SET next_run_at=0 WHERE scope=? AND enabled=1', (scope,)
+                )
             return inserted
+
+    def record_source_poll(
+        self,
+        scope: str,
+        source_id: str,
+        *,
+        accepted_events: int = 0,
+        error: str | None = None,
+        observed_at: float | None = None,
+    ) -> None:
+        observed_at = time.time() if observed_at is None else observed_at
+        with self._transaction() as connection:
+            connection.execute(
+                '''INSERT INTO source_monitor_status
+                   (scope,source_id,last_poll_at,last_success_at,last_error,poll_count,accepted_events)
+                   VALUES (?,?,?,?,?,1,?)
+                   ON CONFLICT(scope,source_id) DO UPDATE SET
+                     last_poll_at=excluded.last_poll_at,
+                     last_success_at=CASE WHEN excluded.last_error IS NULL
+                                          THEN excluded.last_success_at ELSE last_success_at END,
+                     last_error=excluded.last_error,
+                     poll_count=poll_count+1,
+                     accepted_events=accepted_events+excluded.accepted_events''',
+                (scope, source_id, observed_at, observed_at if error is None else None,
+                 error, accepted_events),
+            )
+
+    def source_statuses(self, scope: str) -> list[dict[str, Any]]:
+        with self.lock:
+            return [dict(row) for row in self.connection.execute(
+                '''SELECT s.*,c.cursor FROM source_monitor_status s
+                   LEFT JOIN source_cursors c ON c.scope=s.scope AND c.source_id=s.source_id
+                   WHERE s.scope=? ORDER BY s.source_id''',
+                (scope,),
+            ).fetchall()]
 
     def mark_event(self, event_id: str, disposition: str, note: str = '') -> None:
         if disposition not in {'processed', 'rejected'}:
@@ -377,17 +464,19 @@ class TeamRuntime:
                 raise KeyError(event_id)
 
     def pending_events(self, scope: str) -> list[dict[str, Any]]:
-        rows = self.connection.execute(
-            '''SELECT event_id,source_id,item_id,revision,payload,evidence_ref,accepted_at
-               FROM source_events WHERE scope=? AND disposition='pending'
-               ORDER BY accepted_at,event_id''',
-            (scope,),
-        ).fetchall()
-        return [dict(row) | {'payload': _decode(row['payload'])} for row in rows]
+        with self.lock:
+            rows = self.connection.execute(
+                '''SELECT event_id,source_id,item_id,revision,payload,evidence_ref,accepted_at
+                   FROM source_events WHERE scope=? AND disposition='pending'
+                   ORDER BY accepted_at,event_id''',
+                (scope,),
+            ).fetchall()
+            return [dict(row) | {'payload': _decode(row['payload'])} for row in rows]
 
     def mandate_revision(self, scope: str) -> int:
-        row = self.connection.execute('SELECT revision FROM mandates WHERE scope=?', (scope,)).fetchone()
-        return row['revision'] if row else 0
+        with self.lock:
+            row = self.connection.execute('SELECT revision FROM mandates WHERE scope=?', (scope,)).fetchone()
+            return row['revision'] if row else 0
 
     def _advance_mandate(self, connection: sqlite3.Connection, scope: str) -> int:
         connection.execute(
@@ -468,21 +557,22 @@ class TeamRuntime:
         }
 
     def decisions(self, scope: str, key: str | None = None, include_history: bool = False) -> list[dict[str, Any]]:
-        clauses = ['scope=?']
-        arguments: list[Any] = [scope]
-        if key is not None:
-            clauses.append('decision_key=?')
-            arguments.append(key)
-        if not include_history:
-            clauses.append('superseded_by IS NULL')
-        rows = self.connection.execute(
-            f'''SELECT decision_id,scope,decision_key,value,revision,authority,evidence_ref,
-                       supersedes,superseded_by,created_at
-                FROM decisions WHERE {' AND '.join(clauses)}
-                ORDER BY decision_key,revision''',
-            arguments,
-        ).fetchall()
-        return [dict(row) | {'key': row['decision_key'], 'value': _decode(row['value'])} for row in rows]
+        with self.lock:
+            clauses = ['scope=?']
+            arguments: list[Any] = [scope]
+            if key is not None:
+                clauses.append('decision_key=?')
+                arguments.append(key)
+            if not include_history:
+                clauses.append('superseded_by IS NULL')
+            rows = self.connection.execute(
+                f'''SELECT decision_id,scope,decision_key,value,revision,authority,evidence_ref,
+                           supersedes,superseded_by,created_at
+                    FROM decisions WHERE {' AND '.join(clauses)}
+                    ORDER BY decision_key,revision''',
+                arguments,
+            ).fetchall()
+            return [dict(row) | {'key': row['decision_key'], 'value': _decode(row['value'])} for row in rows]
 
     def propose_decision(
         self,
@@ -502,10 +592,11 @@ class TeamRuntime:
         return proposal_id
 
     def proposals(self, scope: str) -> list[dict[str, Any]]:
-        rows = self.connection.execute(
-            'SELECT * FROM decision_proposals WHERE scope=? ORDER BY created_at', (scope,)
-        ).fetchall()
-        return [dict(row) | {'key': row['decision_key'], 'value': _decode(row['value'])} for row in rows]
+        with self.lock:
+            rows = self.connection.execute(
+                'SELECT * FROM decision_proposals WHERE scope=? ORDER BY created_at', (scope,)
+            ).fetchall()
+            return [dict(row) | {'key': row['decision_key'], 'value': _decode(row['value'])} for row in rows]
 
     def add_commitment(
         self, principal: UserPrincipal, scope: str, text: str, source_ref: str
@@ -540,11 +631,12 @@ class TeamRuntime:
         return {'commitment_id': commitment_id, 'status': 'done', 'revision': revision}
 
     def commitments(self, scope: str, open_only: bool = True) -> list[dict[str, Any]]:
-        query = 'SELECT * FROM commitments WHERE scope=?'
-        if open_only:
-            query += " AND status='open'"
-        query += ' ORDER BY created_at'
-        return [dict(row) for row in self.connection.execute(query, (scope,)).fetchall()]
+        with self.lock:
+            query = 'SELECT * FROM commitments WHERE scope=?'
+            if open_only:
+                query += " AND status='open'"
+            query += ' ORDER BY created_at'
+            return [dict(row) for row in self.connection.execute(query, (scope,)).fetchall()]
 
     def register_target(
         self, principal: UserPrincipal, target_id: str, scope: str, exact_identity: str
@@ -599,15 +691,17 @@ class TeamRuntime:
         return row['revision'] if row else 0
 
     def task(self, task_id: str) -> dict[str, Any]:
-        row = self.connection.execute('SELECT * FROM tasks WHERE task_id=?', (task_id,)).fetchone()
-        if not row:
-            raise KeyError(task_id)
-        return dict(row)
+        with self.lock:
+            row = self.connection.execute('SELECT * FROM tasks WHERE task_id=?', (task_id,)).fetchone()
+            if not row:
+                raise KeyError(task_id)
+            return dict(row)
 
     def tasks(self, scope: str) -> list[dict[str, Any]]:
-        return [dict(row) for row in self.connection.execute(
-            'SELECT * FROM tasks WHERE scope=? ORDER BY created_at', (scope,)
-        ).fetchall()]
+        with self.lock:
+            return [dict(row) for row in self.connection.execute(
+                'SELECT * FROM tasks WHERE scope=? ORDER BY created_at', (scope,)
+            ).fetchall()]
 
     def claim_task(self, task_id: str, owner_id: str) -> dict[str, Any]:
         with self._transaction() as connection:
@@ -633,23 +727,55 @@ class TeamRuntime:
             connection.execute(
                 '''INSERT INTO responsibilities VALUES (?,?,?,?,?,1,1,NULL)
                    ON CONFLICT(responsibility_id) DO UPDATE SET
-                     interval_seconds=excluded.interval_seconds,enabled=1''',
+                     interval_seconds=excluded.interval_seconds,
+                     next_run_at=MIN(responsibilities.next_run_at,excluded.next_run_at),enabled=1''',
                 (responsibility_id, scope, role, interval_seconds, next_run_at),
             )
-        return dict(self.connection.execute(
-            'SELECT * FROM responsibilities WHERE responsibility_id=?', (responsibility_id,)
-        ).fetchone())
+        with self.lock:
+            return dict(self.connection.execute(
+                'SELECT * FROM responsibilities WHERE responsibility_id=?', (responsibility_id,)
+            ).fetchone())
 
-    def schedule_due(self, now: float | None = None, limit: int = 10) -> list[dict[str, Any]]:
+    def schedule_due(
+        self,
+        now: float | None = None,
+        limit: int = 10,
+        *,
+        require_events: bool = False,
+        event_limit: int = 100,
+    ) -> list[dict[str, Any]]:
         now = time.time() if now is None else now
         scheduled: list[str] = []
         with self._transaction() as connection:
             due = connection.execute(
-                '''SELECT * FROM responsibilities
-                   WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at,responsibility_id LIMIT ?''',
+                '''SELECT r.* FROM responsibilities r
+                   WHERE r.enabled=1 AND r.next_run_at<=?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM responsibility_runs rr
+                       JOIN tasks t ON t.task_id=rr.task_id
+                       WHERE rr.responsibility_id=r.responsibility_id AND t.status='running'
+                     )
+                   ORDER BY r.next_run_at,r.responsibility_id LIMIT ?''',
                 (now, limit),
             ).fetchall()
             for responsibility in due:
+                events = connection.execute(
+                    '''SELECT e.event_id FROM source_events e
+                       WHERE e.scope=? AND e.disposition='pending'
+                         AND NOT EXISTS (
+                           SELECT 1 FROM role_event_consumption c
+                           WHERE c.responsibility_id=? AND c.event_id=e.event_id
+                         )
+                       ORDER BY e.accepted_at,e.event_id LIMIT ?''',
+                    (responsibility['scope'], responsibility['responsibility_id'], event_limit),
+                ).fetchall()
+                next_run_at = now + responsibility['interval_seconds']
+                if require_events and not events:
+                    connection.execute(
+                        'UPDATE responsibilities SET next_run_at=? WHERE responsibility_id=?',
+                        (next_run_at, responsibility['responsibility_id']),
+                    )
+                    continue
                 task_id = _id('task')
                 owner_id = f"scheduler:{responsibility['role']}:{task_id}"
                 connection.execute(
@@ -661,9 +787,18 @@ class TeamRuntime:
                      self._mandate_in(connection, responsibility['scope']), owner_id, now, now),
                 )
                 connection.execute(
+                    'INSERT INTO responsibility_runs VALUES (?,?,?)',
+                    (task_id, responsibility['responsibility_id'], now),
+                )
+                for position, event in enumerate(events):
+                    connection.execute(
+                        'INSERT INTO task_source_events VALUES (?,?,?)',
+                        (task_id, event['event_id'], position),
+                    )
+                connection.execute(
                     '''UPDATE responsibilities SET next_run_at=?,version=version+1,last_task_id=?
                        WHERE responsibility_id=?''',
-                    (now + responsibility['interval_seconds'], task_id, responsibility['responsibility_id']),
+                    (next_run_at, task_id, responsibility['responsibility_id']),
                 )
                 scheduled.append(task_id)
         return [self.task(task_id) for task_id in scheduled]
@@ -675,19 +810,35 @@ class TeamRuntime:
             ).fetchall()]
 
     def role_context(self, task_id: str) -> RoleContext:
-        task = self.task(task_id)
-        return RoleContext(
-            task_id=task_id,
-            scope=task['scope'],
-            role=task['role'],
-            mandate_revision=task['mandate_revision'],
-            user_intents=self.user_intents(task['scope']),
-            decisions=self.decisions(task['scope']),
-            commitments=self.commitments(task['scope']),
-            pending_events=self.pending_events(task['scope']),
-            findings=self.findings(task['scope']),
-            holes=self.holes(task['scope']),
-        )
+        with self.lock:
+            task = self.task(task_id)
+            run = self.connection.execute(
+                'SELECT 1 FROM responsibility_runs WHERE task_id=?', (task_id,)
+            ).fetchone()
+            if run:
+                rows = self.connection.execute(
+                    '''SELECT e.event_id,e.source_id,e.item_id,e.revision,e.payload,
+                              e.evidence_ref,e.accepted_at
+                       FROM task_source_events t
+                       JOIN source_events e ON e.event_id=t.event_id
+                       WHERE t.task_id=? ORDER BY t.position''',
+                    (task_id,),
+                ).fetchall()
+                pending_events = [dict(row) | {'payload': _decode(row['payload'])} for row in rows]
+            else:
+                pending_events = self.pending_events(task['scope'])[:100]
+            return RoleContext(
+                task_id=task_id,
+                scope=task['scope'],
+                role=task['role'],
+                mandate_revision=task['mandate_revision'],
+                user_intents=self.user_intents(task['scope']),
+                decisions=self.decisions(task['scope']),
+                commitments=self.commitments(task['scope']),
+                pending_events=pending_events,
+                findings=self.findings(task['scope']),
+                holes=self.holes(task['scope']),
+            )
 
     def commit_role_result(
         self,
@@ -695,6 +846,8 @@ class TeamRuntime:
         owner_id: str,
         owner_generation: int,
         result: RoleResult,
+        *,
+        consume_events: bool = False,
     ) -> dict[str, Any]:
         now = time.time()
         commit_id = _id('commit')
@@ -746,7 +899,47 @@ class TeamRuntime:
                     'UPDATE tasks SET status=?,updated_at=? WHERE task_id=?',
                     (status, now, task_id),
                 )
-        return {'commit_id': commit_id, 'task_id': task_id, 'version': version, 'status': status}
+            consumed_events = 0
+            if consume_events and status in {'complete', 'partial'}:
+                run = connection.execute(
+                    'SELECT responsibility_id FROM responsibility_runs WHERE task_id=?', (task_id,)
+                ).fetchone()
+                if run:
+                    events = connection.execute(
+                        'SELECT event_id FROM task_source_events WHERE task_id=? ORDER BY position',
+                        (task_id,),
+                    ).fetchall()
+                    for event in events:
+                        cursor = connection.execute(
+                            '''INSERT OR IGNORE INTO role_event_consumption
+                               (responsibility_id,event_id,task_id,consumed_at) VALUES (?,?,?,?)''',
+                            (run['responsibility_id'], event['event_id'], task_id, now),
+                        )
+                        consumed_events += cursor.rowcount
+                        unconsumed = connection.execute(
+                            '''SELECT 1 FROM responsibilities r
+                               JOIN source_events e ON e.event_id=? AND e.scope=r.scope
+                               WHERE r.enabled=1 AND NOT EXISTS (
+                                 SELECT 1 FROM role_event_consumption c
+                                 WHERE c.responsibility_id=r.responsibility_id
+                                   AND c.event_id=e.event_id
+                               ) LIMIT 1''',
+                            (event['event_id'],),
+                        ).fetchone()
+                        if not unconsumed:
+                            connection.execute(
+                                """UPDATE source_events
+                                   SET disposition='processed',disposition_note='consumed by enabled roles'
+                                   WHERE event_id=?""",
+                                (event['event_id'],),
+                            )
+        return {
+            'commit_id': commit_id,
+            'task_id': task_id,
+            'version': version,
+            'status': status,
+            'consumed_events': consumed_events,
+        }
 
     def fail_task(
         self, task_id: str, owner_id: str, owner_generation: int, description: str
@@ -759,21 +952,23 @@ class TeamRuntime:
         )
 
     def findings(self, scope: str, include_stale: bool = False) -> list[dict[str, Any]]:
-        query = '''SELECT f.*,w.mandate_revision,w.status AS work_status FROM findings f
-                   JOIN work_commits w ON w.commit_id=f.commit_id WHERE f.scope=?'''
-        if not include_stale:
-            query += ' AND f.current=1'
-        query += ' ORDER BY f.created_at'
-        rows = self.connection.execute(query, (scope,)).fetchall()
-        return [dict(row) | {'evidence_refs': _decode(row['evidence_refs'])} for row in rows]
+        with self.lock:
+            query = '''SELECT f.*,w.mandate_revision,w.status AS work_status FROM findings f
+                       JOIN work_commits w ON w.commit_id=f.commit_id WHERE f.scope=?'''
+            if not include_stale:
+                query += ' AND f.current=1'
+            query += ' ORDER BY f.created_at'
+            rows = self.connection.execute(query, (scope,)).fetchall()
+            return [dict(row) | {'evidence_refs': _decode(row['evidence_refs'])} for row in rows]
 
     def holes(self, scope: str, include_stale: bool = False) -> list[dict[str, Any]]:
-        query = 'SELECT * FROM holes WHERE scope=?'
-        if not include_stale:
-            query += ' AND current=1'
-        query += ' ORDER BY created_at'
-        rows = self.connection.execute(query, (scope,)).fetchall()
-        return [dict(row) | {'evidence_refs': _decode(row['evidence_refs'])} for row in rows]
+        with self.lock:
+            query = 'SELECT * FROM holes WHERE scope=?'
+            if not include_stale:
+                query += ' AND current=1'
+            query += ' ORDER BY created_at'
+            rows = self.connection.execute(query, (scope,)).fetchall()
+            return [dict(row) | {'evidence_refs': _decode(row['evidence_refs'])} for row in rows]
 
     def set_grant(
         self,
@@ -908,19 +1103,20 @@ class TeamRuntime:
             )
 
     def _effect_by_operation(self, operation_id: str) -> dict[str, Any] | None:
-        row = self.connection.execute(
-            '''SELECT a.*,r.receipt_id,r.status AS receipt_status,r.output,r.evidence_refs
-               FROM effect_attempts a LEFT JOIN effect_receipts r ON r.attempt_id=a.attempt_id
-               WHERE a.operation_id=?''',
-            (operation_id,),
-        ).fetchone()
-        if not row:
-            return None
-        result = dict(row)
-        result['arguments'] = _decode(row['arguments'])
-        result['output'] = _decode(row['output']) if row['output'] is not None else None
-        result['evidence_refs'] = _decode(row['evidence_refs']) if row['evidence_refs'] is not None else []
-        return result
+        with self.lock:
+            row = self.connection.execute(
+                '''SELECT a.*,r.receipt_id,r.status AS receipt_status,r.output,r.evidence_refs
+                   FROM effect_attempts a LEFT JOIN effect_receipts r ON r.attempt_id=a.attempt_id
+                   WHERE a.operation_id=?''',
+                (operation_id,),
+            ).fetchone()
+            if not row:
+                return None
+            result = dict(row)
+            result['arguments'] = _decode(row['arguments'])
+            result['output'] = _decode(row['output']) if row['output'] is not None else None
+            result['evidence_refs'] = _decode(row['evidence_refs']) if row['evidence_refs'] is not None else []
+            return result
 
     @staticmethod
     def _check_same_effect(
@@ -943,30 +1139,48 @@ class TeamRuntime:
         return self._effect_by_operation(operation_id)
 
     def status(self, scope: str) -> dict[str, Any]:
-        responsibilities = [dict(row) for row in self.connection.execute(
-            'SELECT * FROM responsibilities WHERE scope=? ORDER BY responsibility_id', (scope,)
-        ).fetchall()]
-        effects = [dict(row) for row in self.connection.execute(
-            '''SELECT operation_id,task_id,tool_name,status,target_id,created_at
-               FROM effect_attempts WHERE scope=? ORDER BY created_at''', (scope,)
-        ).fetchall()]
-        return {
-            'scope': scope,
-            'mandate_revision': self.mandate_revision(scope),
-            'responsibilities': responsibilities,
-            'tasks': self.tasks(scope),
-            'effects': effects,
-            'pending_holes': self.holes(scope),
-        }
+        with self.lock:
+            responsibilities = [dict(row) for row in self.connection.execute(
+                'SELECT * FROM responsibilities WHERE scope=? ORDER BY responsibility_id', (scope,)
+            ).fetchall()]
+            role_progress = [dict(row) for row in self.connection.execute(
+                '''SELECT r.responsibility_id,r.role,r.next_run_at,r.last_task_id,
+                          (SELECT count(*) FROM role_event_consumption c
+                           WHERE c.responsibility_id=r.responsibility_id) AS consumed_events,
+                          (SELECT count(*) FROM source_events e
+                           WHERE e.scope=r.scope AND e.disposition='pending'
+                             AND NOT EXISTS (
+                               SELECT 1 FROM role_event_consumption c
+                               WHERE c.responsibility_id=r.responsibility_id
+                                 AND c.event_id=e.event_id
+                             )) AS pending_events
+                   FROM responsibilities r WHERE r.scope=? ORDER BY r.responsibility_id''',
+                (scope,),
+            ).fetchall()]
+            effects = [dict(row) for row in self.connection.execute(
+                '''SELECT operation_id,task_id,tool_name,status,target_id,created_at
+                   FROM effect_attempts WHERE scope=? ORDER BY created_at''', (scope,)
+            ).fetchall()]
+            return {
+                'scope': scope,
+                'mandate_revision': self.mandate_revision(scope),
+                'sources': self.source_statuses(scope),
+                'responsibilities': responsibilities,
+                'role_progress': role_progress,
+                'tasks': self.tasks(scope),
+                'effects': effects,
+                'pending_holes': self.holes(scope),
+            }
 
     def context(self, scope: str) -> dict[str, Any]:
-        return {
-            'scope': scope,
-            'mandate_revision': self.mandate_revision(scope),
-            'user_intents': self.user_intents(scope),
-            'decisions': self.decisions(scope),
-            'commitments': self.commitments(scope),
-            'pending_events': self.pending_events(scope),
-            'findings': self.findings(scope),
-            'holes': self.holes(scope),
-        }
+        with self.lock:
+            return {
+                'scope': scope,
+                'mandate_revision': self.mandate_revision(scope),
+                'user_intents': self.user_intents(scope),
+                'decisions': self.decisions(scope),
+                'commitments': self.commitments(scope),
+                'pending_events': self.pending_events(scope),
+                'findings': self.findings(scope),
+                'holes': self.holes(scope),
+            }
