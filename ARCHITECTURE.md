@@ -89,6 +89,11 @@ execution environments. Its fixed read allowlist uses existing connector auth an
 checks Gmail/Drive account metadata and Slack link identity. The account's token
 never enters application configuration or source records. The work monitor keeps
 its state separate from the project monitor and scopes all reads accordingly.
+The personal monitor has a third database and scope. Activation-filtered Gmail and
+Drive snapshots avoid a bulk history import. A workspace-wide Slack DM search
+includes future DM/group-DM conversations without maintaining a channel inventory.
+These sources retain bounded observations, expose result-limit indicators and do
+not use a completeness watermark: their cursors identify snapshot changes only.
 
 A nonblocking OS file lock enforces one active `TeamRuntime` per database before
 startup recovery. Uncertain/partial effect reconciliation remains unimplemented.

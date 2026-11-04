@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timezone, timedelta
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from .models import SourceEvent, UserPrincipal
 from .sources import SourceBatch, SourceCoverageError, snapshot_batch
 
 
-READ_TOOLS = {'gmail.get_profile', 'gmail.search_emails', 'google_drive.recent_documents', 'slack.slack_read_channel'}
+READ_TOOLS = {'gmail.get_profile', 'gmail.search_emails', 'google_drive.recent_documents', 'slack.slack_read_channel', 'slack.slack_search_public_and_private', 'google_drive.search'}
 
 
 class NativeApps:
@@ -175,11 +176,36 @@ class ConnectedSource:
                        'coverage': 'First 20 matching messages, metadata only. No bodies, snippets, attachments, or complete history.'}
             reference = f"gmail:{config['account_email']}:{self.source_id}"
         elif kind == 'drive':
-            data = self.client.read('google_drive.recent_documents', {'link_id': config['link_id'], 'top_k': 20}, expected_email=config['account_email'])
+            if config.get('started_at'):
+                since = datetime.fromtimestamp(config['started_at'], timezone.utc).isoformat().replace('+00:00', 'Z')
+                data = self.client.read('google_drive.search', {'link_id': config['link_id'], 'topn': 20,
+                    'special_filter_query_str': f"modifiedTime >= '{since}' and trashed = false",
+                    'best_effort_fetch': False}, expected_email=config['account_email'])
+            else:
+                data = self.client.read('google_drive.recent_documents', {'link_id': config['link_id'], 'top_k': 20}, expected_email=config['account_email'])
             payload = {'account': config['account_email'],
                        'files': [{key: row.get(key) for key in ('id', 'title', 'url', 'mime_type', 'updated_at')} for row in data['results']],
-                       'coverage': '20 recently modified accessible files, metadata only; no file contents, deletion feed, or complete history.'}
+                       'started_at': config.get('started_at'),
+                       'possibly_more_available': len(data['results']) >= 20,
+                       'coverage': 'Up to 20 matching accessible files, metadata only; no file contents, deletion feed, pagination, or complete history.'}
             reference = f"drive:{config['account_email']}:{self.source_id}"
+        elif kind == 'slack_dms':
+            since = int(config['started_at'])
+            coarse_date = (datetime.fromtimestamp(since, timezone.utc) - timedelta(days=1)).date().isoformat()
+            data = self.client.read('slack.slack_search_public_and_private', {
+                'channel_types': 'im,mpim', 'content_types': 'messages', 'after': str(since),
+                'filters': 'after:' + coarse_date, 'keywords': [], 'natural_language_query': '',
+                'sort': 'timestamp', 'sort_dir': 'desc', 'limit': 20, 'include_bots': True,
+                'response_format': 'concise', 'include_context': False}, expected_link=config['link_id'])
+            messages, pagination = data['results'], data['pagination_info']
+            if not isinstance(messages, str) or not isinstance(pagination, str):
+                raise SourceCoverageError('unsupported Slack search format')
+            payload = {'workspace_link': config['link_id'], 'started_at': since,
+                       'messages': messages[:12000], 'truncated': len(messages) > 12000,
+                       'content_digest': hashlib.sha256(messages.encode()).hexdigest(),
+                       'more_available': not pagination.startswith('End of results - No more pages available.'),
+                       'coverage': 'Latest 20 search-indexed DM/group-DM messages since activation, including bots and newly created DMs. Text limited to 12000 characters. No pagination, thread expansion, or complete archive; indexing delays and polling gaps can miss messages.'}
+            reference = f"slack-dms:{config['link_id']}"
         elif kind == 'slack':
             data = self.client.read('slack.slack_read_channel', {'channel_id': config['channel_id'], 'limit': 10, 'response_format': 'concise'}, expected_link=config['link_id'])
             messages = data['messages']

@@ -119,7 +119,7 @@ def sources_from_config(config):
     for item in config['sources']:
         if not isinstance(item.get('id'), str) or not item['id']:
             raise ValueError('source requires an id')
-        if item['kind'] in {'gmail', 'drive', 'slack', 'native_user'}:
+        if item['kind'] in {'gmail', 'drive', 'slack', 'slack_dms', 'native_user'}:
             from .connected_sources import ConnectedSource, NativeApps, NativeUserSource
             if native_client is None:
                 native_client = NativeApps()

@@ -62,8 +62,8 @@ it does not send messages or modify records. Agent-run ingestion reads selected
 lifecycle fields only for exact configured working directories. These are periodic
 snapshots with explicit coverage limits, not complete event streams. Slack, Gmail and Drive can use the existing Codex app connections through direct,
 allowlisted read calls. No model chooses these tool calls, and account tokens are
-not copied. The work monitor uses the configured work account and selected Slack
-channels; personal accounts remain separate.
+not copied. The work monitor uses the configured work account, selected Slack
+channels and DM search. Personal Gmail and Drive use a separate database and scope.
 
 Connect the Codex app through a project-scoped `.codex/config.toml` entry:
 
@@ -93,18 +93,32 @@ Connected-source examples (use account/link IDs verified from the native tool ca
 {"kind":"gmail","id":"work-mail","link_id":"verified-link-id","account_email":"you@work.example","query":"in:inbox newer_than:7d"}
 {"kind":"drive","id":"work-files","link_id":"verified-link-id","account_email":"you@work.example"}
 {"kind":"slack","id":"work-channel","link_id":"verified-link-id","channel_id":"verified-channel-id","channel_name":"dev"}
+{"kind":"slack_dms","id":"dms","link_id":"verified-link-id","started_at":1793790000}
 {"kind":"native_user","id":"user-messages","thread_id":"exact-native-thread-id","project":"/absolute/project/path"}
 ```
 
-Mail polls retain metadata for up to 20 matching inbox messages. Drive polls retain
-metadata for 20 recent files. Each Slack source retains up to 10 recent channel
-messages, with explicit text truncation flags; DMs and thread replies are excluded.
-These windows identify changes without claiming exhaustive history. Native API and
+Mail polls retain metadata for up to 20 query-matching messages. Drive polls retain
+metadata for up to 20 files; an optional `started_at` Unix timestamp selects files
+modified since activation instead of preexisting recent files. Each Slack channel
+source retains up to 10 recent messages. `slack_dms` searches all accessible DMs and
+group DMs since its required `started_at`, including bots and future conversations,
+and retains the latest 20 search matches. Slack text is limited to 12000 characters
+with explicit truncation flags. Search does not expand threads or paginate.
+
+Personal mail uses a fixed `after:<activation-seconds>` query, excluding spam, trash
+and drafts. Personal Drive uses the same activation boundary. There is no bulk
+historical import. Observed snapshots remain in SQLite across restarts, so memory
+accumulates over time. This is bounded awareness, not an exhaustive archive:
+bursts between polls, search indexing delays and result limits can leave gaps.
+Mail/file bodies and attachments are not collected. Result-limit indicators remain
+in source evidence; a successful poll does not certify complete coverage. Native API and
 connector schemas are experimental; identity/schema failures remain visible in
 source status without advancing that source's cursor.
 
 The installed work service is `jev-work-monitor.service`, with a separate database
 and `work` scope. Its `work_awareness` MCP entry exposes the same read tools.
+The personal service is `jev-personal-monitor.service`, with its own database,
+`personal` scope and `personal_awareness` MCP entry. Both preserve account provenance.
 The project service is `jev-team-monitor.service` under the user systemd
 manager. Inspect it with `systemctl --user status jev-team-monitor`, restart it with
 `systemctl --user restart jev-team-monitor`, or stop it with

@@ -25,6 +25,40 @@ def turn(identifier, text, extras=()):
 
 
 class ConnectedTests(unittest.TestCase):
+    def test_dms_discover_all_conversations_since_activation_and_report_limits(self):
+        class SearchClient:
+            pagination = 'End of results - No more pages available.\\n'
+            def read(self, tool, args, **kwargs):
+                self.arguments = args
+                self.identity = kwargs
+                return {'results': 'new DM text', 'pagination_info': self.pagination}
+        client = SearchClient()
+        source = ConnectedSource('dms', 'work', {'kind': 'slack_dms', 'link_id': 'workspace', 'started_at': 1793790000}, client)
+        batch = source.poll(None)
+        self.assertEqual(client.arguments['channel_types'], 'im,mpim')
+        self.assertEqual(client.arguments['after'], '1793790000')
+        self.assertEqual(client.identity, {'expected_link': 'workspace'})
+        self.assertFalse(batch.events[0].payload['more_available'])
+        self.assertIsNone(source.poll(batch.cursor))
+        client.pagination = 'Unknown pagination response'
+        self.assertTrue(source.poll(batch.cursor).events[0].payload['more_available'])
+
+    def test_personal_drive_has_activation_filter_and_excludes_contents(self):
+        class DriveClient:
+            def read(self, tool, args, **kwargs):
+                self.tool, self.arguments, self.identity = tool, args, kwargs
+                return {'results': [{'id': str(i), 'title': 'File', 'content': 'private body'} for i in range(20)]}
+        client = DriveClient()
+        source = ConnectedSource('personal-files', 'personal', {'kind': 'drive', 'link_id': 'personal-link',
+            'account_email': 'personal@example.test', 'started_at': 1793790000}, client)
+        batch = source.poll(None)
+        self.assertEqual(client.tool, 'google_drive.search')
+        self.assertIn('modifiedTime >=', client.arguments['special_filter_query_str'])
+        self.assertFalse(client.arguments['best_effort_fetch'])
+        self.assertEqual(client.identity, {'expected_email': 'personal@example.test'})
+        self.assertTrue(batch.events[0].payload['possibly_more_available'])
+        self.assertNotIn('private body', repr(batch.events))
+
     def test_native_read_allowlist_blocks_mutation_before_connection(self):
         client = NativeApps()
         with self.assertRaises(ValueError):
