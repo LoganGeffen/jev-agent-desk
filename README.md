@@ -60,8 +60,10 @@ Git reads HEAD and tracked working-tree status without reading file contents or
 fetching remotes. GitHub uses the existing `gh` login to read issue/PR metadata;
 it does not send messages or modify records. Agent-run ingestion reads selected
 lifecycle fields only for exact configured working directories. These are periodic
-snapshots with explicit coverage limits, not complete event streams. Slack, Gmail
-and Drive are not configured by this service.
+snapshots with explicit coverage limits, not complete event streams. Slack, Gmail and Drive can use the existing Codex app connections through direct,
+allowlisted read calls. No model chooses these tool calls, and account tokens are
+not copied. The work monitor uses the configured work account and selected Slack
+channels; personal accounts remain separate.
 
 Connect the Codex app through a project-scoped `.codex/config.toml` entry:
 
@@ -75,12 +77,35 @@ enabled_tools = ["team_context", "team_status"]
 
 Reload MCP tools or open a new app conversation if the existing session has already
 loaded its catalog. The tools read state from the running service; they report an
-error if it is unavailable. The model cannot create authenticated user instructions
-through this read-only bridge. A trusted host must separately capture original user
-turns using `TeamRuntime.record_user_intent`. Spoken requests are not automatically
-copied into durable team memory by this integration.
+error if it is unavailable. The model cannot create authenticated user instructions through this read-only
+bridge. A configured `native_user` source captures text from `userMessage` records
+in one exact native thread and project directory. It starts with the latest turn,
+then follows subsequent turns and steering messages. Source events, original text,
+mandate revision and cursor commit together; assistant/tool output is never admitted.
+Capture happens on polling, not immediately at speech time. Voice is captured only
+when the Codex app persists a textual user message; raw audio is not transcribed by
+the monitor. New conversations must be bound explicitly rather than inferred from
+nearby sessions. Missing history or changed source identity stops that source.
 
-The local installed service is `jev-team-monitor.service` under the user systemd
+Connected-source examples (use account/link IDs verified from the native tool catalog):
+
+```json
+{"kind":"gmail","id":"work-mail","link_id":"verified-link-id","account_email":"you@work.example","query":"in:inbox newer_than:7d"}
+{"kind":"drive","id":"work-files","link_id":"verified-link-id","account_email":"you@work.example"}
+{"kind":"slack","id":"work-channel","link_id":"verified-link-id","channel_id":"verified-channel-id","channel_name":"dev"}
+{"kind":"native_user","id":"user-messages","thread_id":"exact-native-thread-id","project":"/absolute/project/path"}
+```
+
+Mail polls retain metadata for up to 20 matching inbox messages. Drive polls retain
+metadata for 20 recent files. Each Slack source retains up to 10 recent channel
+messages, with explicit text truncation flags; DMs and thread replies are excluded.
+These windows identify changes without claiming exhaustive history. Native API and
+connector schemas are experimental; identity/schema failures remain visible in
+source status without advancing that source's cursor.
+
+The installed work service is `jev-work-monitor.service`, with a separate database
+and `work` scope. Its `work_awareness` MCP entry exposes the same read tools.
+The project service is `jev-team-monitor.service` under the user systemd
 manager. Inspect it with `systemctl --user status jev-team-monitor`, restart it with
 `systemctl --user restart jev-team-monitor`, or stop it with
 `systemctl --user stop jev-team-monitor`. The process can outlive a conversation,

@@ -115,10 +115,17 @@ class AgentRunsSource:
 def sources_from_config(config):
     scope = config['scope']
     sources = []
+    native_client = None
     for item in config['sources']:
         if not isinstance(item.get('id'), str) or not item['id']:
             raise ValueError('source requires an id')
-        if item['kind'] == 'git':
+        if item['kind'] in {'gmail', 'drive', 'slack', 'native_user'}:
+            from .connected_sources import ConnectedSource, NativeApps, NativeUserSource
+            if native_client is None:
+                native_client = NativeApps()
+            source_type = NativeUserSource if item['kind'] == 'native_user' else ConnectedSource
+            sources.append(source_type(item['id'], scope, item, native_client))
+        elif item['kind'] == 'git':
             sources.append(GitSource(item['id'], scope, item['path']))
         elif item['kind'] == 'github':
             sources.append(GitHubSource(item['id'], scope, item['repository']))

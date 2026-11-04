@@ -181,6 +181,10 @@ class TeamMonitor:
         finally:
             self.scheduler.close()
             self.socket.stop()
+            for source in self.sources:
+                close = getattr(source, 'close', None)
+                if close:
+                    close()
 
     def _poll_sources(self) -> None:
         for source in self.sources:
@@ -191,8 +195,11 @@ class TeamMonitor:
                 if batch is not None:
                     if not isinstance(batch.cursor, str) or not batch.cursor:
                         raise ValueError('source cursor must be a non-empty string')
+                    from .connected_sources import NativeUserSource
+                    principal = source.principal if isinstance(source, NativeUserSource) else None
                     accepted = self.runtime.accept_batch(
-                        self.scope, source.source_id, previous_cursor, batch.cursor, batch.events
+                        self.scope, source.source_id, previous_cursor, batch.cursor, batch.events,
+                        _user_principal=principal,
                     )
             except Exception as error:
                 self.runtime.record_source_poll(

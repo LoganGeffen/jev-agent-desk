@@ -75,14 +75,25 @@ run. The supervisor owns process restart and shutdown of child processes.
 
 A private Unix socket exposes only context/status for one configured scope. The
 stdio MCP bridge forwards those reads from the native Codex app. Physical voice is
-owned by that app. This bridge does not capture original user turns or push audible
-notifications into an existing app conversation.
+owned by that app. The bridge does not push audible notifications. A separately configured trusted
+`NativeUserSource` reads summary turns from the exact designated native thread,
+checks its project identity, and selects only textual `userMessage` parts. It does
+not read reasoning or promote assistant/tool output. On admission, SQLite commits
+user text, provenance, mandate revision, event and cursor in one transaction.
+Replayed events do not duplicate directives; missing cursor anchors and changed
+item contents fail closed. External source payloads use the ordinary evidence path
+and cannot opt themselves into user authority.
+
+`NativeApps` owns a separate ephemeral app-server thread without inference or
+execution environments. Its fixed read allowlist uses existing connector auth and
+checks Gmail/Drive account metadata and Slack link identity. The account's token
+never enters application configuration or source records. The work monitor keeps
+its state separate from the project monitor and scopes all reads accordingly.
 
 A nonblocking OS file lock enforces one active `TeamRuntime` per database before
 startup recovery. Uncertain/partial effect reconciliation remains unimplemented.
 Source connectors expose explicit snapshot limits and failures; there is no claim
-of complete message history, remote account coverage beyond the configured GitHub
-repository, or uptime while the host is asleep.
+of complete message history, complete coverage beyond configured snapshot windows, or uptime while the host is asleep.
 
 ## Jarvis path
 

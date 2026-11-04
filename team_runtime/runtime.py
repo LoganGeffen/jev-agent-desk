@@ -359,7 +359,11 @@ class TeamRuntime:
         previous_cursor: str | None,
         cursor: str,
         events: Iterable[SourceEvent],
+        *,
+        _user_principal: UserPrincipal | None = None,
     ) -> int:
+        if _user_principal is not None:
+            self._require_user(_user_principal, scope)
         events = tuple(events)
         signature = _json([asdict(event) for event in events])
         now = time.time()
@@ -401,6 +405,16 @@ class TeamRuntime:
                     )
                 except sqlite3.IntegrityError as error:
                     raise IntakeConflict(str(error)) from error
+                if _user_principal is not None:
+                    text = event.payload.get('text')
+                    if event.payload.get('kind') != 'native_user_text' or not isinstance(text, str):
+                        raise IntakeConflict('invalid native user event')
+                    revision = self._advance_mandate(connection, scope)
+                    connection.execute(
+                        'INSERT INTO user_intents VALUES (?,?,?,?,?,?,?)',
+                        (_id('intent'), scope, text, event.evidence_ref,
+                         _user_principal.principal_id, revision, now),
+                    )
                 inserted += 1
             connection.execute(
                 'INSERT INTO source_batches VALUES (?,?,?,?,?,?)',
