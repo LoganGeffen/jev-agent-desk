@@ -1,9 +1,10 @@
 import json
+import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
 
-from probe_team_native import AppServer, ProbeFailure, ProbeStore
+from probe_team_native import AppServer, CoreProbeStore, ProbeFailure, ProbeStore, TOOLS
 
 
 class NativeProbeBoundaryTests(unittest.TestCase):
@@ -93,6 +94,46 @@ class NativeProbeBoundaryTests(unittest.TestCase):
         receipt = next(item for item in server.sent if item.get('id') == 'server-call')['result']
         self.assertTrue(receipt['success'])
         self.assertEqual(json.loads(receipt['contentItems'][0]['text'])['directive_id'], 'second')
+
+
+@unittest.skipUnless(importlib.util.find_spec('team_runtime'), 'Optional core runtime is not on the import path')
+class CoreRuntimeProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.path = Path(self.temporary.name) / 'probe.sqlite3'
+        self.store = CoreProbeStore(self.path)
+        self.addCleanup(lambda: self.store.close())
+        self.store.authorize('directive', 'thread', 'Exact synthetic core directive.')
+        self.store.bind('thread', 'turn', 'directive')
+
+    def params(self, tool, arguments, call='call'):
+        return {'threadId': 'thread', 'turnId': 'turn', 'callId': call, 'tool': tool, 'arguments': arguments}
+
+    def test_core_context_contains_host_admitted_decision(self):
+        result = self.store.handle(self.params('team_read_state', {}))
+        decision = result['core_context']['decisions'][0]
+        self.assertEqual(decision['value'], 'Exact synthetic core directive.')
+        self.assertEqual(decision['authority'], 'authenticated_user')
+        self.assertEqual(decision['evidence_ref'], 'synthetic-native-probe:directive')
+
+    def test_model_cannot_invoke_core_ingress_or_change_mandate(self):
+        revision = self.store.runtime.mandate_revision(self.store.scope)
+        self.assertNotIn('team_intent', {tool['name'] for tool in TOOLS})
+        with self.assertRaises(ProbeFailure):
+            self.store.handle(self.params('team_intent', {'scope': self.store.scope, 'text': 'Invented'}))
+        with self.assertRaises(ProbeFailure):
+            self.store.handle(self.params('team_ack_directive', {'directive_id': 'invented'}))
+        self.assertEqual(self.store.runtime.mandate_revision(self.store.scope), revision)
+
+    def test_core_state_survives_reopen_without_readmitting_user(self):
+        revision = self.store.runtime.mandate_revision(self.store.scope)
+        self.store.close()
+        self.store = CoreProbeStore(self.path)
+        self.store.bind('thread', 'turn')
+        result = self.store.handle(self.params('team_read_state', {}))
+        self.assertEqual(result['core_context']['mandate_revision'], revision)
+        self.assertEqual(len(result['core_context']['decisions']), 1)
 
 
 if __name__ == '__main__':

@@ -80,16 +80,48 @@ class ProbeStore:
             else:
                 if args:
                     raise ProbeFailure('Read tool takes no arguments')
-                rows = self.db.execute('SELECT id,text,acknowledged FROM directives WHERE thread=? ORDER BY rowid',
-                                       (self.thread,)).fetchall()
-                result = {'directives': [{'directive_id': row[0], 'text': row[1], 'acknowledged': bool(row[2])} for row in rows]}
+                result = self.read_state()
             self.db.execute('INSERT INTO calls VALUES (?,?,?)', (params['callId'], fingerprint, json.dumps(result)))
         self.events.append({'tool': tool, 'thread_id': self.thread, 'turn_id': self.turn,
                             'call_id': params['callId'], 'result': result})
         return result
 
+    def read_state(self):
+        rows = self.db.execute('SELECT id,text,acknowledged FROM directives WHERE thread=? ORDER BY rowid',
+                               (self.thread,)).fetchall()
+        return {'directives': [{'directive_id': row[0], 'text': row[1], 'acknowledged': bool(row[2])} for row in rows]}
+
     def close(self):
         self.db.close()
+
+
+class CoreProbeStore(ProbeStore):
+    scope = 'native-probe-synthetic'
+
+    def __init__(self, path):
+        from team_runtime import ConversationTools, TeamRuntime, UserPrincipal
+        self.runtime = TeamRuntime(str(path) + '.core')
+        self.conversation = ConversationTools(self.runtime)
+        self.principal = UserPrincipal('synthetic-probe-host', True, frozenset({self.scope}))
+        if not any(item['name'] == 'team_context' for item in self.conversation.schemas()):
+            self.runtime.close()
+            raise ProbeFailure('Core conversation schema lacks team_context')
+        super().__init__(path)
+
+    def authorize(self, identifier, thread, text):
+        source = 'synthetic-native-probe:' + identifier
+        self.runtime.record_user_intent(self.principal, self.scope, text, source)
+        self.runtime.admit_correction(self.principal, self.scope, 'report_policy', text, source)
+        super().authorize(identifier, thread, text)
+
+    def read_state(self):
+        result = super().read_state()
+        result['core_context'] = self.conversation.call('team_context', {'scope': self.scope}, self.principal)
+        return result
+
+    def close(self):
+        super().close()
+        self.runtime.close()
 
 
 def server_command():
@@ -213,18 +245,20 @@ def app_server(cwd, timeout):
             process.stdout.close()
 
 
-def run_probe(output, model=None, timeout=120):
+def run_probe(output, model=None, timeout=120, core_runtime=False):
     if not 0 < timeout <= 300:
         raise ValueError('Timeout must be greater than zero and at most 300 seconds')
     report = {'status': 'failed', 'cli_version': subprocess.check_output(['codex', '--version'], text=True).strip(),
               'credential_source': 'existing Codex CLI auth store; API-key environment overrides excluded',
               'scope': 'Fresh disposable native thread and synthetic durable store; no existing conversations',
-              'physical_voice': 'untested', 'core_runtime_integration': 'not exercised; standalone synthetic seam',
+              'physical_voice': 'untested', 'core_runtime_integration': ('actual host directive admission and ConversationTools context read'
+                  if core_runtime else 'not exercised; standalone synthetic seam'),
               'checks': {}, 'turns': [], 'tool_receipts': []}
     thread = None
     with tempfile.TemporaryDirectory(prefix='master-team-native-') as temporary:
         store_path = Path(temporary) / 'probe.sqlite3'
-        store = ProbeStore(store_path)
+        store_type = CoreProbeStore if core_runtime else ProbeStore
+        store = store_type(store_path)
         try:
             with app_server(temporary, timeout) as server:
                 models = server.call('model/list', {'limit': 100})['data']
@@ -253,7 +287,7 @@ def run_probe(output, model=None, timeout=120):
                 report['tool_receipts'].extend(store.events)
                 report['checks']['initial_write_and_read'] = {event['tool'] for event in store.events} == {'team_ack_directive', 'team_read_state'}
             store.close()
-            store = ProbeStore(store_path)
+            store = store_type(store_path)
             with app_server(temporary, timeout) as server:
                 result = server.call('thread/resume', {'threadId': thread, 'excludeTurns': True})
                 if result['thread']['id'] != thread:
@@ -264,6 +298,13 @@ def run_probe(output, model=None, timeout=120):
                 report['checks']['restored_dynamic_tool_invoked'] = any(event['tool'] == 'team_read_state' for event in store.events)
                 report['checks']['receipt_survives_restart'] = any(
                     item['acknowledged'] for event in store.events for item in event['result'].get('directives', []))
+                if core_runtime:
+                    report['checks']['core_decision_survives_restart'] = any(
+                        decision['key'] == 'report_policy' and decision['value'] ==
+                        'Synthetic standing direction: report incomplete work honestly.' and
+                        decision['authority'] == 'authenticated_user'
+                        for event in store.events for decision in
+                        event['result'].get('core_context', {}).get('decisions', []))
                 server.call('thread/archive', {'threadId': thread})
                 report['checks']['disposable_thread_archived'] = True
             items = [item for turn in report['turns'] for item in turn['completed_tool_items']]
@@ -294,9 +335,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Probe fresh native Codex dynamic tools and durable synthetic state.')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--model')
+    parser.add_argument('--core-runtime', action='store_true', help='Use installed team_runtime for host directive admission and context reads')
     parser.add_argument('--timeout', type=float, default=120)
     args = parser.parse_args()
-    result = run_probe(args.output, args.model, args.timeout)
+    result = run_probe(args.output, args.model, args.timeout, args.core_runtime)
     print(json.dumps({'status': result['status'], 'output': str(args.output), 'checks': result['checks'],
                       **({'error': result['error']} if 'error' in result else {})}, indent=2))
     raise SystemExit(0 if result['status'] == 'passed' else 1)

@@ -29,11 +29,29 @@ The process uses existing CLI authentication without copying credentials or edit
 
 The synthetic store models a host-authorized receipt seam, not natural-language interpretation or the production team runtime. The host records authority before inference and binds it to the native turn; the model only acknowledges that existing source. Integrating `team_runtime.ConversationTools` must retain runtime-supplied `UserPrincipal`, exact identity validation, and the distinction between authenticated user directives and worker proposals.
 
+## Actual core runtime mode
+
+When `team_runtime` is available, use:
+
+```sh
+python probe_team_native.py --core-runtime --output .run/native-team-core-probe.json
+```
+
+For separate development worktrees, set the import path explicitly:
+
+```sh
+PYTHONPATH=/path/to/core-worktree python probe_team_native.py --core-runtime --output .run/native-team-core-probe.json
+```
+
+This mode uses `TeamRuntime.record_user_intent` and `admit_correction` only from the host with an exact synthetic source, before inference. `team_read_state` calls the actual `ConversationTools.team_context` seam with a host-owned principal and scope. The model-facing catalog never includes arbitrary intent admission; `team_ack_directive` only acknowledges the already captured directive. After restart, the native callback must retrieve the same authoritative core decision. The core database and receipt sidecar are separate temporary stores: this probe does not claim an atomic production transaction across them.
+
+Three additional tests run when `team_runtime` is importable. They check actual context/provenance, restart persistence without readmission, and that model calls cannot invoke ingress or advance the mandate. Without the optional package these tests are explicitly skipped.
+
 ## Evidence and limits
 
 On 2026-11-04, CLI `0.166.0` with catalog default `gpt-6.1-sol` passed the disposable ack/read and restart/resume sequence. Eight synthetic tests cover stale thread/turn rejection, invented directives, changed duplicate calls, exact persistence, transaction failure, extra arguments and callback ordering before the turn-start response.
 
-This does **not** establish physical phone/native voice behavior, live voice reconnect, background/foreground turn concurrency, deployment uptime, source monitoring, full team coordination, or integration with `team_runtime`. Those remain separate acceptance checks. The callback API is experimental; regenerate the installed schemas when changing its protocol contract:
+This does **not** establish physical phone/native voice behavior, live voice reconnect, background/foreground turn concurrency, deployment uptime, source monitoring, full team coordination, or complete team-runtime scheduling/effect integration. The optional core mode tests only host directive admission and native context reads. Those broader properties remain separate acceptance checks. The callback API is experimental; regenerate the installed schemas when changing its protocol contract:
 
 ```sh
 codex app-server generate-json-schema --experimental --out /tmp/team-native-schema
