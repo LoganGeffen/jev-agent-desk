@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
-from .models import ScopeDenied, UserPrincipal
+from .models import AuthenticationRequired, ScopeDenied, UserPrincipal
 from .runtime import TeamRuntime
 
 
@@ -33,32 +34,20 @@ class ConversationTools:
                     'additionalProperties': False,
                 },
             },
-            {
-                'name': 'team_intent',
-                'description': 'Durably record the authenticated user’s exact natural-language directive.',
-                'input_schema': {
-                    'type': 'object',
-                    'properties': {
-                        'scope': {'type': 'string'},
-                        'text': {'type': 'string'},
-                        'source_ref': {'type': 'string'},
-                    },
-                    'required': ['scope', 'text', 'source_ref'],
-                    'additionalProperties': False,
-                },
-            },
         ]
 
     def call(self, name: str, arguments: Mapping[str, Any], principal: UserPrincipal) -> Any:
-        scope = str(arguments['scope'])
+        if not isinstance(principal, UserPrincipal) or principal.authenticated is not True:
+            raise AuthenticationRequired('authenticated user required')
+        if name not in ('team_context', 'team_status'):
+            raise KeyError(name)
+        if not isinstance(arguments, Mapping) or set(arguments) != {'scope'}:
+            raise ValueError('Expected only a scope argument')
+        scope = arguments['scope']
+        if not isinstance(scope, str) or not scope.strip():
+            raise ValueError('Scope must be a nonempty string')
         if scope not in principal.scopes:
             raise ScopeDenied(scope)
         if name == 'team_context':
             return self.runtime.context(scope)
-        if name == 'team_status':
-            return self.runtime.status(scope)
-        if name == 'team_intent':
-            return self.runtime.record_user_intent(
-                principal, scope, str(arguments['text']), str(arguments['source_ref'])
-            )
-        raise KeyError(name)
+        return self.runtime.status(scope)
