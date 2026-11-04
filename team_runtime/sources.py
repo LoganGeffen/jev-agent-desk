@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 import subprocess
 import tempfile
@@ -63,36 +65,50 @@ class GitSource:
         return snapshot_batch(self.source_id, self.scope, cursor, payload, f'git:{self.path}@{head}')
 
 
+def read_metadata(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise SourceCoverageError('metadata must be a regular file')
+        content = stream.read(128 * 1024 + 1)
+    if len(content) > 128 * 1024:
+        raise SourceCoverageError('metadata exceeds bound')
+    return json.loads(content)
+
+
 class AgentRunsSource:
-    def __init__(self, source_id, scope, path, project):
+    def __init__(self, source_id, scope, path, project, additional_projects=()):
         self.source_id, self.scope = source_id, scope
         self.path, self.project = Path(path).resolve(), Path(project).resolve()
+        self.projects = {self.project, *(Path(value).resolve() for value in additional_projects)}
 
     def poll(self, cursor):
         if not self.path.is_dir():
             raise SourceCoverageError('agent-run directory missing')
         runs = []
-        for directory in sorted(self.path.iterdir()):
+        directories = []
+        with os.scandir(self.path) as entries:
+            for entry in entries:
+                if len(directories) >= 5000:
+                    raise SourceCoverageError('agent-run directory exceeds scan bound')
+                directories.append(Path(entry.path))
+        for directory in sorted(directories):
             if not directory.is_dir() or directory.is_symlink():
                 continue
             run_file = directory / 'RUN.json'
             if not run_file.exists():
                 continue
-            if run_file.stat().st_size > 128 * 1024:
-                raise SourceCoverageError('run metadata exceeds bound')
-            meta = json.loads(run_file.read_text())
-            if Path(meta.get('cwd', '/')).resolve() != self.project:
+            meta = read_metadata(run_file)
+            if Path(meta.get('cwd', '/')).resolve() not in self.projects:
                 continue
             status_file = directory / 'STATUS.json'
-            if status_file.stat().st_size > 128 * 1024:
-                raise SourceCoverageError('status metadata exceeds bound')
-            status = json.loads(status_file.read_text())
+            status = read_metadata(status_file)
             runs.append({key: status.get(key) for key in
                          ('run_id', 'state', 'updated_at', 'failure_code', 'receipt_validated')})
             if len(runs) > 200:
                 raise SourceCoverageError('more than 200 project runs; narrow the source directory')
-        payload = {'kind': 'agent_run_snapshot', 'project': str(self.project), 'runs': runs,
-                   'coverage': 'Lifecycle metadata for exact project cwd only; no transcripts or task text. Receipt validity is the harness-reported value.'}
+        payload = {'kind': 'agent_run_snapshot', 'projects': sorted(str(project) for project in self.projects), 'runs': runs,
+                   'coverage': 'Lifecycle metadata for explicitly configured project working directories only; no transcripts or task text. Receipt validity is the harness-reported value.'}
         return snapshot_batch(self.source_id, self.scope, cursor, payload, f'agent-runs:{self.project}')
 
 
@@ -107,7 +123,7 @@ def sources_from_config(config):
         elif item['kind'] == 'github':
             sources.append(GitHubSource(item['id'], scope, item['repository']))
         elif item['kind'] == 'agent_runs':
-            sources.append(AgentRunsSource(item['id'], scope, item['path'], item['project']))
+            sources.append(AgentRunsSource(item['id'], scope, item['path'], item['project'], item.get('additional_projects', ())))
         else:
             raise ValueError('unsupported source kind')
     if len({source.source_id for source in sources}) != len(sources):

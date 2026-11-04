@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -61,6 +62,20 @@ class SourceTests(unittest.TestCase):
             (root / '0' / 'STATUS.json').write_text('{')
             with self.assertRaises(ValueError):
                 source.poll(batch.cursor)
+
+    def test_agent_run_fifo_and_symlink_fail_without_blocking(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run = root / 'run'
+            run.mkdir()
+            os.mkfifo(run / 'RUN.json')
+            source = AgentRunsSource('runs', 'p', root, '/project')
+            with self.assertRaises(SourceCoverageError):
+                source.poll(None)
+            (run / 'RUN.json').unlink()
+            (run / 'RUN.json').symlink_to('/dev/zero')
+            with self.assertRaises(OSError):
+                source.poll(None)
 
     def test_github_pagination_does_not_accept_partial_failure(self):
         source = GitHubSource('gh', 'project', 'owner/repo')
