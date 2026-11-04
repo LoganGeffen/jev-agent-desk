@@ -5,6 +5,56 @@ conversation owned by the app. **Direct dictation** is the selectable alternativ
 and the original path, described under [Direct path](#direct-path). The tmux, identity,
 history and voice modules below serve both.
 
+## Persistent team runtime (opt-in)
+
+`team_runtime` is an isolated foundation beside the two existing request paths. It
+is not imported by the server or browser application.
+
+```text
+scoped source batch -> TeamRuntime.accept_batch -> SQLite events + cursor
+authenticated user  -> intent/correction/commitment -> scoped mandate revision
+TeamScheduler -> two due responsibilities -> injected Provider -> versioned work commits
+native adapter -> ConversationTools -> context/status/exact-intent records
+owned task -> execute_tool -> live grant/mandate/owner/target checks
+           -> durable attempt -> injected Tool -> durable classified receipt
+```
+
+The SQLite database uses WAL and `synchronous=FULL`. A source batch compares its
+previous cursor and commits its events, per-event pending dispositions, and new
+cursor in one transaction. Exact replay is idempotent; changed event bytes or a
+stale cursor fail the whole batch. Processing a later event does not remove an
+earlier pending event from retrieval.
+
+Only `admit_correction` with an authenticated, scope-bound `UserPrincipal` changes
+the current decision. Each correction links to its source, supersedes the prior
+revision, and advances the scope mandate immediately. Source events and provider
+outputs remain evidence or decision proposals. They never become authority.
+Commitments and exact user intents are persistent records independent of tmux
+panes. The native tool seam receives its principal from the adapter, outside model
+arguments.
+
+The scheduler claims due awareness and task-coordination responsibilities and runs
+their injected provider calls concurrently. Findings, unresolved holes, and
+proposals are append-only versioned commits. One role's provider failure becomes a
+visible hole without discarding another role's result. A result returned after an
+owner replacement or user correction is retained as stale evidence but is not
+current shared state.
+
+Every tool invocation resolves the registered adapter version and rechecks the
+task's owner generation, current scope mandate, exact target generation, and live
+role grant. Authority fields come from SQLite, not provider arguments. The attempt
+commits before invocation. Verified, known-failed, partial, and explicitly
+uncertain results receive receipts. A process loss after the effect leaves an
+attempt without a receipt; startup marks it uncertain, and its operation ID cannot
+execute again.
+
+This slice intentionally has no real source, provider, or communication adapter;
+no daemon supervision; no automatic reconciliation of uncertain effects; and no
+frontend wiring. It requires one `TeamRuntime` process per database so grant checks
+and effect invocation share one in-process boundary. Native subscription behavior,
+continuous host availability, real account access, and physical voice remain
+unverified and belong to separate integration probes.
+
 ## Jarvis path
 
 ```text

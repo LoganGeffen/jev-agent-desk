@@ -22,6 +22,33 @@ This is a developer prototype for **Linux or WSL2**, using Linux `/proc` and tmu
 It is a local control service, not a hosted multi-user application. Anyone with
 access to its endpoint can interact with the attached terminals.
 
+## Persistent team foundation (opt-in)
+
+`team_runtime` is a separate stdlib-only first slice for a persistent coordinating
+team. It does not change or start the Jarvis, Pane, voice, tmux, or browser paths.
+Run its synthetic end-to-end demo against a disposable database:
+
+```sh
+team_demo_dir=$(mktemp -d)
+python -m team_runtime demo --db "$team_demo_dir/team.sqlite3"
+python -m unittest -v test_team_runtime.py
+```
+
+The demo durably accepts a scoped source event, records a source-linked user
+correction and an open commitment, runs awareness and task-coordination roles in
+parallel, and sends synthetic read and state-changing calls through the fenced
+effect boundary. It prints the resulting decisions, commitments, findings, holes,
+and receipts as JSON. No credentials, live inference, existing conversations, or
+external communication are used.
+
+Native conversation adapters can expose `ConversationTools.schemas()` and call
+`team_context`, `team_status`, or `team_intent` with a runtime-supplied
+`UserPrincipal`. The model never supplies authentication. `team_intent` stores the
+authenticated user's exact natural language; it is not a keyword workflow and does
+not let model interpretation mutate decisions or grants. See
+[Architecture](ARCHITECTURE.md#persistent-team-runtime-opt-in) for the authority and
+recovery boundaries.
+
 ## Install and try the interface
 
 Requirements: Python 3.11+, tmux, and a browser. On Debian/Ubuntu:

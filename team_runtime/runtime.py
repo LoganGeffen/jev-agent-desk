@@ -1,0 +1,940 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from typing import Any, Iterable, Mapping
+
+from .models import (
+    AuthenticationRequired,
+    ConfirmedToolFailure,
+    CursorConflict,
+    DecisionProposal,
+    EffectConflict,
+    Fenced,
+    Finding,
+    GrantDenied,
+    Hole,
+    IntakeConflict,
+    RoleContext,
+    RoleResult,
+    ScopeDenied,
+    SourceEvent,
+    StaleRevision,
+    Tool,
+    ToolResult,
+    UserPrincipal,
+)
+
+
+TOOL_STATUSES = {'verified_success', 'known_failure', 'partial_success', 'uncertain'}
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def _decode(value: str | None) -> Any:
+    return json.loads(value) if value is not None else None
+
+
+def _id(prefix: str) -> str:
+    return f'{prefix}_{uuid.uuid4().hex}'
+
+
+class TeamRuntime:
+    def __init__(self, path: str | Path, tools: Iterable[Tool] = ()):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.lock = threading.RLock()
+        self.connection = sqlite3.connect(path, check_same_thread=False, timeout=5)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.execute('PRAGMA journal_mode=WAL')
+        self.connection.execute('PRAGMA synchronous=FULL')
+        self.connection.execute('PRAGMA foreign_keys=ON')
+        self.tools = {tool.name: tool for tool in tools}
+        self._create_schema()
+        self.recover()
+
+    def _create_schema(self) -> None:
+        self.connection.executescript('''
+            CREATE TABLE IF NOT EXISTS source_cursors (
+                scope TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                cursor TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (scope, source_id)
+            );
+            CREATE TABLE IF NOT EXISTS source_batches (
+                scope TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                cursor TEXT NOT NULL,
+                previous_cursor TEXT,
+                signature TEXT NOT NULL,
+                accepted_at REAL NOT NULL,
+                PRIMARY KEY (scope, source_id, cursor)
+            );
+            CREATE TABLE IF NOT EXISTS source_events (
+                event_id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision > 0),
+                payload TEXT NOT NULL,
+                evidence_ref TEXT NOT NULL,
+                disposition TEXT NOT NULL CHECK (disposition IN ('pending', 'processed', 'rejected')),
+                disposition_note TEXT,
+                accepted_at REAL NOT NULL,
+                UNIQUE (scope, source_id, item_id, revision)
+            );
+            CREATE INDEX IF NOT EXISTS source_events_pending
+                ON source_events(scope, disposition, accepted_at);
+            CREATE TABLE IF NOT EXISTS mandates (
+                scope TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS user_intents (
+                intent_id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                text TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                principal_id TEXT NOT NULL,
+                mandate_revision INTEGER NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS decisions (
+                decision_id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                decision_key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                authority TEXT NOT NULL CHECK (authority = 'authenticated_user'),
+                evidence_ref TEXT NOT NULL,
+                supersedes TEXT,
+                superseded_by TEXT,
+                created_at REAL NOT NULL,
+                UNIQUE (scope, decision_key, revision),
+                FOREIGN KEY (supersedes) REFERENCES decisions(decision_id),
+                FOREIGN KEY (superseded_by) REFERENCES decisions(decision_id)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS decisions_current
+                ON decisions(scope, decision_key) WHERE superseded_by IS NULL;
+            CREATE TABLE IF NOT EXISTS decision_proposals (
+                proposal_id TEXT PRIMARY KEY,
+                task_id TEXT,
+                scope TEXT NOT NULL,
+                decision_key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                evidence_ref TEXT NOT NULL,
+                proposer TEXT NOT NULL,
+                based_on_revision INTEGER,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'stale')),
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS commitments (
+                commitment_id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                text TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('open', 'done')),
+                revision INTEGER NOT NULL,
+                source_ref TEXT NOT NULL,
+                principal_id TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS targets (
+                target_id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                exact_identity TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                active INTEGER NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tasks (
+                task_id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                role TEXT NOT NULL,
+                title TEXT NOT NULL,
+                target_id TEXT,
+                target_generation INTEGER,
+                mandate_revision INTEGER NOT NULL,
+                owner_id TEXT,
+                owner_generation INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                FOREIGN KEY (target_id) REFERENCES targets(target_id)
+            );
+            CREATE TABLE IF NOT EXISTS responsibilities (
+                responsibility_id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                role TEXT NOT NULL,
+                interval_seconds REAL NOT NULL,
+                next_run_at REAL NOT NULL,
+                enabled INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                last_task_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS work_commits (
+                commit_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                owner_id TEXT NOT NULL,
+                owner_generation INTEGER NOT NULL,
+                mandate_revision INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                UNIQUE (task_id, version),
+                FOREIGN KEY (task_id) REFERENCES tasks(task_id)
+            );
+            CREATE TABLE IF NOT EXISTS findings (
+                finding_id TEXT PRIMARY KEY,
+                commit_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                text TEXT NOT NULL,
+                evidence_refs TEXT NOT NULL,
+                current INTEGER NOT NULL,
+                created_at REAL NOT NULL,
+                FOREIGN KEY (commit_id) REFERENCES work_commits(commit_id)
+            );
+            CREATE TABLE IF NOT EXISTS holes (
+                hole_id TEXT PRIMARY KEY,
+                commit_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                description TEXT NOT NULL,
+                evidence_refs TEXT NOT NULL,
+                current INTEGER NOT NULL,
+                created_at REAL NOT NULL,
+                FOREIGN KEY (commit_id) REFERENCES work_commits(commit_id)
+            );
+            CREATE TABLE IF NOT EXISTS grants (
+                scope TEXT NOT NULL,
+                role TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                tool_version TEXT NOT NULL,
+                allowed INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                principal_id TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (scope, role, tool_name)
+            );
+            CREATE TABLE IF NOT EXISTS effect_attempts (
+                attempt_id TEXT PRIMARY KEY,
+                operation_id TEXT NOT NULL UNIQUE,
+                task_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                role TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                owner_generation INTEGER NOT NULL,
+                mandate_revision INTEGER NOT NULL,
+                target_id TEXT,
+                target_generation INTEGER,
+                target_identity TEXT,
+                tool_name TEXT NOT NULL,
+                tool_version TEXT NOT NULL,
+                arguments TEXT NOT NULL,
+                effectful INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                FOREIGN KEY (task_id) REFERENCES tasks(task_id)
+            );
+            CREATE TABLE IF NOT EXISTS effect_receipts (
+                receipt_id TEXT PRIMARY KEY,
+                attempt_id TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL,
+                output TEXT NOT NULL,
+                evidence_refs TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                FOREIGN KEY (attempt_id) REFERENCES effect_attempts(attempt_id)
+            );
+        ''')
+        self.connection.commit()
+
+    @contextmanager
+    def _transaction(self):
+        with self.lock:
+            self.connection.execute('BEGIN IMMEDIATE')
+            try:
+                yield self.connection
+            except BaseException:
+                self.connection.rollback()
+                raise
+            else:
+                self.connection.commit()
+
+    def close(self) -> None:
+        with self.lock:
+            self.connection.close()
+
+    def recover(self) -> int:
+        with self._transaction() as connection:
+            cursor = connection.execute(
+                "UPDATE effect_attempts SET status='uncertain', updated_at=? WHERE status='attempting'",
+                (time.time(),),
+            )
+            return cursor.rowcount
+
+    def current_cursor(self, scope: str, source_id: str) -> str | None:
+        row = self.connection.execute(
+            'SELECT cursor FROM source_cursors WHERE scope=? AND source_id=?', (scope, source_id)
+        ).fetchone()
+        return row['cursor'] if row else None
+
+    def accept_batch(
+        self,
+        scope: str,
+        source_id: str,
+        previous_cursor: str | None,
+        cursor: str,
+        events: Iterable[SourceEvent],
+    ) -> int:
+        events = tuple(events)
+        signature = _json([asdict(event) for event in events])
+        now = time.time()
+        with self._transaction() as connection:
+            replay = connection.execute(
+                'SELECT signature FROM source_batches WHERE scope=? AND source_id=? AND cursor=?',
+                (scope, source_id, cursor),
+            ).fetchone()
+            if replay:
+                if replay['signature'] != signature:
+                    raise IntakeConflict('cursor was already committed with different events')
+                return 0
+            current = connection.execute(
+                'SELECT cursor FROM source_cursors WHERE scope=? AND source_id=?', (scope, source_id)
+            ).fetchone()
+            current_cursor = current['cursor'] if current else None
+            if current_cursor != previous_cursor:
+                raise CursorConflict(f'expected cursor {previous_cursor!r}, found {current_cursor!r}')
+            inserted = 0
+            for event in events:
+                payload = _json(event.payload)
+                existing = connection.execute(
+                    'SELECT scope,source_id,item_id,revision,payload,evidence_ref FROM source_events WHERE event_id=?',
+                    (event.event_id,),
+                ).fetchone()
+                expected = (scope, source_id, event.item_id, event.revision, payload, event.evidence_ref)
+                if existing:
+                    actual = tuple(existing[key] for key in existing.keys())
+                    if actual != expected:
+                        raise IntakeConflict(f'event {event.event_id} changed during replay')
+                    continue
+                try:
+                    connection.execute(
+                        '''INSERT INTO source_events
+                           (event_id,scope,source_id,item_id,revision,payload,evidence_ref,disposition,accepted_at)
+                           VALUES (?,?,?,?,?,?,?,'pending',?)''',
+                        (event.event_id, scope, source_id, event.item_id, event.revision,
+                         payload, event.evidence_ref, now),
+                    )
+                except sqlite3.IntegrityError as error:
+                    raise IntakeConflict(str(error)) from error
+                inserted += 1
+            connection.execute(
+                'INSERT INTO source_batches VALUES (?,?,?,?,?,?)',
+                (scope, source_id, cursor, previous_cursor, signature, now),
+            )
+            connection.execute(
+                '''INSERT INTO source_cursors VALUES (?,?,?,?)
+                   ON CONFLICT(scope,source_id) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at''',
+                (scope, source_id, cursor, now),
+            )
+            return inserted
+
+    def mark_event(self, event_id: str, disposition: str, note: str = '') -> None:
+        if disposition not in {'processed', 'rejected'}:
+            raise ValueError('disposition must be processed or rejected')
+        with self._transaction() as connection:
+            cursor = connection.execute(
+                'UPDATE source_events SET disposition=?,disposition_note=? WHERE event_id=?',
+                (disposition, note, event_id),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(event_id)
+
+    def pending_events(self, scope: str) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            '''SELECT event_id,source_id,item_id,revision,payload,evidence_ref,accepted_at
+               FROM source_events WHERE scope=? AND disposition='pending'
+               ORDER BY accepted_at,event_id''',
+            (scope,),
+        ).fetchall()
+        return [dict(row) | {'payload': _decode(row['payload'])} for row in rows]
+
+    def mandate_revision(self, scope: str) -> int:
+        row = self.connection.execute('SELECT revision FROM mandates WHERE scope=?', (scope,)).fetchone()
+        return row['revision'] if row else 0
+
+    def _advance_mandate(self, connection: sqlite3.Connection, scope: str) -> int:
+        connection.execute(
+            '''INSERT INTO mandates(scope,revision) VALUES (?,1)
+               ON CONFLICT(scope) DO UPDATE SET revision=revision+1''',
+            (scope,),
+        )
+        return connection.execute('SELECT revision FROM mandates WHERE scope=?', (scope,)).fetchone()['revision']
+
+    @staticmethod
+    def _require_user(principal: UserPrincipal, scope: str) -> None:
+        if not principal.authenticated:
+            raise AuthenticationRequired('authenticated user required')
+        if scope not in principal.scopes:
+            raise ScopeDenied(scope)
+
+    def record_user_intent(self, principal: UserPrincipal, scope: str, text: str, source_ref: str) -> dict[str, Any]:
+        self._require_user(principal, scope)
+        intent_id = _id('intent')
+        with self._transaction() as connection:
+            revision = self._advance_mandate(connection, scope)
+            connection.execute(
+                'INSERT INTO user_intents VALUES (?,?,?,?,?,?,?)',
+                (intent_id, scope, text, source_ref, principal.principal_id, revision, time.time()),
+            )
+        return {'intent_id': intent_id, 'mandate_revision': revision, 'text': text}
+
+    def admit_correction(
+        self,
+        principal: UserPrincipal,
+        scope: str,
+        key: str,
+        value: Any,
+        evidence_ref: str,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        self._require_user(principal, scope)
+        decision_id = _id('decision')
+        with self._transaction() as connection:
+            current = connection.execute(
+                '''SELECT * FROM decisions
+                   WHERE scope=? AND decision_key=? AND superseded_by IS NULL''',
+                (scope, key),
+            ).fetchone()
+            current_revision = current['revision'] if current else 0
+            if expected_revision is not None and expected_revision != current_revision:
+                raise StaleRevision(f'expected decision revision {expected_revision}, found {current_revision}')
+            revision = current_revision + 1
+            # The self-reference keeps the new row outside the one-current-row index during the atomic swap.
+            placeholder = decision_id if current else None
+            connection.execute(
+                '''INSERT INTO decisions
+                   (decision_id,scope,decision_key,value,revision,authority,evidence_ref,
+                    supersedes,superseded_by,created_at)
+                   VALUES (?,?,?,?,?,'authenticated_user',?,?,?,?)''',
+                (decision_id, scope, key, _json(value), revision, evidence_ref,
+                 current['decision_id'] if current else None, placeholder, time.time()),
+            )
+            if current:
+                connection.execute(
+                    'UPDATE decisions SET superseded_by=? WHERE decision_id=?',
+                    (decision_id, current['decision_id']),
+                )
+                connection.execute(
+                    'UPDATE decisions SET superseded_by=NULL WHERE decision_id=?', (decision_id,)
+                )
+            mandate_revision = self._advance_mandate(connection, scope)
+        return {
+            'decision_id': decision_id,
+            'scope': scope,
+            'key': key,
+            'value': value,
+            'revision': revision,
+            'authority': 'authenticated_user',
+            'evidence_ref': evidence_ref,
+            'supersedes': current['decision_id'] if current else None,
+            'mandate_revision': mandate_revision,
+        }
+
+    def decisions(self, scope: str, key: str | None = None, include_history: bool = False) -> list[dict[str, Any]]:
+        clauses = ['scope=?']
+        arguments: list[Any] = [scope]
+        if key is not None:
+            clauses.append('decision_key=?')
+            arguments.append(key)
+        if not include_history:
+            clauses.append('superseded_by IS NULL')
+        rows = self.connection.execute(
+            f'''SELECT decision_id,scope,decision_key,value,revision,authority,evidence_ref,
+                       supersedes,superseded_by,created_at
+                FROM decisions WHERE {' AND '.join(clauses)}
+                ORDER BY decision_key,revision''',
+            arguments,
+        ).fetchall()
+        return [dict(row) | {'key': row['decision_key'], 'value': _decode(row['value'])} for row in rows]
+
+    def propose_decision(
+        self,
+        scope: str,
+        proposal: DecisionProposal,
+        proposer: str,
+        task_id: str | None = None,
+        status: str = 'pending',
+    ) -> str:
+        proposal_id = _id('proposal')
+        with self._transaction() as connection:
+            connection.execute(
+                'INSERT INTO decision_proposals VALUES (?,?,?,?,?,?,?,?,?,?)',
+                (proposal_id, task_id, scope, proposal.key, _json(proposal.value),
+                 proposal.evidence_ref, proposer, proposal.based_on_revision, status, time.time()),
+            )
+        return proposal_id
+
+    def proposals(self, scope: str) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            'SELECT * FROM decision_proposals WHERE scope=? ORDER BY created_at', (scope,)
+        ).fetchall()
+        return [dict(row) | {'key': row['decision_key'], 'value': _decode(row['value'])} for row in rows]
+
+    def add_commitment(
+        self, principal: UserPrincipal, scope: str, text: str, source_ref: str
+    ) -> dict[str, Any]:
+        self._require_user(principal, scope)
+        commitment_id = _id('commitment')
+        now = time.time()
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT INTO commitments VALUES (?,?,?,'open',1,?,?,?,?)",
+                (commitment_id, scope, text, source_ref, principal.principal_id, now, now),
+            )
+            self._advance_mandate(connection, scope)
+        return {'commitment_id': commitment_id, 'scope': scope, 'text': text, 'status': 'open', 'revision': 1}
+
+    def close_commitment(
+        self, principal: UserPrincipal, commitment_id: str, expected_revision: int
+    ) -> dict[str, Any]:
+        with self._transaction() as connection:
+            row = connection.execute('SELECT * FROM commitments WHERE commitment_id=?', (commitment_id,)).fetchone()
+            if not row:
+                raise KeyError(commitment_id)
+            self._require_user(principal, row['scope'])
+            if row['revision'] != expected_revision:
+                raise StaleRevision(f"expected commitment revision {expected_revision}, found {row['revision']}")
+            revision = expected_revision + 1
+            connection.execute(
+                "UPDATE commitments SET status='done',revision=?,updated_at=? WHERE commitment_id=?",
+                (revision, time.time(), commitment_id),
+            )
+            self._advance_mandate(connection, row['scope'])
+        return {'commitment_id': commitment_id, 'status': 'done', 'revision': revision}
+
+    def commitments(self, scope: str, open_only: bool = True) -> list[dict[str, Any]]:
+        query = 'SELECT * FROM commitments WHERE scope=?'
+        if open_only:
+            query += " AND status='open'"
+        query += ' ORDER BY created_at'
+        return [dict(row) for row in self.connection.execute(query, (scope,)).fetchall()]
+
+    def register_target(
+        self, principal: UserPrincipal, target_id: str, scope: str, exact_identity: str
+    ) -> dict[str, Any]:
+        self._require_user(principal, scope)
+        with self._transaction() as connection:
+            current = connection.execute('SELECT * FROM targets WHERE target_id=?', (target_id,)).fetchone()
+            if not current:
+                generation = 1
+                connection.execute(
+                    'INSERT INTO targets VALUES (?,?,?,?,1,?)',
+                    (target_id, scope, exact_identity, generation, time.time()),
+                )
+            else:
+                if current['scope'] != scope:
+                    raise ScopeDenied(scope)
+                if current['exact_identity'] == exact_identity and current['active']:
+                    generation = current['generation']
+                else:
+                    generation = current['generation'] + 1
+                    connection.execute(
+                        'UPDATE targets SET exact_identity=?,generation=?,active=1,updated_at=? WHERE target_id=?',
+                        (exact_identity, generation, time.time(), target_id),
+                    )
+        return {'target_id': target_id, 'scope': scope, 'exact_identity': exact_identity, 'generation': generation}
+
+    def create_task(self, scope: str, role: str, title: str, target_id: str | None = None) -> dict[str, Any]:
+        task_id = _id('task')
+        now = time.time()
+        with self._transaction() as connection:
+            mandate_revision = self._mandate_in(connection, scope)
+            target_generation = None
+            if target_id:
+                target = connection.execute(
+                    'SELECT scope,active,generation FROM targets WHERE target_id=?', (target_id,)
+                ).fetchone()
+                if not target or not target['active'] or target['scope'] != scope:
+                    raise Fenced('target is not active in task scope')
+                target_generation = target['generation']
+            connection.execute(
+                '''INSERT INTO tasks
+                   (task_id,scope,role,title,target_id,target_generation,mandate_revision,
+                    owner_generation,status,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,0,'pending',?,?)''',
+                (task_id, scope, role, title, target_id, target_generation, mandate_revision, now, now),
+            )
+        return self.task(task_id)
+
+    @staticmethod
+    def _mandate_in(connection: sqlite3.Connection, scope: str) -> int:
+        row = connection.execute('SELECT revision FROM mandates WHERE scope=?', (scope,)).fetchone()
+        return row['revision'] if row else 0
+
+    def task(self, task_id: str) -> dict[str, Any]:
+        row = self.connection.execute('SELECT * FROM tasks WHERE task_id=?', (task_id,)).fetchone()
+        if not row:
+            raise KeyError(task_id)
+        return dict(row)
+
+    def tasks(self, scope: str) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.connection.execute(
+            'SELECT * FROM tasks WHERE scope=? ORDER BY created_at', (scope,)
+        ).fetchall()]
+
+    def claim_task(self, task_id: str, owner_id: str) -> dict[str, Any]:
+        with self._transaction() as connection:
+            row = connection.execute('SELECT * FROM tasks WHERE task_id=?', (task_id,)).fetchone()
+            if not row:
+                raise KeyError(task_id)
+            generation = row['owner_generation'] + 1
+            connection.execute(
+                "UPDATE tasks SET owner_id=?,owner_generation=?,status='running',updated_at=? WHERE task_id=?",
+                (owner_id, generation, time.time(), task_id),
+            )
+        return self.task(task_id)
+
+    def ensure_responsibility(
+        self,
+        responsibility_id: str,
+        scope: str,
+        role: str,
+        interval_seconds: float,
+        next_run_at: float = 0,
+    ) -> dict[str, Any]:
+        with self._transaction() as connection:
+            connection.execute(
+                '''INSERT INTO responsibilities VALUES (?,?,?,?,?,1,1,NULL)
+                   ON CONFLICT(responsibility_id) DO UPDATE SET
+                     interval_seconds=excluded.interval_seconds,enabled=1''',
+                (responsibility_id, scope, role, interval_seconds, next_run_at),
+            )
+        return dict(self.connection.execute(
+            'SELECT * FROM responsibilities WHERE responsibility_id=?', (responsibility_id,)
+        ).fetchone())
+
+    def schedule_due(self, now: float | None = None, limit: int = 10) -> list[dict[str, Any]]:
+        now = time.time() if now is None else now
+        scheduled: list[str] = []
+        with self._transaction() as connection:
+            due = connection.execute(
+                '''SELECT * FROM responsibilities
+                   WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at,responsibility_id LIMIT ?''',
+                (now, limit),
+            ).fetchall()
+            for responsibility in due:
+                task_id = _id('task')
+                owner_id = f"scheduler:{responsibility['role']}:{task_id}"
+                connection.execute(
+                    '''INSERT INTO tasks
+                       (task_id,scope,role,title,mandate_revision,owner_id,owner_generation,status,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,1,'running',?,?)''',
+                    (task_id, responsibility['scope'], responsibility['role'],
+                     f"responsibility:{responsibility['responsibility_id']}",
+                     self._mandate_in(connection, responsibility['scope']), owner_id, now, now),
+                )
+                connection.execute(
+                    '''UPDATE responsibilities SET next_run_at=?,version=version+1,last_task_id=?
+                       WHERE responsibility_id=?''',
+                    (now + responsibility['interval_seconds'], task_id, responsibility['responsibility_id']),
+                )
+                scheduled.append(task_id)
+        return [self.task(task_id) for task_id in scheduled]
+
+    def role_context(self, task_id: str) -> RoleContext:
+        task = self.task(task_id)
+        return RoleContext(
+            task_id=task_id,
+            scope=task['scope'],
+            role=task['role'],
+            mandate_revision=task['mandate_revision'],
+            decisions=self.decisions(task['scope']),
+            commitments=self.commitments(task['scope']),
+            pending_events=self.pending_events(task['scope']),
+            findings=self.findings(task['scope']),
+            holes=self.holes(task['scope']),
+        )
+
+    def commit_role_result(
+        self,
+        task_id: str,
+        owner_id: str,
+        owner_generation: int,
+        result: RoleResult,
+    ) -> dict[str, Any]:
+        now = time.time()
+        commit_id = _id('commit')
+        with self._transaction() as connection:
+            task = connection.execute('SELECT * FROM tasks WHERE task_id=?', (task_id,)).fetchone()
+            if not task:
+                raise KeyError(task_id)
+            current_mandate = self._mandate_in(connection, task['scope'])
+            owner_current = task['owner_id'] == owner_id and task['owner_generation'] == owner_generation
+            mandate_current = task['mandate_revision'] == current_mandate
+            if not owner_current:
+                status = 'stale_owner'
+            elif not mandate_current:
+                status = 'stale_mandate'
+            elif result.holes:
+                status = 'partial'
+            else:
+                status = 'complete'
+            version = connection.execute(
+                'SELECT COALESCE(MAX(version),0)+1 AS version FROM work_commits WHERE task_id=?', (task_id,)
+            ).fetchone()['version']
+            connection.execute(
+                'INSERT INTO work_commits VALUES (?,?,?,?,?,?,?,?,?)',
+                (commit_id, task_id, version, owner_id, owner_generation,
+                 task['mandate_revision'], status, result.summary, now),
+            )
+            current = int(status in {'complete', 'partial'})
+            for finding in result.findings:
+                connection.execute(
+                    'INSERT INTO findings VALUES (?,?,?,?,?,?,?,?)',
+                    (_id('finding'), commit_id, task_id, task['scope'], finding.text,
+                     _json(list(finding.evidence_refs)), current, now),
+                )
+            for hole in result.holes:
+                connection.execute(
+                    'INSERT INTO holes VALUES (?,?,?,?,?,?,?,?)',
+                    (_id('hole'), commit_id, task_id, task['scope'], hole.description,
+                     _json(list(hole.evidence_refs)), current, now),
+                )
+            for proposal in result.proposals:
+                connection.execute(
+                    'INSERT INTO decision_proposals VALUES (?,?,?,?,?,?,?,?,?,?)',
+                    (_id('proposal'), task_id, task['scope'], proposal.key, _json(proposal.value),
+                     proposal.evidence_ref, owner_id, proposal.based_on_revision,
+                     'pending' if current else 'stale', now),
+                )
+            if owner_current:
+                connection.execute(
+                    'UPDATE tasks SET status=?,updated_at=? WHERE task_id=?',
+                    (status, now, task_id),
+                )
+        return {'commit_id': commit_id, 'task_id': task_id, 'version': version, 'status': status}
+
+    def fail_task(
+        self, task_id: str, owner_id: str, owner_generation: int, description: str
+    ) -> dict[str, Any]:
+        return self.commit_role_result(
+            task_id,
+            owner_id,
+            owner_generation,
+            RoleResult(summary='Role failed before completing its result.', holes=(Hole(description),)),
+        )
+
+    def findings(self, scope: str, include_stale: bool = False) -> list[dict[str, Any]]:
+        query = 'SELECT * FROM findings WHERE scope=?'
+        if not include_stale:
+            query += ' AND current=1'
+        query += ' ORDER BY created_at'
+        rows = self.connection.execute(query, (scope,)).fetchall()
+        return [dict(row) | {'evidence_refs': _decode(row['evidence_refs'])} for row in rows]
+
+    def holes(self, scope: str, include_stale: bool = False) -> list[dict[str, Any]]:
+        query = 'SELECT * FROM holes WHERE scope=?'
+        if not include_stale:
+            query += ' AND current=1'
+        query += ' ORDER BY created_at'
+        rows = self.connection.execute(query, (scope,)).fetchall()
+        return [dict(row) | {'evidence_refs': _decode(row['evidence_refs'])} for row in rows]
+
+    def set_grant(
+        self,
+        principal: UserPrincipal,
+        scope: str,
+        role: str,
+        tool_name: str,
+        allowed: bool,
+    ) -> dict[str, Any]:
+        self._require_user(principal, scope)
+        tool = self.tools.get(tool_name)
+        if not tool:
+            raise KeyError(tool_name)
+        with self._transaction() as connection:
+            current = connection.execute(
+                'SELECT version FROM grants WHERE scope=? AND role=? AND tool_name=?',
+                (scope, role, tool_name),
+            ).fetchone()
+            version = (current['version'] if current else 0) + 1
+            connection.execute(
+                '''INSERT INTO grants VALUES (?,?,?,?,?,?,?,?)
+                   ON CONFLICT(scope,role,tool_name) DO UPDATE SET
+                     tool_version=excluded.tool_version,allowed=excluded.allowed,version=excluded.version,
+                     principal_id=excluded.principal_id,updated_at=excluded.updated_at''',
+                (scope, role, tool_name, tool.version, int(allowed), version,
+                 principal.principal_id, time.time()),
+            )
+        return {'scope': scope, 'role': role, 'tool_name': tool_name, 'allowed': allowed, 'version': version}
+
+    def execute_tool(
+        self,
+        *,
+        operation_id: str,
+        task_id: str,
+        owner_id: str,
+        owner_generation: int,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        target_id: str | None = None,
+        target_generation: int | None = None,
+    ) -> dict[str, Any]:
+        tool = self.tools.get(tool_name)
+        if not tool:
+            raise KeyError(tool_name)
+        arguments_json = _json(arguments)
+        with self.lock:
+            existing = self._effect_by_operation(operation_id)
+            if existing:
+                self._check_same_effect(
+                    existing, task_id, owner_id, owner_generation, tool,
+                    arguments_json, target_id, target_generation,
+                )
+                return existing
+            with self._transaction() as connection:
+                task = connection.execute('SELECT * FROM tasks WHERE task_id=?', (task_id,)).fetchone()
+                if not task:
+                    raise KeyError(task_id)
+                if task['status'] != 'running':
+                    raise Fenced(f"task is {task['status']}")
+                if task['owner_id'] != owner_id or task['owner_generation'] != owner_generation:
+                    raise Fenced('task owner generation is stale')
+                if task['mandate_revision'] != self._mandate_in(connection, task['scope']):
+                    raise Fenced('task mandate revision is stale')
+                grant = connection.execute(
+                    '''SELECT * FROM grants WHERE scope=? AND role=? AND tool_name=?''',
+                    (task['scope'], task['role'], tool_name),
+                ).fetchone()
+                if not grant or not grant['allowed'] or grant['tool_version'] != tool.version:
+                    raise GrantDenied(f'{task["role"]} lacks a live grant for {tool_name}@{tool.version}')
+                target = None
+                if tool.effectful:
+                    if not target_id or target_generation is None:
+                        raise Fenced('effectful tool requires an exact target generation')
+                    target = connection.execute('SELECT * FROM targets WHERE target_id=?', (target_id,)).fetchone()
+                    if (not target or not target['active'] or target['scope'] != task['scope'] or
+                            target['generation'] != target_generation or task['target_id'] != target_id or
+                            task['target_generation'] != target_generation):
+                        raise Fenced('target generation is stale or outside the task')
+                elif target_id is not None:
+                    raise Fenced('read tool does not accept a target')
+                attempt_id = _id('attempt')
+                now = time.time()
+                connection.execute(
+                    '''INSERT INTO effect_attempts
+                       (attempt_id,operation_id,task_id,scope,role,owner_id,owner_generation,
+                        mandate_revision,target_id,target_generation,target_identity,tool_name,tool_version,
+                        arguments,effectful,status,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'attempting',?,?)''',
+                    (attempt_id, operation_id, task_id, task['scope'], task['role'], owner_id,
+                     owner_generation, task['mandate_revision'], target_id, target_generation,
+                     target['exact_identity'] if target else None, tool_name, tool.version,
+                     arguments_json, int(tool.effectful), now, now),
+                )
+            trusted_target = None if target is None else {
+                'target_id': target['target_id'],
+                'scope': target['scope'],
+                'exact_identity': target['exact_identity'],
+                'generation': target['generation'],
+            }
+            try:
+                result = tool.invoke(arguments, target=trusted_target)
+                if result.status not in TOOL_STATUSES:
+                    raise ValueError(f'unknown tool status {result.status}')
+            except ConfirmedToolFailure as error:
+                result = ToolResult('known_failure', {'error': str(error)})
+            except Exception as error:
+                self._finish_effect(attempt_id, ToolResult('uncertain', {'error': type(error).__name__}))
+                return self._effect_by_operation(operation_id)
+            self._finish_effect(attempt_id, result)
+            return self._effect_by_operation(operation_id)
+
+    def _finish_effect(self, attempt_id: str, result: ToolResult) -> None:
+        now = time.time()
+        with self._transaction() as connection:
+            connection.execute(
+                'UPDATE effect_attempts SET status=?,updated_at=? WHERE attempt_id=?',
+                (result.status, now, attempt_id),
+            )
+            connection.execute(
+                'INSERT INTO effect_receipts VALUES (?,?,?,?,?,?)',
+                (_id('receipt'), attempt_id, result.status, _json(result.output),
+                 _json(list(result.evidence_refs)), now),
+            )
+
+    def _effect_by_operation(self, operation_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            '''SELECT a.*,r.receipt_id,r.status AS receipt_status,r.output,r.evidence_refs
+               FROM effect_attempts a LEFT JOIN effect_receipts r ON r.attempt_id=a.attempt_id
+               WHERE a.operation_id=?''',
+            (operation_id,),
+        ).fetchone()
+        if not row:
+            return None
+        result = dict(row)
+        result['arguments'] = _decode(row['arguments'])
+        result['output'] = _decode(row['output']) if row['output'] is not None else None
+        result['evidence_refs'] = _decode(row['evidence_refs']) if row['evidence_refs'] is not None else []
+        return result
+
+    @staticmethod
+    def _check_same_effect(
+        existing: Mapping[str, Any],
+        task_id: str,
+        owner_id: str,
+        owner_generation: int,
+        tool: Tool,
+        arguments_json: str,
+        target_id: str | None,
+        target_generation: int | None,
+    ) -> None:
+        if (existing['task_id'] != task_id or existing['owner_id'] != owner_id or
+                existing['owner_generation'] != owner_generation or existing['tool_name'] != tool.name or
+                existing['tool_version'] != tool.version or _json(existing['arguments']) != arguments_json or
+                existing['target_id'] != target_id or existing['target_generation'] != target_generation):
+            raise EffectConflict('operation_id was already used for a different invocation')
+
+    def effect(self, operation_id: str) -> dict[str, Any] | None:
+        return self._effect_by_operation(operation_id)
+
+    def status(self, scope: str) -> dict[str, Any]:
+        responsibilities = [dict(row) for row in self.connection.execute(
+            'SELECT * FROM responsibilities WHERE scope=? ORDER BY responsibility_id', (scope,)
+        ).fetchall()]
+        effects = [dict(row) for row in self.connection.execute(
+            '''SELECT operation_id,task_id,tool_name,status,target_id,created_at
+               FROM effect_attempts WHERE scope=? ORDER BY created_at''', (scope,)
+        ).fetchall()]
+        return {
+            'scope': scope,
+            'mandate_revision': self.mandate_revision(scope),
+            'responsibilities': responsibilities,
+            'tasks': self.tasks(scope),
+            'effects': effects,
+            'pending_holes': self.holes(scope),
+        }
+
+    def context(self, scope: str) -> dict[str, Any]:
+        return {
+            'scope': scope,
+            'mandate_revision': self.mandate_revision(scope),
+            'decisions': self.decisions(scope),
+            'commitments': self.commitments(scope),
+            'pending_events': self.pending_events(scope),
+            'findings': self.findings(scope),
+            'holes': self.holes(scope),
+        }
