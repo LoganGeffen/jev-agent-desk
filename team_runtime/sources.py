@@ -156,7 +156,7 @@ def sources_from_config(config):
         elif item['kind'] == 'native_user' and item.get('local_rollouts'):
             from .session_sources import LocalNativeUserSource
             sources.append(LocalNativeUserSource(item['id'], scope, item))
-        elif item['kind'] in {'gmail', 'drive', 'slack', 'slack_dms', 'native_user'}:
+        elif item['kind'] in {'gmail', 'drive', 'slack', 'slack_dms', 'slack_search', 'native_user'}:
             from .connected_sources import ConnectedSource, NativeApps, NativeUserSource
             if native_client is None:
                 native_client = NativeApps()

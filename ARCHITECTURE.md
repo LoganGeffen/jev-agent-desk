@@ -92,8 +92,12 @@ its state separate from the project monitor and scopes all reads accordingly.
 The personal monitor has a third database and scope. Activation-filtered Gmail and
 Drive snapshots avoid a bulk history import. A workspace-wide Slack DM search
 includes future DM/group-DM conversations without maintaining a channel inventory.
-These sources retain bounded observations, expose result-limit indicators and do
-not use a completeness watermark: their cursors identify snapshot changes only.
+Content collectors can use fixed timestamp windows plus a fresh-head read. Their
+cursors retain pending pagination and completed search-window boundaries; these
+are not full-content completeness watermarks. A two-minute overlap handles nearby
+indexing delays. Slack page limits split windows, preserving original evidence.
+Workspace channel search complements explicit channel and DM sources. Status
+exposes window progress and bounded content limitations.
 
 A nonblocking OS file lock enforces one active `TeamRuntime` per database before
 startup recovery. Uncertain/partial effect reconciliation remains unimplemented.
@@ -106,8 +110,11 @@ bytes, preserve current decision/stale-work labels, and report omitted records.
 Archive reads use scope-fenced rowid keyset pagination and literal word search;
 detail reads return version-checked chunks of the original JSON. Neither read path
 changes authority or removes stored history. Status bounds its historical lists too.
-The scheduler freezes at most eight events per run and records a durable partial
-coverage hole when content or authoritative context is omitted. Only that frozen
+The monitor scheduler freezes up to 32 events and 96 KiB of previews per run
+(default standalone scheduler: eight). It interleaves source-fair recent and oldest
+lanes, using original session timestamps where available. Each preview is capped
+at 48 KiB so a large recent and historical event can both progress. It records a durable
+partial coverage hole when content or authoritative context is omitted. Only that frozen
 batch is consumed, independently per role. Repeated identical findings and holes
 collapse only in the working view; archive records and evidence remain intact.
 

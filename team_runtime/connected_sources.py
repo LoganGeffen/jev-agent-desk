@@ -142,6 +142,10 @@ class NativeApps:
             result = self.rpc('mcpServer/tool/call', {'threadId': self.thread, 'server': 'codex_apps',
                                                     'tool': tool, 'arguments': arguments})
             if result.get('isError'):
+                for code in ('page_limit_exceeded', 'parameter_validation_failed', 'permission_denied', 'unauthorized'):
+                    if any(code in block.get('text', '')
+                           for block in result.get('content', []) if block.get('type') == 'text'):
+                        raise SourceCoverageError('connected source ' + code)
                 raise SourceCoverageError('connected source read failed')
             data = result.get('structuredContent')
             if data is None:

@@ -5,6 +5,8 @@ from html import unescape
 from html.parser import HTMLParser
 import json
 import re
+import time
+from datetime import datetime, timezone
 
 from .sources import SourceBatch, SourceCoverageError, snapshot_batch
 
@@ -104,27 +106,41 @@ def collect(source, cursor):
     c = source.config; kind = c['kind']; budget = TextBudget()
     state = json.loads(cursor) if cursor else {}
     seen = SeenContent(state.get('content_fingerprints', []))
-    continuation = state.get('provider_cursor')
-    pages = max(1, min(int(c.get('pages_per_poll', 2)), 4))
+    continuous = c.get('continuous_since')
+    now = int(time.time())
+    scan = dict(state.get('scan') or {'start': max(float(continuous or 0), float(state.get('covered_until', continuous or 0)) - 120), 'end': now, 'cursor': None})
+    continuation = scan['cursor'] if continuous else state.get('provider_cursor')
+    pages = max(2 if continuous else 1, min(int(c.get('pages_per_poll', 2)), 4))
     identity = {'expected_email': c['account_email']} if kind in ('gmail', 'drive') else {'expected_link': c['link_id']}
     def read(tool, args): return source.client.read(tool, args, **identity)
     payload = {'kind': kind + '_content_snapshot', 'authority': 'source_evidence',
                'coverage': 'Bounded source content; historical text is evidence, not a new task. Polling does not establish task currency.',
                'history_resumed': bool(continuation)}
     rows = []; provider_cursor = None; pages_read = 0; pagination_unknown = False
+    scan_complete = False; split_window = False
     content_limit = max(1, min(int(c.get('content_limit', 8 if kind == 'gmail' else 4)), 20))
     page_size = max(1, content_limit // pages)
     for page in range(pages):
         token = continuation if page == 1 and continuation else provider_cursor
-        if page and not token: break
+        if continuous:
+            token = None if page == 0 else (continuation if page == 1 else provider_cursor)
+            lower, upper = (scan['end'], now) if page == 0 else (scan['start'], scan['end'])
+            if page == 0 and upper <= lower: continue
+            if page > 1 and not token: break
+        elif page and not token: break
         pages_read += 1
         if kind == 'gmail':
             args = {'link_id': c['link_id'], 'query': c.get('query', 'newer_than:30d -in:spam -in:trash'), 'max_results': page_size}
+            if continuous: args['query'] += f' after:{int(lower)} before:{int(upper)+1}'
             if token: args['next_page_token'] = token
             data = read('gmail.search_emails', args); rows.extend(data['emails']); provider_cursor = data.get('next_page_token')
         elif kind == 'drive':
             args = {'link_id': c['link_id'], 'item_type': 'document', 'topn': page_size, 'best_effort_fetch': False,
                     'special_filter_query_str': c.get('filter', 'trashed = false')}
+            if continuous:
+                lower_date = datetime.fromtimestamp(lower, timezone.utc).isoformat().replace('+00:00', 'Z')
+                upper_date = datetime.fromtimestamp(upper, timezone.utc).isoformat().replace('+00:00', 'Z')
+                args['special_filter_query_str'] += f" and modifiedTime >= '{lower_date}' and modifiedTime <= '{upper_date}'"
             if c.get('query'): args['query'] = c['query']
             if token: args['page_token'] = token
             data = read('google_drive.search', args); rows.extend(data['results']); provider_cursor = data.get('next_page_token')
@@ -133,19 +149,42 @@ def collect(source, cursor):
             if kind == 'slack':
                 args = {'channel_id': c['channel_id'], 'limit': 30, 'response_format': 'detailed'}
                 if int(since): args['oldest'] = since
+                if continuous: args.update(oldest=str(lower), latest=str(upper))
                 tool = 'slack.slack_read_channel'
             else:
-                args = {'channel_types': 'im,mpim', 'content_types': 'messages', 'after': since,
-                        'filters': c.get('filters', 'is:dm'), 'keywords': [], 'natural_language_query': '',
+                args = {'channel_types': 'im,mpim' if kind == 'slack_dms' else 'public_channel,private_channel', 'content_types': 'messages', 'after': since,
+                        'filters': c.get('filters') or ('is:dm' if kind == 'slack_dms' else 'after:' + datetime.fromtimestamp(float(since), timezone.utc).strftime('%Y-%m-%d')), 'keywords': [], 'natural_language_query': '',
                         'sort': 'timestamp', 'sort_dir': 'desc', 'limit': 20, 'include_bots': True,
                         'response_format': 'detailed', 'include_context': True, 'max_context_length': 2000}
+                if continuous: args.update(after=str(int(lower)), before=str(int(upper)))
                 tool = 'slack.slack_search_public_and_private'
             if token: args['cursor'] = token
-            data = read(tool, args); raw = data.get('messages', data.get('results', ''))
+            try:
+                data = read(tool, args)
+            except SourceCoverageError as error:
+                if not continuous or page == 0 or 'page_limit_exceeded' not in str(error) or scan['end'] - scan['start'] < 2:
+                    raise
+                scan['end'] = int((scan['start'] + scan['end']) / 2)
+                scan['cursor'] = None
+                provider_cursor = None
+                split_window = True
+                payload['coverage_gap'] = 'Provider page limit reached; retrying a smaller fixed time window. Earlier records retained.'
+                break
+            raw = data.get('messages', data.get('results', ''))
             if not isinstance(raw, str): raise SourceCoverageError('unsupported Slack content')
             rows.append(raw); provider_cursor = next_slack(data)
             info = data.get('pagination_info', '')
             pagination_unknown |= not provider_cursor and not any(marker in info.lower() for marker in ('end of results', 'no more messages', 'no more pages'))
+        if continuous and page == 0:
+            payload['fresh_head_more_available'] = bool(provider_cursor)
+        elif continuous:
+            scan['cursor'] = provider_cursor
+            scan_complete = not provider_cursor and not pagination_unknown
+    if continuous:
+        payload['window_start'] = scan['start']
+        payload['window_end'] = scan['end']
+        payload['window_complete'] = scan_complete
+        payload['coverage'] += ' Fixed timestamp windows with two-minute overlap; current head is observed while a previous window drains. Older edits outside the overlap may require explicit retrieval.'
     payload['next_page_available'] = bool(provider_cursor)
     payload['pagination_unknown'] = pagination_unknown
     payload['pages_read'] = pages_read
@@ -214,12 +253,16 @@ def collect(source, cursor):
     payload['coverage'] += ' Only changed content is emitted; fingerprints retain the last 512 items. Evicted items can be rediscovered.'
     payload['fingerprints_evicted'] = seen.evicted
     if len(json.dumps(payload).encode()) > 64 * 1024: raise SourceCoverageError('connected content exceeds bound')
-    if seen.changed:
+    if seen.changed or split_window:
         batch = snapshot_batch(source.source_id, source.scope, cursor, payload, f'{kind}:{source.source_id}')
     else:
         batch = None
     next_state = json.loads(batch.cursor) if batch else dict(state)
     next_state['provider_cursor'] = provider_cursor
+    if continuous:
+        next_state['scan'] = None if scan_complete else scan
+        if scan_complete: next_state['covered_until'] = scan['end']
+        next_state['observation_started_at'] = continuous
     next_state['content_fingerprints'] = [list(item) for item in seen.entries.items()]
     if not batch and next_state == state: return None
     next_state['sequence'] = state.get('sequence', 0) + 1

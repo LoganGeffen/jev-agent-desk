@@ -212,23 +212,33 @@ Connected-source examples (use account/link IDs verified from the native tool ca
 {"kind":"native_user","id":"user-messages","thread_id":"exact-native-thread-id","project":"/absolute/project/path"}
 ```
 
-Mail polls retain metadata for up to 20 query-matching messages. Drive polls retain
-metadata for up to 20 files; an optional `started_at` Unix timestamp selects files
-modified since activation instead of preexisting recent files. Each Slack channel
-source retains up to 10 recent messages. `slack_dms` searches all accessible DMs and
-group DMs since its required `started_at`, including bots and future conversations,
-and retains the latest 20 search matches. Slack text is limited to 12000 characters
-with explicit truncation flags. Search does not expand threads or paginate.
+Without `include_content`, connectors retain bounded metadata snapshots. With
+`include_content: true`, Gmail hydrates message bodies, Drive fetches document text,
+and Slack retains message text plus bounded thread context. Attachments and full
+thread histories are outside this collector. Truncation and pagination limits stay
+in source evidence; a successful poll is not a completeness certificate.
 
-Personal mail uses a fixed `after:<activation-seconds>` query, excluding spam, trash
-and drafts. Personal Drive uses the same activation boundary. There is no bulk
-historical import. Observed snapshots remain in SQLite across restarts, so memory
-accumulates over time. This is bounded awareness, not an exhaustive archive:
-bursts between polls, search indexing delays and result limits can leave gaps.
-Mail/file bodies and attachments are not collected. Result-limit indicators remain
-in source evidence; a successful poll does not certify complete coverage. Native API and
-connector schemas are experimental; identity/schema failures remain visible in
-source status without advancing that source's cursor.
+Set `continuous_since` to a Unix timestamp to accumulate new content without
+repeatedly scanning an entire archive. A fixed time window drains across polls,
+while a separate first-page read observes newer arrivals. Completed windows advance
+with a two-minute overlap for indexing delays. Slack page-limit errors split the
+pending window instead of repeatedly retrying a dead cursor. Older edits and late
+indexing outside that overlap need explicit retrieval. Original accepted evidence
+and pending analyst work remain in SQLite. Status separates window progress,
+source health and per-role pending work.
+
+`slack_dms` searches accessible DMs and group DMs; `slack_search` searches accessible
+public/private workspace channels, including newly created conversations. Account
+and workspace identity are checked on every connector call. `local_sessions` with
+`current_tail: true` reads recent conversation records alongside its retained
+historical file cursor, so old logs do not block current session awareness.
+
+The installed monitors use a recent activation window for both work and personal
+accounts, rather than bulk history import. Source coverage is bounded by connected
+account access, query filters, content limits and search indexing. Sources cannot
+poll while the host is asleep. Identity/schema failures remain visible without
+advancing the source cursor. The conversation hook labels historical seed material
+and briefs from older mandates, retaining a link to their full records and gaps.
 
 The installed work service is `jev-work-monitor.service`, with a separate database
 and `work` scope. Its `work_awareness` MCP entry exposes the same read tools.

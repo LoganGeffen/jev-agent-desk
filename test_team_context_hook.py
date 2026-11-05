@@ -64,7 +64,7 @@ class ContextHookTests(unittest.TestCase):
 
     def test_slow_unix_reads_use_short_timeouts_and_scopes_fetch_in_parallel(self):
         def read(path,scope,tool,**kwargs):
-            self.assertEqual(kwargs['timeout'],.08)
+            self.assertLessEqual(kwargs['timeout'],.5)
             time.sleep(.04)
             return {'scope':scope,'mandate_revision':0} if tool=='team_context' else {'scope':scope,'sources':[]}
         started=time.monotonic()

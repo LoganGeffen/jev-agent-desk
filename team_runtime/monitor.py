@@ -12,6 +12,7 @@ from typing import Any, Iterable
 from .models import Provider
 from .runtime import TeamRuntime
 from .scheduler import TeamScheduler
+from .sources import SourceCoverageError
 from . import memory
 
 MAX_REQUEST_BYTES = 1024 * 1024
@@ -162,7 +163,7 @@ class TeamMonitor:
             if source.source_id in source_ids:
                 raise ValueError(f'duplicate source_id {source.source_id!r}')
             source_ids.add(source.source_id)
-        self.scheduler = TeamScheduler(runtime, provider, max_workers=max_workers)
+        self.scheduler = TeamScheduler(runtime, provider, max_workers=max_workers, event_limit=32)
         self.socket = ReadSocket(runtime, socket_path, scope)
 
     def stop(self) -> None:
@@ -209,7 +210,8 @@ class TeamMonitor:
                     )
             except Exception as error:
                 self.runtime.record_source_poll(
-                    self.scope, source.source_id, error=type(error).__name__
+                    self.scope, source.source_id, error=(str(error) if isinstance(error, SourceCoverageError)
+                                                        else type(error).__name__)
                 )
             else:
                 self.runtime.record_source_poll(

@@ -37,8 +37,8 @@ def encode(value):
 
 def scope_context(scope, path):
     try:
-        context = request(path, scope, 'team_context', timeout=.08)
-        status = request(path, scope, 'team_status', timeout=.08)
+        context = request(path, scope, 'team_context', timeout=.5)
+        status = request(path, scope, 'team_status', timeout=.5)
         if context['scope'] != scope or status['scope'] != scope:
             raise ValueError('scope mismatch')
         return {'scope': scope, 'availability': 'available', 'mandate_revision': context['mandate_revision'],
@@ -129,8 +129,15 @@ def build(profile, payload, integration, *, fetch=snapshot):
             for kind in kinds:
                 document = documents.get(kind, {})
                 entry = {'scope': scope, 'kind': kind, 'updated_at': document.get('updated_at'),
+                         'mandate_revision': document.get('mandate_revision'),
+                         'gaps_count': len(document.get('gaps', [])),
                          'full_record': str(Path(profile['working_memory']) / (scope + '-' + kind + '.json')),
                          'facts': [], 'omitted': len(document.get('facts', []))}
+                current = next((s for s in scopes if s['scope'] == scope), {})
+                entry['freshness'] = ('historical_seed' if kind == 'seed' else
+                    'unknown' if current.get('availability') != 'available' else
+                    'older_mandate' if document.get('mandate_revision') != current.get('mandate_revision') else
+                    'current_mandate; evidence dates still require checking')
                 for index, original in enumerate(document.get('facts', [])):
                     fact = {'text': original.get('summary', original['text']), 'record_index': index}
                     if scope_used + len(encode(fact)) > scope_budget:

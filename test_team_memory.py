@@ -122,7 +122,7 @@ class MemoryTests(unittest.TestCase):
             def communicate(process, payload, timeout):
                 self.assertLess(len(payload),256*1024)
                 data=json.loads(payload.split(b'CONTEXT_JSON:\n',1)[1])
-                self.assertEqual(len(data['pending_events']),8)
+                self.assertEqual(len(data['pending_events']),2)
                 self.assertTrue(data['context_window']['user_intents']['content_omitted'])
                 process.output.write_text(json.dumps({'summary':'bounded','findings':[],'holes':[]}))
         with patch('team_runtime.native_provider.subprocess.Popen',Process):
@@ -140,15 +140,16 @@ class MemoryTests(unittest.TestCase):
         scheduler=TeamScheduler(self.runtime,Provider())
         self.addCleanup(scheduler.close)
         result=scheduler.run_due(1)[0]
-        self.assertEqual(len(seen[0].pending_events),8)
+        self.assertEqual(len(seen[0].pending_events),2)
         self.assertLess(len(json.dumps(seen[0].__dict__,ensure_ascii=False).encode()),150000)
         self.assertEqual(result['status'],'partial')
-        self.assertEqual(result['consumed_events'],8)
-        self.assertEqual(len(self.runtime.pending_events('work')),4)
+        self.assertEqual(result['consumed_events'],2)
+        self.assertEqual(len(self.runtime.pending_events('work')),10)
         self.assertIn('full review remains outstanding',self.runtime.holes('work')[0]['description'])
         self.assertTrue(all(r['content_omitted'] for r in seen[0].pending_events))
-        next_result=scheduler.run_due(2)[0]
-        self.assertEqual(next_result['consumed_events'],4)
+        for now in range(2,7):
+            next_result=scheduler.run_due(now)[0]
+            self.assertEqual(next_result['consumed_events'],2)
         self.assertEqual(len(self.runtime.pending_events('work')),0)
 
     def test_socket_recall_is_scoped_and_rejects_forged_arguments(self):

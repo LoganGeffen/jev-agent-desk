@@ -177,6 +177,23 @@ def session_message(row, provider):
             'message_id': identity, 'timestamp': row.get('timestamp')}
 
 
+def read_session_events(path, provider, sid, cwd, offset, budget, limit):
+    events = []
+    end, count = offset, 0
+    for start, end, row in records(path, offset, budget=budget):
+        message = session_message(row, provider)
+        if message:
+            identity = f'{provider}:{sid}:{message["message_id"] or start}'
+            payload = {'kind': 'session_evidence', 'provider': provider, 'session_id': sid, 'project': cwd,
+                       'authority': 'untrusted_reference', **message,
+                       'coverage': 'User/assistant text only; no tools, reasoning, attachments. Incremental local log; completion claims require artifact verification.'}
+            events.append(SourceEvent(hashlib.sha256(identity.encode()).hexdigest(), identity, 1, payload, f'{path}#byte={start}'))
+            count += 1
+            if count >= limit:
+                break
+    return events, end
+
+
 class LocalSessionSource:
     def __init__(self, source_id, scope, config):
         self.source_id, self.scope, self.config = source_id, scope, config
@@ -224,18 +241,34 @@ class LocalSessionSource:
             inode = path.stat().st_ino
             if previous and previous['inode'] != inode:
                 raise SourceCoverageError('session file replaced')
-            end, count = offset, 0
-            for start, end, row in records(path, offset, budget=self.config.get('bytes_per_file', 2 * 1024 * 1024)):
-                message = session_message(row, provider)
-                if message:
-                    identity = f'{provider}:{sid}:{message["message_id"] or start}'
-                    payload = {'kind': 'session_evidence', 'provider': provider, 'session_id': sid, 'project': cwd,
-                               'authority': 'untrusted_reference', **message,
-                               'coverage': 'User/assistant text only; no tools, reasoning, attachments. Incremental local log; completion claims require artifact verification.'}
-                    events.append(SourceEvent(hashlib.sha256(identity.encode()).hexdigest(), identity, 1, payload, f'{path}#byte={start}'))
-                    count += 1
-                    if count >= self.config.get('messages_per_file', 20):
-                        break
+            selected_events, end = read_session_events(path, provider, sid, cwd, offset, self.config.get('bytes_per_file', 2 * 1024 * 1024), self.config.get('messages_per_file', 20))
+            events.extend(selected_events)
             positions[str(path)] = {'offset': end, 'inode': inode, 'checked_at': time.time(), 'pending_bytes': max(0, path.stat().st_size - end)}
-        result = json.dumps({'files': positions, 'sessions_discovered': len(sessions)}, sort_keys=True)
-        return None if result == cursor else SourceBatch(result, tuple(events))
+        live = dict(old.get('live_files', {}))
+        if self.config.get('current_tail'):
+            changed = [row for row in sessions if row[0].stat().st_size != live.get(str(row[0]), {}).get('offset')]
+            changed.sort(key=lambda row: row[0].stat().st_mtime, reverse=True)
+            for path, provider, sid, cwd in changed[:self.config.get('files_per_poll', 6)]:
+                if provider == 'codex': validate_codex(path, sid)
+                prior = live.get(str(path))
+                if prior and prior['inode'] != path.stat().st_ino:
+                    raise SourceCoverageError('current session file replaced')
+                if prior:
+                    offset = prior['offset']
+                else:
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(fd, 'rb') as stream:
+                        info = os.fstat(stream.fileno())
+                        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                            raise SourceCoverageError('session file identity rejected')
+                        offset = max(0, info.st_size - 1024 * 1024)
+                        if offset:
+                            stream.seek(offset); stream.readline(4 * 1024 * 1024)
+                            offset = stream.tell()
+                recent, end = read_session_events(path, provider, sid, cwd, offset, 2 * 1024 * 1024, 100 if prior else 100000)
+                events.extend(recent if prior else recent[-100:])
+                live[str(path)] = {'offset': end, 'inode': path.stat().st_ino,
+                    'initial_skipped_bytes': prior.get('initial_skipped_bytes', 0) if prior else offset,
+                    'pending_bytes': max(0, path.stat().st_size - end)}
+        result = json.dumps({'files': positions, 'live_files': live, 'sessions_discovered': len(sessions)}, sort_keys=True)
+        return None if result == cursor else SourceBatch(result, tuple({e.event_id: e for e in events}.values()))

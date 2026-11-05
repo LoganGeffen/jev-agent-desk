@@ -760,7 +760,7 @@ class TeamRuntime:
         event_limit: int = 8,
     ) -> list[dict[str, Any]]:
         now = time.time() if now is None else now
-        event_limit = min(event_limit, 8)
+        event_limit = max(1, min(event_limit, 64))
         scheduled: list[str] = []
         with self._transaction() as connection:
             due = connection.execute(
@@ -775,16 +775,35 @@ class TeamRuntime:
                 (now, limit),
             ).fetchall()
             for responsibility in due:
-                events = connection.execute(
-                    '''SELECT e.event_id FROM source_events e
-                       WHERE e.scope=? AND e.disposition='pending'
-                         AND NOT EXISTS (
-                           SELECT 1 FROM role_event_consumption c
-                           WHERE c.responsibility_id=? AND c.event_id=e.event_id
-                         )
-                       ORDER BY e.accepted_at,e.event_id LIMIT ?''',
-                    (responsibility['scope'], responsibility['responsibility_id'], event_limit),
-                ).fetchall()
+                lanes = []
+                for direction in ('DESC', 'ASC'):
+                    lanes.append(connection.execute(
+                        f'''WITH pending AS (
+                            SELECT e.*, coalesce(cast(strftime('%s',json_extract(e.payload,'$.timestamp')) AS REAL),
+                                                e.accepted_at) AS evidence_time
+                            FROM source_events e WHERE e.scope=? AND e.disposition='pending'
+                            AND NOT EXISTS (SELECT 1 FROM role_event_consumption c
+                              WHERE c.responsibility_id=? AND c.event_id=e.event_id)
+                        ), ranked AS (
+                            SELECT *, row_number() OVER (PARTITION BY source_id
+                              ORDER BY evidence_time {direction},accepted_at {direction},event_id) AS rank
+                            FROM pending
+                        ) SELECT event_id,length(cast(payload AS BLOB))+512 AS bytes FROM ranked
+                          ORDER BY rank, CASE WHEN json_extract(payload,'$.kind')='native_user_text'
+                                             THEN 0 ELSE 1 END, evidence_time {direction},event_id LIMIT ?''',
+                        (responsibility['scope'], responsibility['responsibility_id'], event_limit),
+                    ).fetchall())
+                events, selected, used = [], set(), 0
+                for pair in zip(*lanes):
+                    for event in pair:
+                        cost = min(event['bytes'], 48 * 1024)
+                        if event['event_id'] in selected or used + cost > 96 * 1024:
+                            continue
+                        events.append(event); selected.add(event['event_id']); used += cost
+                        if len(events) == event_limit:
+                            break
+                    if len(events) == event_limit:
+                        break
                 next_run_at = now + responsibility['interval_seconds']
                 if require_events and not events:
                     connection.execute(
@@ -844,7 +863,7 @@ class TeamRuntime:
             else:
                 pending_events = self.memory_page(task['scope'], 'pending_events', current_only=True)['records']
             working = memory.working_context(self.connection, task['scope'])
-            event_budget = min(64 * 1024, 128 * 1024 // max(1, len(pending_events)))
+            event_budget = 48 * 1024
             pending_events = [memory.preview(event, budget=event_budget) for event in pending_events]
             working['context_window']['pending_events'] = {
                 'included': len(pending_events),
@@ -1193,9 +1212,26 @@ class TeamRuntime:
             task_page = self.memory_page(scope, 'tasks')
             effect_page = self.memory_page(scope, 'effects')
             hole_page = self.memory_page(scope, 'holes', current_only=True)
-            sources = [memory.preview(dict(row)) for row in self.connection.execute(
+            sources = []
+            for row in self.connection.execute(
                 '''SELECT s.*,c.cursor FROM source_monitor_status s LEFT JOIN source_cursors c
-                   ON c.scope=s.scope AND c.source_id=s.source_id WHERE s.scope=? ORDER BY s.source_id LIMIT 32''', (scope,))]
+                   ON c.scope=s.scope AND c.source_id=s.source_id WHERE s.scope=? ORDER BY s.source_id LIMIT 32''', (scope,)):
+                item = dict(row)
+                raw = item.pop('cursor')
+                try:
+                    state = json.loads(raw) if raw else {}
+                except (ValueError, TypeError):
+                    state = {}
+                if not isinstance(state, dict): state = {}
+                item['cursor_retained'] = raw is not None
+                item['coverage'] = {key: state[key] for key in ('observation_started_at', 'covered_until', 'sessions_discovered') if key in state}
+                scan = state.get('scan')
+                if scan:
+                    item['coverage']['pending_window'] = {key: scan[key] for key in ('start', 'end')}
+                for key, label in (('files', 'historical'), ('live_files', 'current')):
+                    if isinstance(state.get(key), dict):
+                        item['coverage'][label + '_pending_bytes'] = sum(v.get('pending_bytes', 0) for v in state[key].values() if isinstance(v, dict))
+                sources.append(memory.preview(item))
             source_total = self.connection.execute('SELECT count(*) FROM source_monitor_status WHERE scope=?', (scope,)).fetchone()[0]
             responsibility_total = self.connection.execute('SELECT count(*) FROM responsibilities WHERE scope=?', (scope,)).fetchone()[0]
             return {

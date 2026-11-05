@@ -71,3 +71,17 @@ class WorkingMemoryTests(unittest.TestCase):
             self.assertIn(str(Path(folder) / 'work-seed.json'), text)
             self.assertNotIn('irrelevant new notification', text)
             self.assertLess(receipt['bytes'], 12000)
+
+    def test_hook_marks_stale_brief_and_retains_gap_count(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / 'work-brief.json').write_text(json.dumps({
+                'scope': 'work', 'mandate_revision': 2, 'facts': [{'text': 'Older claim', 'evidence_refs': ['source:old']}],
+                'gaps': [{'text': 'Missing current confirmation'}]}))
+            profile = {'project': folder, 'working_memory': folder, 'memory_sockets': {'work': '/none'}}
+            payload = {'cwd': folder, 'session_id': '00000000-0000-4000-8000-000000000001', 'hook_event_name': 'UserPromptSubmit'}
+            with patch('team_runtime.context_hook.visual_context', return_value=''):
+                output, _ = build(profile, payload, {}, fetch=lambda _: [
+                    {'scope': 'work', 'availability': 'available', 'mandate_revision': 3}])
+            text = output['hookSpecificOutput']['additionalContext']
+            self.assertIn('"freshness":"older_mandate"', text)
+            self.assertIn('"gaps_count":1', text)

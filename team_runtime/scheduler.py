@@ -9,12 +9,13 @@ from .runtime import TeamRuntime
 
 
 class TeamScheduler:
-    def __init__(self, runtime: TeamRuntime, provider: Provider, max_workers: int = 2):
+    def __init__(self, runtime: TeamRuntime, provider: Provider, max_workers: int = 2, event_limit: int = 8):
         if max_workers < 1:
             raise ValueError('max_workers must be positive')
         self.runtime = runtime
         self.provider = provider
         self.max_workers = max_workers
+        self.event_limit = event_limit
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='team-role')
         self._futures: dict[Future, dict[str, Any]] = {}
 
@@ -24,7 +25,7 @@ class TeamScheduler:
         *,
         require_events: bool = False,
     ) -> list[Future]:
-        tasks = self.runtime.schedule_due(now, require_events=require_events)
+        tasks = self.runtime.schedule_due(now, require_events=require_events, event_limit=self.event_limit)
         submitted = []
         for task in tasks:
             context = self.runtime.role_context(task['task_id'])
