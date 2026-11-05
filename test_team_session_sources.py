@@ -89,6 +89,21 @@ class SessionSourcesTests(unittest.TestCase):
         self.assertEqual(source.poll(second.cursor).events,())
         self.assertFalse(hasattr(source,'principal'))
 
+    def test_claude_metadata_prefix_and_exact_project_scope(self):
+        db=self.root/'state.sqlite'
+        with sqlite3.connect(db) as c:
+            c.execute('CREATE TABLE threads(id,rollout_path,cwd,updated_at,agent_path)')
+        folder=self.root/'claude/projects/home';folder.mkdir(parents=True)
+        rows=[{'type':'queue-operation'}, {'type':'user','sessionId':THREAD,'cwd':'/home/logan','uuid':'1',
+            'message':{'content':'current task'}}]
+        self.write(folder/'session.jsonl',rows)
+        self.write(folder/'other.jsonl',[{**rows[1],'sessionId':OTHER,'cwd':'/home/logan/personal'}])
+        source=LocalSessionSource('sessions','work',{'codex_database':str(db),'claude_projects':str(folder.parent),
+            'exact_projects':['/home/logan']})
+        result=source.poll(None)
+        self.assertEqual(len(result.events),1)
+        self.assertEqual(result.events[0].payload['session_id'],THREAD)
+
     def test_file_truncation_is_reported(self):
         self.write(self.path,[meta()])
         with self.assertRaises(SourceCoverageError):list(records(self.path,99999))

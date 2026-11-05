@@ -186,12 +186,15 @@ class LocalSessionSource:
         positions = dict(old['files'])
         sessions = []
         roots = [Path(p).resolve() for p in self.config.get('projects', [])]
+        exact = {Path(p).resolve() for p in self.config.get('exact_projects', [])}
+        def included(cwd):
+            return not (roots or exact) or cwd in exact or any(cwd == p or cwd.is_relative_to(p) for p in roots)
         excluded = set(self.config.get('exclude_threads', []))
         codex_root = Path(self.config.get('codex_sessions', Path.home() / '.codex/sessions')).resolve()
         for thread in codex_threads(self.config):
             path = Path(thread['rollout_path']).resolve()
             cwd = Path(thread['cwd']).resolve()
-            if thread['id'] in excluded or not path.is_relative_to(codex_root) or (roots and not any(cwd == p or cwd.is_relative_to(p) for p in roots)):
+            if thread['id'] in excluded or not path.is_relative_to(codex_root) or not included(cwd):
                 continue
             sessions.append((path, 'codex', thread['id'], str(cwd)))
         claude_root = Path(self.config.get('claude_projects', Path.home() / '.claude/projects')).resolve()
@@ -199,11 +202,16 @@ class LocalSessionSource:
         for path in claude_root.glob('*/*.jsonl'):
             if path.stat().st_mtime < since:
                 continue
-            first = next(records(path), None)
-            meta = first[2] if first else {}
+            meta = {}
+            for index, (_, _, row) in enumerate(records(path, budget=1024 * 1024)):
+                if row.get('cwd') and row.get('sessionId'):
+                    meta = row
+                    break
+                if index >= 49:
+                    break
             cwd = Path(meta.get('cwd', '/')).resolve()
             sid = meta.get('sessionId', path.stem)
-            if sid in excluded or (roots and not any(cwd == p or cwd.is_relative_to(p) for p in roots)):
+            if sid in excluded or not included(cwd):
                 continue
             sessions.append((path, 'claude', sid, str(cwd)))
         sessions.sort(key=lambda s: (positions.get(str(s[0]), {}).get('checked_at', 0), -s[0].stat().st_mtime))
