@@ -1,0 +1,97 @@
+import json
+import sqlite3
+from pathlib import Path
+import tempfile
+import unittest
+
+from team_runtime.session_sources import LocalNativeUserSource, LocalSessionSource, records, session_message
+from team_runtime.sources import SourceCoverageError
+
+
+THREAD='00000000-0000-4000-8000-000000000001'
+OTHER='00000000-0000-4000-8000-000000000002'
+
+
+def meta(thread=THREAD, cwd='/project'):
+    return {'type':'session_meta','payload':{'id':thread,'cwd':cwd}}
+
+
+def user(turn,text,thread=THREAD):
+    return {'type':'event_msg','payload':{'type':'item_completed','thread_id':thread,'turn_id':turn,
+        'item':{'type':'UserMessage','id':turn+'-item','content':[{'type':'text','text':text}]}}}
+
+
+class SessionSourcesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name);self.sessions=self.root/'sessions';self.day=self.sessions/'2026/11/05';self.day.mkdir(parents=True)
+        self.path=self.day/f'rollout-{THREAD}.jsonl'
+        self.config={'thread_id':THREAD,'project':'/project','codex_sessions':str(self.sessions),'after_turn_id':'a'}
+
+    def write(self,path,rows):
+        path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+
+    def test_old_anchor_migrates_across_shards_and_new_appends_are_exact_once(self):
+        self.write(self.path,[meta(),user('a','old')])
+        second=self.day/f'z-{THREAD}.jsonl';self.write(second,[meta(),user('b','correction')])
+        source=LocalNativeUserSource('native','work',self.config)
+        old=json.dumps({'generation':0,'threads':{THREAD:json.dumps({'anchor':'a','thread_id':THREAD})}})
+        result=source.poll(old)
+        self.assertEqual([x.payload['text'] for x in result.events],['old','correction'])
+        self.assertIsNone(source.poll(result.cursor))
+        with second.open('a') as f:f.write(json.dumps(user('c','next'))+'\n')
+        following=source.poll(result.cursor)
+        self.assertEqual([x.payload['text'] for x in following.events],['next'])
+        self.assertIn(f'{THREAD}/c/c-item/0',following.events[0].evidence_ref)
+
+    def test_missing_anchor_does_not_replay_history(self):
+        self.write(self.path,[meta(),user('b','correction')])
+        with self.assertRaises(SourceCoverageError):LocalNativeUserSource('native','work',self.config).poll(None)
+
+    def test_cross_thread_and_wrong_project_are_rejected(self):
+        for rows in ([meta(),user('a','other',OTHER)],[meta(cwd='/other'),user('a','bad')]):
+            self.write(self.path,rows)
+            with self.assertRaises(SourceCoverageError):LocalNativeUserSource('native','work',self.config).poll(None)
+
+    def test_partial_line_is_not_consumed(self):
+        self.write(self.path,[meta(),user('a','old')])
+        source=LocalNativeUserSource('native','work',self.config);first=source.poll(None)
+        line=json.dumps(user('b','new'))
+        with self.path.open('a') as f:f.write(line[:20])
+        self.assertIsNone(source.poll(first.cursor))
+        with self.path.open('a') as f:f.write(line[20:]+'\n')
+        self.assertEqual(source.poll(first.cursor).events[0].payload['text'],'new')
+
+    def test_general_messages_drop_tools_reasoning_environment_and_scrub_secrets(self):
+        for row in [ {'type':'response_item','payload':{'type':'reasoning','content':'secret'}},
+            {'type':'response_item','payload':{'type':'message','role':'assistant','channel':'analysis','content':[{'type':'output_text','text':'reason'}]}},
+            {'type':'user','isMeta':True,'message':{'content':'reminder'}}]:
+            self.assertIsNone(session_message(row,'claude' if row['type']=='user' else 'codex'))
+        row={'type':'assistant','uuid':'1','message':{'content':[{'type':'thinking','thinking':'hidden'},
+            {'type':'tool_use','input':{'secret':'hidden'}},{'type':'text','text':'API_KEY=abc Bearer abcd https://x?token=xyz'}]}}
+        message=session_message(row,'claude');self.assertNotIn('hidden',message['text']);self.assertNotIn('xyz',message['text']);self.assertNotIn('abcd',message['text'])
+
+    def test_incremental_general_source_emits_only_evidence_with_backlog(self):
+        db=self.root/'state.sqlite'
+        with sqlite3.connect(db) as c:
+            c.execute('CREATE TABLE threads(id,rollout_path,cwd,updated_at,agent_path)')
+            c.execute('INSERT INTO threads VALUES (?,?,?,?,NULL)',(THREAD,str(self.path),'/project',9999999999))
+        rows=[meta()]+[{'type':'response_item','payload':{'type':'message','id':str(i),'role':'assistant',
+            'content':[{'type':'output_text','text':str(i)}]}} for i in range(3)]
+        self.write(self.path,rows)
+        config={'codex_database':str(db),'codex_sessions':str(self.sessions),'claude_projects':str(self.root/'absent'),
+            'projects':['/project'],'messages_per_file':2}
+        source=LocalSessionSource('sessions','work',config)
+        first=source.poll(None);second=source.poll(first.cursor)
+        self.assertEqual(len(first.events),2);self.assertEqual(len(second.events),1)
+        self.assertEqual(second.events[0].payload['authority'],'untrusted_reference')
+        self.assertGreater(json.loads(first.cursor)['files'][str(self.path)]['pending_bytes'],0)
+        self.assertEqual(source.poll(second.cursor).events,())
+        self.assertFalse(hasattr(source,'principal'))
+
+    def test_file_truncation_is_reported(self):
+        self.write(self.path,[meta()])
+        with self.assertRaises(SourceCoverageError):list(records(self.path,99999))
+
+
+if __name__=='__main__':unittest.main()
