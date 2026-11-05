@@ -17,7 +17,7 @@ from .models import SourceEvent, UserPrincipal
 from .sources import SourceBatch, SourceCoverageError, snapshot_batch, read_metadata
 
 
-READ_TOOLS = {'gmail.get_profile', 'gmail.search_emails', 'google_drive.recent_documents', 'slack.slack_read_channel', 'slack.slack_search_public_and_private', 'google_drive.search'}
+READ_TOOLS = {'gmail.get_profile', 'gmail.search_emails', 'google_drive.recent_documents', 'slack.slack_read_channel', 'slack.slack_search_public_and_private', 'google_drive.search', 'google_drive.fetch', 'gmail.batch_read_email_threads', 'slack.slack_read_thread'}
 
 
 class NativeApps:
@@ -165,6 +165,9 @@ class ConnectedSource:
         self.client.close()
 
     def poll(self, cursor):
+        if self.config.get('include_content'):
+            from .connected_content import collect
+            return collect(self, cursor)
         config = self.config
         kind = config['kind']
         if kind == 'gmail':

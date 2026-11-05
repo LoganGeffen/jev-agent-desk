@@ -1,0 +1,86 @@
+import json
+import unittest
+
+from team_runtime.connected_sources import ConnectedSource
+from team_runtime.connected_content import body_text, redact, TextBudget, next_slack
+
+
+class Client:
+    def __init__(self, handler): self.handler = handler; self.calls = []
+    def read(self, tool, args, **identity):
+        self.calls.append((tool, args, identity))
+        return self.handler(tool, args)
+
+
+def source(kind, client, **extra):
+    return ConnectedSource('source', 'work', {'kind': kind, 'include_content': True,
+        'link_id': 'account', 'account_email': 'user@example.test', **extra}, client)
+
+
+class ContentTests(unittest.TestCase):
+    def test_gmail_pages_continue_and_bodies_are_evidence(self):
+        def handler(tool, args):
+            if tool == 'gmail.search_emails':
+                token = args.get('next_page_token', 'head')
+                return {'emails': [{'id': token, 'thread_id': token}], 'next_page_token': {'head':'p2','p2':'p3','p3':None}[token]}
+            return {'responses': [{'id': i, 'messages': [{'id': i, 'payload': {'mime_type':'text/plain', 'body':{'content':'Owner Logan; ML integration.'}}}]} for i in args['thread_ids']]}
+        client = Client(handler); s = source('gmail', client)
+        first = s.poll(None); second = s.poll(first.cursor)
+        self.assertEqual(json.loads(first.cursor)['provider_cursor'], 'p3')
+        self.assertEqual([c[1].get('next_page_token') for c in client.calls if c[0]=='gmail.search_emails'], [None,'p2',None,'p3'])
+        self.assertIn('Owner Logan', repr(first.events))
+        self.assertEqual(first.events[0].payload['authority'], 'source_evidence')
+        self.assertTrue(all(c[2] == {'expected_email':'user@example.test'} for c in client.calls))
+
+    def test_drive_fetches_each_page_including_historical_page(self):
+        def handler(tool, args):
+            if tool == 'google_drive.search':
+                token = args.get('page_token','head')
+                return {'results':[{'id':token,'url':'https://docs.google.com/document/d/'+token,'title':token}], 'next_page_token':'older' if token=='head' else None}
+            return {'content':'Current owner and explicit completion state.'}
+        client = Client(handler); result = source('drive',client).poll(None)
+        self.assertEqual(len(result.events[0].payload['documents']),2)
+        self.assertEqual(sum(c[0]=='google_drive.fetch' for c in client.calls),2)
+        self.assertTrue(all('text' in d for d in result.events[0].payload['documents']))
+
+    def test_slack_pages_and_thread_expansion(self):
+        def handler(tool,args):
+            if tool=='slack.slack_read_thread': return {'messages':'reply: complete', 'pagination_info':'End of results'}
+            if args.get('cursor'): return {'messages':'older message', 'pagination_info':'End of results'}
+            return {'messages':'thread_ts=123.456', 'pagination_info':'More, use cursor: `next`'}
+        client=Client(handler); batch=source('slack',client,channel_id='channel').poll(None)
+        self.assertIn('older message',batch.events[0].payload['messages']['text'])
+        self.assertEqual(batch.events[0].payload['threads'][0]['text'],'reply: complete')
+        self.assertTrue(all(c[2]=={'expected_link':'account'} for c in client.calls))
+
+    def test_mime_uses_plain_alternative_and_never_attachment(self):
+        p={'parts':[{'mime_type':'text/plain','body':{'content':'body'}},{'mime_type':'text/html','body':{'content':'<p>duplicate</p>'}},{'filename':'credentials','mime_type':'text/plain','body':{'content':'secret attachment'}}]}
+        self.assertEqual(body_text(p),'body\n')
+        self.assertEqual(body_text({'mime_type':'text/html','body':{'content':'<style>hidden</style><p>ML &amp; data</p>'}}).strip(),'ML & data')
+
+    def test_text_budget_is_json_bounded_and_digest_detects_omitted_change(self):
+        b=TextBudget(); first=b.take('長'*100000)
+        self.assertLess(len(json.dumps(first)),8500); self.assertTrue(first['truncated'])
+        self.assertNotEqual(first['content_sha256'],TextBudget().take('長'*100001)['content_sha256'])
+        for _ in range(20): b.take('x'*10000)
+        self.assertEqual(b.take('later')['text'],'')
+
+    def test_no_credentials_or_url_tokens_are_retained(self):
+        value=redact('api_key=sk-abcdefghijklmnopqrstuvwxyz\nhttps://example.test/?token=secret#fragment')
+        self.assertNotIn('abcdefghijklmnopqrstuvwxyz',value); self.assertNotIn('token=secret',value)
+
+    def test_sensitive_mail_body_and_subject_are_not_stored(self):
+        def handler(tool, args):
+            if tool == 'gmail.search_emails':
+                return {'emails':[{'id':'a','thread_id':'t','subject':'Verification code 123456'}]}
+            return {'responses':[{'id':'t','messages':[{'id':'a','payload':{'headers':[{'name':'Subject','value':'Verification code 123456'}], 'mime_type':'text/plain','body':{'content':'123456 private'}}}]}]}
+        result = source('gmail',Client(handler)).poll(None)
+        self.assertNotIn('123456',repr(result.events))
+        self.assertTrue(result.events[0].payload['threads'][0]['messages'][0]['sensitive_content_omitted'])
+
+    def test_provider_cursor_format(self):
+        self.assertEqual(next_slack({'pagination_info':'For next page use cursor `abc`'}),'abc')
+        self.assertIsNone(next_slack({'pagination_info':'End of results - No more pages available.'}))
+
+
+if __name__=='__main__': unittest.main()
