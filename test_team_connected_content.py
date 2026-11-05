@@ -78,6 +78,59 @@ class ContentTests(unittest.TestCase):
         self.assertNotIn('123456',repr(result.events))
         self.assertTrue(result.events[0].payload['threads'][0]['messages'][0]['sensitive_content_omitted'])
 
+    def test_unchanged_history_rotation_persists_cursor_without_events(self):
+        bodies = {'head':'latest','p2':'older','p3':'oldest'}
+        def handler(tool,args):
+            if tool=='gmail.search_emails':
+                key=args.get('next_page_token','head')
+                return {'emails':[{'id':key,'thread_id':key}], 'next_page_token':{'head':'p2','p2':'p3','p3':None}[key]}
+            return {'responses':[{'id':key,'messages':[{'id':key,'payload':{'mime_type':'text/plain','body':{'content':bodies[key]}}}]} for key in args['thread_ids']]}
+        client=Client(handler); s=source('gmail',client)
+        first=s.poll(None); second=s.poll(first.cursor)
+        self.assertEqual([t['id'] for t in second.events[0].payload['threads']],['p3'])
+        restarted=source('gmail',client)
+        third=restarted.poll(second.cursor)
+        self.assertEqual(third.events,())
+        self.assertEqual(json.loads(third.cursor)['provider_cursor'],'p3')
+        fourth=restarted.poll(third.cursor)
+        self.assertEqual(fourth.events,())
+        self.assertNotEqual(fourth.cursor,second.cursor)
+        bodies['head']='changed latest'
+        fifth=restarted.poll(fourth.cursor)
+        self.assertEqual([t['id'] for t in fifth.events[0].payload['threads']],['head'])
+        self.assertIn('changed latest',repr(fifth.events))
+
+    def test_drive_metadata_timestamp_change_does_not_emit_content(self):
+        value={'timestamp':'one','text':'same body'}
+        def handler(tool,args):
+            if tool=='google_drive.search':
+                return {'results':[{'id':'doc','title':'Title','url':'https://docs.google.com/document/d/doc','updated_at':value['timestamp']}]}
+            return {'content':value['text']}
+        s=source('drive',Client(handler)); first=s.poll(None)
+        value['timestamp']='two'
+        self.assertIsNone(s.poll(first.cursor))
+        value['text']='new task state'
+        self.assertIn('new task state',repr(s.poll(first.cursor).events))
+
+    def test_empty_rotation_batches_commit_without_replay_or_analysis(self):
+        import tempfile
+        from pathlib import Path
+        from team_runtime import TeamRuntime
+        def handler(tool,args):
+            if tool=='google_drive.search':
+                token=args.get('page_token','head')
+                return {'results':[{'id':token,'url':'https://docs.google.com/document/d/'+token}], 'next_page_token':{'head':'p2','p2':'p3','p3':None}[token]}
+            return {'content':'same body'}
+        with tempfile.TemporaryDirectory() as folder:
+            runtime=TeamRuntime(Path(folder)/'test.db'); self.addCleanup(runtime.close)
+            s=source('drive',Client(handler)); previous=None; accepted=[]
+            for _ in range(6):
+                batch=s.poll(previous)
+                accepted.append(runtime.accept_batch('work','source',previous,batch.cursor,batch.events))
+                self.assertEqual(runtime.current_cursor('work','source'),batch.cursor)
+                previous=batch.cursor
+            self.assertEqual(accepted,[1,1,0,0,0,0])
+
     def test_provider_cursor_format(self):
         self.assertEqual(next_slack({'pagination_info':'For next page use cursor `abc`'}),'abc')
         self.assertIsNone(next_slack({'pagination_info':'End of results - No more pages available.'}))

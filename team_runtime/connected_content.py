@@ -65,9 +65,45 @@ def next_slack(data):
     return match[1] if match else None
 
 
+
+def content_fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
+
+
+class SeenContent:
+    def __init__(self, entries):
+        self.entries = dict(entries)
+        self.changed = False
+        self.evicted = 0
+
+    def changed_item(self, key, content):
+        key = content_fingerprint(key)
+        digest = content_fingerprint(content)
+        previous = self.entries.pop(key, None)
+        self.entries[key] = digest
+        if len(self.entries) > 512:
+            del self.entries[next(iter(self.entries))]
+            self.evicted += 1
+        changed = previous != digest
+        self.changed |= changed
+        return changed
+
+
+def slack_blocks(raw):
+    blocks = re.split(r'(?=^=== Message from|^### Result \d+ of \d+)', raw, flags=re.M)
+    identified = []
+    for block in blocks:
+        match = re.search(r'Message(?: TS|_ts):\s*(\d+\.\d+)', block)
+        if match:
+            clean = re.sub(r'^### Result \d+ of \d+\s*', '', block).strip()
+            channel = re.search(r'(?:Channel:.*?ID: |cid=)([CDG][A-Z0-9]+)', clean)
+            identified.append(((channel[1] if channel else '', match[1]), clean))
+    return identified or [(content_fingerprint(raw), raw)]
+
 def collect(source, cursor):
     c = source.config; kind = c['kind']; budget = TextBudget()
     state = json.loads(cursor) if cursor else {}
+    seen = SeenContent(state.get('content_fingerprints', []))
     continuation = state.get('provider_cursor')
     pages = max(1, min(int(c.get('pages_per_poll', 2)), 4))
     identity = {'expected_email': c['account_email']} if kind in ('gmail', 'drive') else {'expected_link': c['link_id']}
@@ -119,6 +155,7 @@ def collect(source, cursor):
         for item in payload['messages']:
             if re.search(r'password|credential|verification|authentication|one.time|sign.in code|security code', item.get('subject') or '', re.I):
                 item['subject'] = '[sensitive account message]'
+        payload['messages'] = [item for item in payload['messages'] if seen.changed_item(('mail_metadata', item['id']), item)]
         ids = list(dict.fromkeys(r['thread_id'] for r in unique.values() if r.get('thread_id')))
         limit = max(1, min(int(c.get('content_limit', 8)), 20))
         data = read('gmail.batch_read_email_threads', {'link_id': c['link_id'], 'thread_ids': ids[:limit], 'max_messages': 6}) if ids else {'responses': []}
@@ -130,9 +167,12 @@ def collect(source, cursor):
                 sensitive = bool(re.search(r'password|credential|verification|authentication|one.time|sign.in code|security code', headers.get('subject', ''), re.I))
                 headers = {k: redact(v) for k, v in headers.items()}
                 if sensitive: headers['subject'] = '[sensitive account message]'
-                messages.append({'id': message['id'], 'headers': headers, 'sensitive_content_omitted': sensitive,
-                    **budget.take('' if sensitive else body_text(message.get('payload')), 5000)})
-            payload['threads'].append({'id': thread['id'], 'messages': messages, 'possibly_older_messages': len(messages) >= 6})
+                text = '' if sensitive else redact(body_text(message.get('payload')))
+                if seen.changed_item(('mail_content', message['id']), {'headers': headers, 'text': text}):
+                    messages.append({'id': message['id'], 'headers': headers, 'sensitive_content_omitted': sensitive,
+                        **budget.take(text, 5000)})
+            if messages:
+                payload['threads'].append({'id': thread['id'], 'messages': messages, 'possibly_older_messages': len(thread.get('messages', [])) >= 6})
         payload['unread_thread_contents'] = max(0, len(ids) - limit)
         payload['coverage'] += ' Search pages plus up to six recent messages per hydrated thread; no attachments. Text omissions explicit.'
     elif kind == 'drive':
@@ -145,13 +185,18 @@ def collect(source, cursor):
                 data = read('google_drive.fetch', {'link_id': c['link_id'], 'url': row['url']})
                 content = data.get('content')
                 if not isinstance(content, str): raise SourceCoverageError('Drive fetch did not return text')
-                item.update(budget.take(content))
-            else: item['content_omitted'] = True
-            payload['documents'].append(item)
+                fingerprint = {k: v for k, v in item.items() if k != 'updated_at'} | {'text': redact(content)}
+                if seen.changed_item(('document', item['id']), fingerprint):
+                    item.update(budget.take(content))
+                    payload['documents'].append(item)
+            elif seen.changed_item(('document_metadata', item['id']), {k: v for k, v in item.items() if k != 'updated_at'}):
+                item['content_omitted'] = True
+                payload['documents'].append(item)
         payload['coverage'] += ' Paginated document search with bounded readable content; no binary attachments or deletion feed.'
     else:
         joined = '\n\n'.join(rows)
-        payload['messages'] = budget.take(joined, 16000)
+        changed_blocks = [text for raw in rows for key, text in slack_blocks(redact(raw)) if seen.changed_item(('slack_message', key), text)]
+        payload['messages'] = budget.take('\n\n'.join(changed_blocks), 16000)
         payload['threads'] = []
         channel = c.get('channel_id')
         thread_ids = list(dict.fromkeys(re.findall(r'(?:thread_ts=|Thread TS:\s*|Thread timestamp:\s*)(\d+\.\d+)', joined)))
@@ -161,11 +206,22 @@ def collect(source, cursor):
                 if match and match[1] not in thread_ids: thread_ids.append(match[1])
         for ts in thread_ids[:3] if channel else []:
             data = read('slack.slack_read_thread', {'channel_id': channel, 'message_ts': ts, 'limit': 30, 'response_format': 'detailed'})
-            payload['threads'].append({'thread_ts': ts, **budget.take(data.get('messages', ''), 6000), 'next_page_available': bool(next_slack(data))})
+            text = redact(data.get('messages', ''))
+            if seen.changed_item(('slack_thread', ts), text):
+                payload['threads'].append({'thread_ts': ts, **budget.take(text, 6000), 'next_page_available': bool(next_slack(data))})
         payload['coverage'] += ' Channel/DM pages include context. Channel thread expansion limited to three discovered roots, 30 replies each; DM search context may omit replies.'
         payload['unexpanded_threads'] = max(0, len(thread_ids) - len(payload['threads']))
+    payload['coverage'] += ' Only changed content is emitted; fingerprints retain the last 512 items. Evicted items can be rediscovered.'
+    payload['fingerprints_evicted'] = seen.evicted
     if len(json.dumps(payload).encode()) > 64 * 1024: raise SourceCoverageError('connected content exceeds bound')
-    batch = snapshot_batch(source.source_id, source.scope, cursor, payload, f'{kind}:{source.source_id}')
-    if batch is None: return None
-    state = json.loads(batch.cursor); state['provider_cursor'] = provider_cursor
-    return SourceBatch(json.dumps(state, sort_keys=True), batch.events)
+    if seen.changed:
+        batch = snapshot_batch(source.source_id, source.scope, cursor, payload, f'{kind}:{source.source_id}')
+    else:
+        batch = None
+    next_state = json.loads(batch.cursor) if batch else dict(state)
+    next_state['provider_cursor'] = provider_cursor
+    next_state['content_fingerprints'] = [list(item) for item in seen.entries.items()]
+    if not batch and next_state == state: return None
+    next_state['sequence'] = state.get('sequence', 0) + 1
+    next_state.setdefault('digest', None)
+    return SourceBatch(json.dumps(next_state, sort_keys=True), batch.events if batch else ())
