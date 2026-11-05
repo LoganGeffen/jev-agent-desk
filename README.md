@@ -115,6 +115,27 @@ next bounded batch. Failed analysis keeps its events pending for a later attempt
 A fresh conversation in this project gets the same configured memory tools and
 bootstrap instructions to read context/status. This reconnects durable memory;
 it does not move trusted user-message capture to a different native thread.
+The November 5 awareness repair adds a private evidence-linked starting context
+and a rolling analyst brief in `.run/working-memory/`. The seed reconstructs
+active projects and relevant original sessions; it distinguishes ownership,
+completed work, historical plans and unknowns. Background awareness updates the
+brief only after the runtime accepts a current result. Empty or stale results
+cannot replace it. Historical seed and originals remain available for recovery.
+
+Connected sources opt into `include_content`: paginated Gmail thread bodies,
+Drive document text, Slack history and bounded thread expansion. Local session
+sources read recent main Codex/Claude user and assistant messages without invoking
+or controlling those sessions. Local native intake handles rotated rollout shards.
+Explicit context-file sources track the actual standup ledger by content changes.
+All source text remains evidence; it cannot authorize actions. Collection has
+explicit pagination, content and session limits; it is not a complete archive.
+
+The prompt hook gives work, personal and assistant context separate budgets and
+prefers the rolling brief, with the starting seed as fallback. Full record paths
+remain available when facts are omitted. Plans require retrieval of the relevant
+current sessions and task evidence; notification recency and file timestamps do
+not establish priorities or task completion.
+
 The active desktop context path uses the existing native `SessionStart` and
 `UserPromptSubmit` hooks. The host status-hook adapter fetches a small, read-only
 snapshot from the project/work/personal monitors before a prompt and again after

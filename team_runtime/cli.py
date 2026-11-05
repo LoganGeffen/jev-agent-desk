@@ -26,7 +26,7 @@ def load_service_config(path: Path) -> dict[str, Any]:
     required = {
         'db', 'socket', 'scope', 'poll_seconds', 'role_seconds', 'provider_timeout', 'sources'
     }
-    if set(config) != required:
+    if set(config) - {'working_memory'} != required:
         raise ValueError(f'service config fields must be {sorted(required)}')
     if not isinstance(config['scope'], str) or not config['scope'].strip():
         raise ValueError('scope must be a non-empty string')
@@ -64,7 +64,7 @@ def run_service(
         source_factory = sources_from_config
     if provider_factory is None:
         from .native_provider import CodexProvider
-        provider_factory = lambda timeout: CodexProvider(timeout=timeout)
+        provider_factory = lambda timeout: CodexProvider(timeout=timeout, working_memory=config.get('working_memory'))
     runtime = TeamRuntime(config['db'])
     try:
         monitor = TeamMonitor(

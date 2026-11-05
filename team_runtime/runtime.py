@@ -844,7 +844,8 @@ class TeamRuntime:
             else:
                 pending_events = self.memory_page(task['scope'], 'pending_events', current_only=True)['records']
             working = memory.working_context(self.connection, task['scope'])
-            pending_events = [memory.preview(event, budget=12 * 1024) for event in pending_events]
+            event_budget = min(64 * 1024, 128 * 1024 // max(1, len(pending_events)))
+            pending_events = [memory.preview(event, budget=event_budget) for event in pending_events]
             working['context_window']['pending_events'] = {
                 'included': len(pending_events),
                 'content_omitted': any(event.get('content_omitted') for event in pending_events),

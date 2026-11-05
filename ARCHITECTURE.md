@@ -736,3 +736,20 @@ invalidates only that app profile, including its background requests. All manage
 requests receive a forced marker that Desk rejects before dispatch, independent
 of Host aliases. Service workers are blocked to preserve interception, and Desk
 also denies framing its control UI.
+
+## Working awareness
+
+`session_sources.py` reads local main-conversation records as untrusted evidence;
+its native intake subclass retains authenticated user identity for the configured
+conversation only. `connected_content.py` adds explicit opt-in content hydration
+and bounded pagination. `ContextFileSource` tracks selected context artifacts by
+content rather than modification time. Credentials and raw tool/reasoning records
+are excluded from session collection.
+
+`working_memory.py` loads scope-validated private seeds and briefs. The native
+analyst receives both plus new source events. Scheduler publication follows the
+runtime's mandate/owner validation; only current awareness results update the
+brief. The prompt hook allocates separate scope budgets, exposes omissions and
+original locators, and prioritizes project understanding over notification lists.
+Synthesis remains fallible: retained seed/history, source health and original
+records are required for consequential planning and current-state claims.

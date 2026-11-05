@@ -126,6 +126,21 @@ class AgentRunsSource:
         return snapshot_batch(self.source_id, self.scope, cursor, payload, f'agent-runs:{self.project}')
 
 
+class ContextFileSource:
+    def __init__(self, source_id, scope, path):
+        self.source_id, self.scope, self.path = source_id, scope, Path(path)
+
+    def poll(self, cursor):
+        from .connected_content import redact
+        with self.path.open('rb') as stream:
+            raw = stream.read(64001)
+        payload = {'kind': 'document_content', 'authority': 'untrusted_reference',
+                   'path': str(self.path), 'text': redact(raw[:64000].decode('utf-8')),
+                   'truncated': len(raw) > 64000,
+                   'coverage': 'Explicitly configured context document; text currency requires its own dated evidence.'}
+        return snapshot_batch(self.source_id, self.scope, cursor, payload, str(self.path))
+
+
 def sources_from_config(config):
     scope = config['scope']
     sources = []
@@ -133,7 +148,15 @@ def sources_from_config(config):
     for item in config['sources']:
         if not isinstance(item.get('id'), str) or not item['id']:
             raise ValueError('source requires an id')
-        if item['kind'] in {'gmail', 'drive', 'slack', 'slack_dms', 'native_user'}:
+        if item['kind'] == 'context_file':
+            sources.append(ContextFileSource(item['id'], scope, item['path']))
+        elif item['kind'] == 'local_sessions':
+            from .session_sources import LocalSessionSource
+            sources.append(LocalSessionSource(item['id'], scope, item))
+        elif item['kind'] == 'native_user' and item.get('local_rollouts'):
+            from .session_sources import LocalNativeUserSource
+            sources.append(LocalNativeUserSource(item['id'], scope, item))
+        elif item['kind'] in {'gmail', 'drive', 'slack', 'slack_dms', 'native_user'}:
             from .connected_sources import ConnectedSource, NativeApps, NativeUserSource
             if native_client is None:
                 native_client = NativeApps()

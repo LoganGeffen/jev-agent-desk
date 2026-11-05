@@ -13,6 +13,7 @@ import sys
 import uuid
 
 from .mcp import request
+from .working_memory import load_memory
 from .rollover import atomic_json
 
 
@@ -117,9 +118,31 @@ def build(profile, payload, integration, *, fetch=snapshot):
     scopes = fetch(profile['memory_sockets'])
     data = {'snapshot_id': nonce, 'fetched_at': datetime.now(timezone.utc).isoformat(), 'scopes': scopes,
             'read_only_retrieval_sockets': profile['memory_sockets']}
+    if profile.get('working_memory'):
+        data['scopes'] = [{k: v for k, v in scope.items() if k not in {'records', 'totals', 'omitted'}} for scope in scopes]
+        data['working_memory'] = []
+        for scope in sorted(profile['memory_sockets'], key=lambda s: s != 'work'):
+            scope_budget = {'work': 5400, 'personal': 900, 'jev': 400}.get(scope, 500)
+            scope_used = 0
+            documents = load_memory(profile['working_memory'], scope)
+            kinds = ('brief', 'seed') if documents.get('brief', {}).get('facts') else ('seed', 'brief')
+            for kind in kinds:
+                document = documents.get(kind, {})
+                entry = {'scope': scope, 'kind': kind, 'updated_at': document.get('updated_at'),
+                         'full_record': str(Path(profile['working_memory']) / (scope + '-' + kind + '.json')),
+                         'facts': [], 'omitted': len(document.get('facts', []))}
+                for index, original in enumerate(document.get('facts', [])):
+                    fact = {'text': original.get('summary', original['text']), 'record_index': index}
+                    if scope_used + len(encode(fact)) > scope_budget:
+                        break
+                    entry['facts'].append(fact)
+                    scope_used += len(encode(fact))
+                    entry['omitted'] -= 1
+                data['working_memory'].append(entry)
+        data['working_memory_note'] = 'Historical seed and fallible rolling analyst brief. Read full_record and relevant current sessions before planning. Timestamps and source references matter. Notifications are not priorities. Current user corrections override synthesis.'
     presentation = visual_context(profile, payload, integration)
     additional = presentation + '\n' + GUIDANCE + encode(data)
-    if len(additional.encode()) > 10000:
+    if len(additional.encode()) > 12000:
         raise ValueError('hook context exceeds bound')
     receipt = {'session_id': payload['session_id'], 'event': event, 'source': payload.get('source'),
                'snapshot_id': nonce, 'fetched_at': data['fetched_at'], 'bytes': len(additional.encode()),

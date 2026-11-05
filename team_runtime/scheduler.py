@@ -49,10 +49,14 @@ class TeamScheduler:
             result = replace(result, holes=tuple(result.holes) + (Hole(
                 'Analysis used a bounded preview; full review remains outstanding for: ' +
                 ', '.join(task['_context_gaps']) + '. Originals remain available through team_recall/team_record.'),))
-        return self.runtime.commit_role_result(
+        outcome = self.runtime.commit_role_result(
             task['task_id'], task['owner_id'], task['owner_generation'], result,
             consume_events=True,
         )
+        publish = getattr(self.provider, "publish", None)
+        if publish:
+            publish(task, result, outcome)
+        return outcome
 
     def collect_completed(self) -> list[dict[str, Any]]:
         outcomes = [self._finish(future) for future in tuple(self._futures) if future.done()]
