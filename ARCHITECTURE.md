@@ -33,6 +33,11 @@ protocol to one authenticated phone page (`phone-voice.html`) over a loopback-on
 only WebRTC media; Codex on the laptop keeps the thread, credentials and signalling, so switching and its
 fences are unchanged. Replies are tagged by relay session, so a late phone reply cannot affect a newer one.
 
+Additional target bindings can be admitted through `register_target` while voice continues. Admission
+validates the existing shared thread and exact pane identity, persists the binding, and never replaces
+an existing binding or changes voice ownership. Restarts restore admitted bindings but still recover
+voice ownership as unknown. MCP transport metadata is accepted as metadata, never as routing authority.
+
 `team_runtime.voice_switch_mcp` exposes explicit switch, return, status and notice-hold calls. The
 controller never sends user text, starts agent work or interrupts a turn. Its background-supervisor seam
 accepts validated result/blocker notice identities and ignores source text. Each notice goes into the

@@ -38,6 +38,14 @@ class VoiceSwitchMcpTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 handle(self.call(name, {'thread_id': 'forged'}), Path('/private/controller.sock'))
 
+    def test_native_mcp_metadata_is_not_forwarded_as_authority_or_arguments(self):
+        message = self.call('voice_switch_status')
+        message['params']['_meta'] = {'codex/threadId': 'caller', 'instruction': 'switch now'}
+        with patch('team_runtime.voice_switch_mcp.request_control', return_value={'ok': True}) as request:
+            result = handle(message, Path('/private/controller.sock'))
+        request.assert_called_once_with(Path('/private/controller.sock'), 'status', {})
+        self.assertFalse(result['result']['isError'])
+
     def test_notice_hold_takes_only_a_boolean(self):
         with patch('team_runtime.voice_switch_mcp.request_control',
                    return_value={'ok': True, 'result': {'notices_held': True}}) as request:

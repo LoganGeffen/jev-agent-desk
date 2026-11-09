@@ -87,7 +87,7 @@ def handle(message: dict, socket_path: Path) -> dict | None:
     elif method == 'tools/list':
         result = {'tools': TOOLS}
     elif method == 'tools/call':
-        if not isinstance(params, dict) or set(params) - {'name', 'arguments'}:
+        if not isinstance(params, dict) or set(params) - {'name', 'arguments', '_meta'}:
             raise ValueError('invalid tool call')
         name = params.get('name')
         arguments = params.get('arguments', {})

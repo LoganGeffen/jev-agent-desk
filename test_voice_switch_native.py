@@ -364,6 +364,9 @@ supports_websockets = false
 
     def test_cli_a_to_b_to_a_with_real_thread_and_pane_identities(self):
         setup, a, b, found, media, backend, store, scheduled, controller = self.build()
+        from dataclasses import asdict
+        destination = controller.registry.targets['b']
+        controller.registry = Registry([controller.registry.targets['a']])
         started = controller.start('central')
         if started['result'] != 'switched':
             self.server_log.flush()
@@ -378,6 +381,10 @@ supports_websockets = false
             'threadId': a, 'input': user_text('background task SLOW'),
         })['turn']['id']
         self.assertIsNotNone(setup.wait('turn/started', a, after, 5), running)
+        prior_owner = store.load()
+        admitted = controller.register_target(json.loads(json.dumps(asdict(destination))))
+        self.assertEqual(admitted['result'], 'registered')
+        self.assertEqual(store.load(), prior_owner)
         switched = controller.switch('phase f', 'synthetic meeting prep')
         if switched['result'] != 'switched':
             switched['media_events'] = list(media.events)

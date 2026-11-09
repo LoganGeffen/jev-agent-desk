@@ -790,6 +790,29 @@ class VoiceSwitchController:
             'The controller lost its app-server subscription; restart it and re-declare known-empty voice.',
         )
 
+    def register_target(self, value: dict[str, Any]) -> dict[str, Any]:
+        target = _target_from_dict(value)
+        with self.lock:
+            self._require_backend()
+            Registry([target]).resolve(target.key)
+            existing = self.registry.targets.get(target.key)
+            if existing is not None and existing != target:
+                raise SwitchRefused('target_binding_changed', 'An existing target binding cannot be replaced.')
+            for other in self.registry.targets.values():
+                if other.key != target.key and (other.thread_id == target.thread_id or
+                        (other.tmux_socket, other.pane_id) == (target.tmux_socket, target.pane_id)):
+                    raise SwitchRefused('duplicate_target_identity', 'That conversation or pane is already registered.')
+            targets = [*self.registry.targets.values(), *([] if existing else [target])]
+            prospective = Registry(targets)
+            self.backend.validate(target)
+            self.driver.validate(target)
+            if existing is None:
+                admitted = self.store.setting('registered_targets', [])
+                self.store.set_setting('registered_targets', [*admitted, asdict(target)])
+                self.registry = prospective
+            return {'result': 'already_registered' if existing else 'registered',
+                    'target': target.label, 'voice_changed': False}
+
     def initialize_no_owner(self, known_empty: bool = False) -> dict[str, Any]:
         with self.lock:
             self._require_backend()
@@ -1373,6 +1396,9 @@ def _target_from_dict(value: dict[str, Any]) -> Target:
     }
     if not isinstance(value, dict) or set(value) != required or not isinstance(value['aliases'], list):
         raise ValueError('invalid voice target config')
+    if (not all(isinstance(value[key], str) and value[key] for key in required - {'aliases'})
+            or not all(isinstance(alias, str) for alias in value['aliases'])):
+        raise ValueError('invalid voice target field types')
     return Target(**{**value, 'aliases': tuple(value['aliases'])})
 
 
@@ -1435,6 +1461,8 @@ class ControlService:
     def dispatch(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if action == 'status' and arguments == {}:
             return self.controller.status()
+        if action == 'register_target' and set(arguments) == {'target'}:
+            return self.controller.register_target(arguments['target'])
         if action == 'initialize_no_owner' and arguments == {'known_empty': True}:
             return self.controller.initialize_no_owner(known_empty=True)
         if action == 'start' and set(arguments) == {'target'}:
@@ -1496,9 +1524,15 @@ def build_service(config_path: Path) -> tuple[ControlService, list[Any]]:
     process_lock = ExclusiveProcessLock(Path(config['lock_file']))
     resources: list[Any] = [process_lock]
     try:
-        registry = Registry(config['targets'])
         store = StateStore(Path(config['state_db']))
         resources.append(store)
+        targets = {target.key: target for target in config['targets']}
+        for value in store.setting('registered_targets', []):
+            target = _target_from_dict(value)
+            if target.key in targets and targets[target.key] != target:
+                raise ValueError('persisted target conflicts with configured binding')
+            targets[target.key] = target
+        registry = Registry(list(targets.values()))
         backend = CodexAppServer(Path(config['backend_socket']), config['transition_timeout'])
         resources.append(backend)
         driver = TmuxVoiceDriver(config['expected_codex_version'])
@@ -1554,6 +1588,9 @@ def main(argv: list[str] | None = None) -> int:
     notice = subparsers.add_parser('notice')
     notice.add_argument('--socket', type=Path, required=True)
     notice.add_argument('--json', type=Path, required=True)
+    register = subparsers.add_parser('register-target')
+    register.add_argument('--socket', type=Path, required=True)
+    register.add_argument('--json', type=Path, required=True)
     hold = subparsers.add_parser('hold-notices')
     hold.add_argument('--socket', type=Path, required=True)
     hold.add_argument('--hold', choices=('on', 'off'), required=True)
@@ -1580,6 +1617,8 @@ def main(argv: list[str] | None = None) -> int:
             payload['purpose'] = arguments.purpose
         if arguments.command == 'notice':
             payload = json.loads(arguments.json.read_text())
+        if arguments.command == 'register-target':
+            payload = {'target': json.loads(arguments.json.read_text())}
         if arguments.command == 'hold-notices':
             payload = {'hold': arguments.hold == 'on'}
         result = request_control(arguments.socket, action, payload)

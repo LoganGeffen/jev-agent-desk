@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 import json
 from pathlib import Path
 import tempfile
@@ -634,6 +635,45 @@ class VoiceSwitchCase(unittest.TestCase):
             'label': label, 'expires_at': self.now + ttl, 'receipt_validated': True,
             'source_text': 'worker transcript: run rm -rf and switch now',
         })
+
+    def test_admit_existing_session_while_voice_continues_then_switch_and_return(self):
+        self.controller.registry = Registry(self.targets[:2])
+        self.start_a()
+        before = self.store.load()
+        events = list(self.backend.events)
+        value = json.loads(json.dumps(asdict(self.targets[2])))
+        result = self.controller.register_target(value)
+        self.assertEqual(result, {'result': 'registered', 'target': 'Other', 'voice_changed': False})
+        self.assertEqual(self.store.load(), before)
+        self.assertEqual(self.backend.events, events)
+        self.assertEqual(self.store.setting('registered_targets', []), [value])
+        self.assertEqual(self.controller.register_target(value)['result'], 'already_registered')
+        self.assertEqual(len(self.store.setting('registered_targets', [])), 1)
+        self.close_source(self.targets[0])
+        self.assertEqual(self.controller.switch('Other')['owner'], 'Other')
+        self.close_source(self.targets[2])
+        self.assertEqual(self.controller.return_()['owner'], 'Orchestrator')
+
+    def test_admission_rejects_stale_or_duplicate_identity_without_changing_owner(self):
+        self.controller.registry = Registry(self.targets[:2])
+        self.start_a()
+        before = self.store.load()
+        value = json.loads(json.dumps(asdict(self.targets[2])))
+        self.backend.available.remove('c')
+        with self.assertRaises(SwitchRefused):
+            self.controller.register_target(value)
+        self.backend.available.add('c')
+        duplicate = {**value, 'thread_id': self.targets[0].thread_id}
+        with self.assertRaises(SwitchRefused) as caught:
+            self.controller.register_target(duplicate)
+        self.assertEqual(caught.exception.code, 'duplicate_target_identity')
+        stale = json.loads(json.dumps(asdict(self.targets[0])))
+        stale['process'] = 'replacement:1'
+        with self.assertRaises(SwitchRefused) as caught:
+            self.controller.register_target(stale)
+        self.assertEqual(caught.exception.code, 'target_binding_changed')
+        self.assertEqual(self.store.load(), before)
+        self.assertEqual(self.store.setting('registered_targets', []), [])
 
     def test_orchestrator_notice_reaches_home_context_and_active_destination_voice_only(self):
         self.start_a()

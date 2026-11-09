@@ -35,6 +35,22 @@ Codex 0.167.0 does not expose a query for a phone or other client call that was 
 controller subscribed. Initial `no_owner` declaration is therefore an activation boundary, not discovery:
 perform it only with all clients known quiet.
 
+## Add another existing conversation without ending voice
+
+The orchestrator first locates the existing thread and its shared-daemon CLI pane. If the thread has an
+active standalone writer, leave that work intact; do not migrate it merely to satisfy a switch. Once the
+host has inspected the exact thread/cwd and pane/process identity, save one target object using the same
+fields as a `targets` entry in the config and admit it:
+
+```sh
+python -m team_runtime.voice_switching register-target --socket /private/control.sock --json /private/target.json
+```
+
+Admission validates the live backend and pane, persists the binding, and leaves current voice, return
+history and agent work unchanged. It does not start voice. Existing bindings cannot be overwritten; alias,
+thread and pane collisions are refused. Normal switch-time identity checks still apply. The user asks to
+talk to a session naturally; these are host operations, not commands the user must manage.
+
 ## Orchestrator notices
 
 `team_runtime.voice_notice_bridge` reads the background supervisor's private status socket and submits
