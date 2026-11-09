@@ -37,3 +37,21 @@ Claim is atomic and respects expiry, quiet hours and global cooldown. A crash af
 Message freshness uses the original Gmail or Slack timestamp, never ingestion time. Calendar reminders require a timestamped upcoming start and a recently successful calendar poll; latest cancellation/unavailability records suppress older states. All-day or unknown-time events cannot trigger. Historical briefs and sessions can support a connection but cannot trigger an interruption. Brief citations explicitly identify the intermediate synthesis and preserve underlying references.
 
 Limits: excerpts are bounded to 200 stored events per source, eight selected items per source, 48 trigger items and 16 context items overall. These views cannot prove calendar absence or task completion. Calendar suggestions must ask rather than assert absence. Semantic relevance and matching an appointment to an existing calendar event remain model judgments; tests establish plumbing and deterministic gates, not their accuracy. Sources without trustworthy original timestamps do not trigger. Physical phone notifications and audio are outside this module.
+
+The deployed runner is `jev-proactive.service`. It evaluates every five minutes
+and checks delivery every fifteen seconds. Configuration and private receipts live
+in `.run/proactive-20261108/`. Default quiet hours are 22:00–08:00 America/New_York;
+attempts are spaced at least one hour apart. `systemctl --user stop
+jev-proactive.service` pauses proactive suggestions without stopping polling.
+
+Delivery uses the existing shared daemon and exact central thread. A durable
+journal records the client message ID, destination and text digest before enqueue;
+native user intake excludes only exact authenticated journal matches. Unknown
+messages remain human input. Uncertain delivery is never retried automatically.
+
+Codex does not offer an atomic idle-and-enqueue operation. A user turn starting
+between checks may cause a suggestion to queue behind it. The adapter never
+steers or interrupts that turn, attempts to cancel its own queued item when it
+observes invalidation, and asks the destination to suppress stale suggestions.
+This is not an atomic freshness guarantee. Shared transcript delivery was tested
+with a disposable server; physical phone notifications and audio were not tested.

@@ -72,3 +72,25 @@ class DeliveryTests(unittest.TestCase):
     def test_destination_mismatch_blocks(self):
         with self.assertRaises(ValueError):
             destination_idle(Client(self.journal), dict(self.config, project='/other'))
+
+
+class NativeIntakeTests(unittest.TestCase):
+    def test_automation_advances_cursor_without_becoming_user_intent(self):
+        import json
+        from test_team_session_sources import THREAD, meta, user
+        from team_runtime.session_sources import LocalNativeUserSource
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            day = root / '2026/11/08'
+            day.mkdir(parents=True)
+            path = day / f'rollout-{THREAD}.jsonl'
+            journal = InputJournal(root / 'journal.db')
+            automated = user('b', 'Automated awareness observation')
+            item = automated['payload']['item']
+            item['client_id'] = journal.register(THREAD, 'candidate', item['content'])
+            journal.close()
+            path.write_text(''.join(json.dumps(r) + '\n' for r in [meta(), user('a', 'anchor'), automated, user('c', 'Automated awareness observation')]))
+            source = LocalNativeUserSource('native', 'work', {'thread_id': THREAD, 'project': '/project', 'codex_sessions': str(root), 'after_turn_id': 'a', 'automated_input_registry': str(root / 'journal.db')})
+            result = source.poll(None)
+            self.assertEqual([e.payload['text'] for e in result.events], ['anchor', 'Automated awareness observation'])
+            self.assertIsNone(source.poll(result.cursor))
