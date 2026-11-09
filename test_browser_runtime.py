@@ -145,14 +145,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BrowserError):
             await request
         self.assertIn('/a signed out', (await self.action('a', a, 'snapshot'))['result']['text'])
-        valid = True
-        request = asyncio.create_task(self.runtime.request('action', _guard=guard, owner=owner('a'), page_id=a['page_id'],
-            run_id=a['run_id'], account_epoch=0, action='click', args={'selector': '#delayed'}))
-        await asyncio.sleep(.05)
-        valid = False
+        checks = 0
+        async def expiring_guard(value):
+            nonlocal checks
+            checks += 1
+            return checks < 4
+        request = asyncio.create_task(self.runtime.request('action', _guard=expiring_guard, owner=owner('a'), page_id=a['page_id'],
+            run_id=a['run_id'], account_epoch=0, action='click', args={'selector': '#change'}))
         with self.assertRaises(BrowserError):
             await request
-        self.assertNotIn('wrong delayed effect', (await self.action('a', a, 'snapshot'))['result']['text'])
+        self.assertEqual(checks, 4)
+        self.assertIn('/a signed out', (await self.action('a', a, 'snapshot'))['result']['text'])
 
     async def test_popup_human_input_expiry_and_completed_download_ack(self):
         a = await self.runtime.request('open', owner=owner('a'), url=self.url + '/a')
