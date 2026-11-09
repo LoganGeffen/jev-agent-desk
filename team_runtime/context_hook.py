@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -105,6 +106,27 @@ def visual_context(profile, payload, integration):
         sys.path[:] = previous
 
 
+def command_guidance(profile, payload):
+    integration = profile.get('command_context')
+    if not integration:
+        return ''
+    try:
+        module_path = Path(integration['module']).resolve()
+        sys.path.insert(0, str(module_path.parent))
+        try:
+            spec = importlib.util.spec_from_file_location('jev_command_context_hook', module_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            text = module.command_context(integration['config'], payload)
+        finally:
+            sys.path.pop(0)
+        if not isinstance(text, str) or len(text.encode()) > 2000:
+            raise ValueError('Command context exceeds bound')
+        return text
+    except (OSError, ValueError, KeyError, ImportError, RuntimeError):
+        return ''
+
+
 def build(profile, payload, integration, *, fetch=snapshot):
     if not isinstance(payload, dict):
         return None
@@ -148,11 +170,14 @@ def build(profile, payload, integration, *, fetch=snapshot):
                 data['working_memory'].append(entry)
         data['working_memory_note'] = 'Historical seed and fallible rolling analyst brief. Read full_record and relevant current sessions before planning. Timestamps and source references matter. Notifications are not priorities. Current user corrections override synthesis.'
     presentation = visual_context(profile, payload, integration)
+    commands = command_guidance(profile, payload)
     additional = presentation + '\n' + GUIDANCE + encode(data)
-    if len(additional.encode()) > 12000:
+    if commands:
+        additional += '\n' + commands
+    if len(additional.encode()) > (14001 if commands else 12000):
         raise ValueError('hook context exceeds bound')
     receipt = {'session_id': payload['session_id'], 'event': event, 'source': payload.get('source'),
-               'snapshot_id': nonce, 'fetched_at': data['fetched_at'], 'bytes': len(additional.encode()),
+               'snapshot_id': nonce, 'fetched_at': data['fetched_at'], 'bytes': len(additional.encode()), 'command_context_loaded': bool(commands),
                'scope_availability': {s['scope']: s['availability'] for s in scopes},
                'context_sha256': hashlib.sha256(additional.encode()).hexdigest()}
     return {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': additional}}, receipt
