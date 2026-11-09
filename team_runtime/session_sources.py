@@ -123,6 +123,10 @@ class LocalNativeUserSource(NativeUserSource):
                     if not found:
                         continue
                     last_turn = payload['turn_id']
+                    if registry := self.config.get('automated_input_registry'):
+                        from .proactive_inputs import is_registered_input
+                        if is_registered_input(registry, thread, item):
+                            continue
                     if item['id'] in excluded:
                         expected = entry.get('excluded_user_item_digests', self.config.get('excluded_user_item_digests', {})).get(item['id'])
                         if not expected or hashlib.sha256(json.dumps(item['content'], sort_keys=True).encode()).hexdigest() != expected:
