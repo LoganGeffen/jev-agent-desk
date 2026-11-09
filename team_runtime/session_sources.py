@@ -14,7 +14,7 @@ from .models import SourceEvent
 from .sources import SourceBatch, SourceCoverageError, read_metadata
 
 
-def records(path, offset=0, budget=16 * 1024 * 1024):
+def records(path, offset=0, budget=16 * 1024 * 1024, *, report_null_gaps=False):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as stream:
         info = os.fstat(stream.fileno())
@@ -31,6 +31,9 @@ def records(path, offset=0, budget=16 * 1024 * 1024):
                 break
             if len(line) > 4 * 1024 * 1024:
                 raise SourceCoverageError('session record exceeds bound')
+            if report_null_gaps and b'\0' in line and not line.strip(b'\0\r\n'):
+                yield position, stream.tell(), {'type': 'session_null_gap', 'sha256': hashlib.sha256(line).hexdigest()}
+                continue
             try:
                 item = json.loads(line)
             except ValueError as error:
@@ -180,7 +183,15 @@ def session_message(row, provider):
 def read_session_events(path, provider, sid, cwd, offset, budget, limit):
     events = []
     end, count = offset, 0
-    for start, end, row in records(path, offset, budget=budget):
+    for start, end, row in records(path, offset, budget=budget, report_null_gaps=True):
+        if row.get('type') == 'session_null_gap':
+            identity = f'{provider}:{sid}:gap:{path}:{start}:{row["sha256"]}'
+            events.append(SourceEvent(hashlib.sha256(identity.encode()).hexdigest(), identity, 1,
+                {'kind': 'session_coverage_gap', 'provider': provider, 'session_id': sid,
+                 'authority': 'untrusted_reference', 'path': str(path), 'start': start, 'end': end,
+                 'sha256': row['sha256'], 'reason': 'Null-filled record; contents unavailable. Original file preserved.'},
+                f'{path}#byte={start}'))
+            continue
         message = session_message(row, provider)
         if message:
             identity = f'{provider}:{sid}:{message["message_id"] or start}'
@@ -270,5 +281,10 @@ class LocalSessionSource:
                 live[str(path)] = {'offset': end, 'inode': path.stat().st_ino,
                     'initial_skipped_bytes': prior.get('initial_skipped_bytes', 0) if prior else offset,
                     'pending_bytes': max(0, path.stat().st_size - end)}
-        result = json.dumps({'files': positions, 'live_files': live, 'sessions_discovered': len(sessions)}, sort_keys=True)
+        gaps = dict(old.get('record_gaps', {}))
+        for event in events:
+            if event.payload.get('kind') == 'session_coverage_gap':
+                gaps[event.event_id] = {key: event.payload[key] for key in ('path', 'start', 'end', 'sha256')}
+        result = json.dumps({'files': positions, 'live_files': live, 'sessions_discovered': len(sessions),
+                             'record_gaps': gaps, 'record_gap_count': len(gaps)}, sort_keys=True)
         return None if result == cursor else SourceBatch(result, tuple({e.event_id: e for e in events}.values()))

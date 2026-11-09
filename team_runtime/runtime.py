@@ -1224,7 +1224,7 @@ class TeamRuntime:
                     state = {}
                 if not isinstance(state, dict): state = {}
                 item['cursor_retained'] = raw is not None
-                item['coverage'] = {key: state[key] for key in ('observation_started_at', 'covered_until', 'sessions_discovered') if key in state}
+                item['coverage'] = {key: state[key] for key in ('observation_started_at', 'covered_until', 'sessions_discovered', 'record_gap_count') if key in state}
                 scan = state.get('scan')
                 if scan:
                     item['coverage']['pending_window'] = {key: scan[key] for key in ('start', 'end')}

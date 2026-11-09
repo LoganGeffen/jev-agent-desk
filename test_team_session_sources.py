@@ -108,5 +108,33 @@ class SessionSourcesTests(unittest.TestCase):
         self.write(self.path,[meta()])
         with self.assertRaises(SourceCoverageError):list(records(self.path,99999))
 
+    def test_null_gap_is_reported_and_following_evidence_collected_without_changing_log(self):
+        from unittest.mock import patch
+        self.write(self.path, [meta()])
+        with self.path.open('ab') as stream:
+            stream.write(b'\0' * 2952 + b'\n')
+            stream.write((json.dumps({'type': 'response_item', 'payload': {'type': 'message',
+                'role': 'assistant', 'id': 'after-gap', 'content': [{'type': 'output_text', 'text': 'valid evidence'}]}}) + '\n').encode())
+        original = self.path.read_bytes()
+        config = {'codex_sessions': str(self.sessions), 'claude_projects': str(self.root/'absent'), 'current_tail': True}
+        source = LocalSessionSource('sessions', 'work', config)
+        with patch('team_runtime.session_sources.codex_threads', return_value=[
+                {'id': THREAD, 'rollout_path': str(self.path), 'cwd': '/project'}]):
+            batch = source.poll(None)
+            self.assertEqual([e.payload['kind'] for e in batch.events], ['session_coverage_gap', 'session_evidence'])
+            self.assertEqual(batch.events[1].payload['text'], 'valid evidence')
+            self.assertEqual(json.loads(batch.cursor)['record_gap_count'], 1)
+            following = source.poll(batch.cursor)
+            self.assertEqual(following.events, ())
+            self.assertEqual(json.loads(following.cursor)['record_gap_count'], 1)
+        self.assertEqual(self.path.read_bytes(), original)
+        with self.assertRaises(SourceCoverageError):
+            list(records(self.path))
+
+    def test_non_null_corruption_is_not_silently_skipped(self):
+        self.path.write_bytes(b'{broken}\n')
+        with self.assertRaises(SourceCoverageError):
+            list(records(self.path, report_null_gaps=True))
+
 
 if __name__=='__main__':unittest.main()
