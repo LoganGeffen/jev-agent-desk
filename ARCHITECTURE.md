@@ -118,6 +118,17 @@ described below, with omitted counts stated explicitly. The full records
 remain in SQLite. Source intake and the private read socket continue while analysts
 run. The supervisor owns process restart and shutdown of child processes.
 
+An optional deterministic background-supervision loop shares this process and database. Registration is a
+host control action over a private Unix socket, not a model tool. It requires an existing open Command Desk
+task plus distinct pre-existing `agent-lead` owner and reviewer runs; it never launches work. Nonterminal
+states only update the one-to-one task projection. Terminal owner and reviewer receipts are checked through
+the harness validator, and completion additionally requires a passing reviewer check bound to the exact owner
+receipt digest. Only a reviewed completion or terminal root-action blocker creates a deduplicated quiet
+inbox row. Inbox delivery attempts are durable; restart changes an unresolved attempt to uncertain and never
+reclaims it automatically. Explicit review replacement archives the old blocker without changing its delivery
+state, and a later failure gets a new notice identity. `team_context` and `team_status` expose bounded metadata and concise summaries,
+not raw worker evidence or synthetic user messages.
+
 A private Unix socket exposes bounded context/status and read-only archive retrieval for one configured scope. The
 stdio MCP bridge forwards those reads from the native Codex app. Physical voice is
 owned by that app. The bridge does not push audible notifications. A separately configured trusted

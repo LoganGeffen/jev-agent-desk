@@ -78,6 +78,26 @@ class ContextHookTests(unittest.TestCase):
         self.assertIn('PRIVATE CANARY',output['hookSpecificOutput']['additionalContext'])
         self.assertNotIn('PRIVATE CANARY',json.dumps(receipt))
 
+    def test_working_memory_mode_preserves_bounded_supervision_inbox(self):
+        memory=self.root/'memory';memory.mkdir();self.profile['working_memory']=str(memory)
+        scope={'scope':'work','availability':'available','mandate_revision':1,
+            'records':{
+                'supervised_runs':[{'record_id':1,'supervision_id':'supervision-visible',
+                    'status':'running','attention':'quiet'}],
+                'result_inbox':[{'record_id':2,'notice_id':'notice-visible','kind':'result',
+                    'status':'pending','summary':'Reviewed result ready.'}]},
+            'totals':{'supervised_runs':1,'result_inbox':1},
+            'omitted':{'supervised_runs':0,'result_inbox':0}}
+
+        output,_=build(self.profile,self.payload,{},fetch=lambda _:[scope])
+
+        context=output['hookSpecificOutput']['additionalContext']
+        self.assertIn('supervision-visible',context)
+        self.assertIn('notice-visible',context)
+        self.assertIn('Reviewed result ready.',context)
+        self.assertIn('do not narrate it',context)
+        self.assertLess(len(context.encode()),12000)
+
     def test_real_cli_entrypoint_outputs_only_hook_json_and_writes_metadata_receipt(self):
         profile=self.root/'profile.json';profile.write_text(json.dumps(self.profile))
         output=io.StringIO()

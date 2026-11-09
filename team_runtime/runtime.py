@@ -305,6 +305,8 @@ class TeamRuntime:
                 FOREIGN KEY (attempt_id) REFERENCES effect_attempts(attempt_id)
             );
         ''')
+        from .supervision import install_schema
+        install_schema(self.connection)
         self.connection.commit()
 
     @contextmanager
@@ -344,7 +346,8 @@ class TeamRuntime:
                     'UPDATE responsibilities SET next_run_at=0 WHERE responsibility_id=?',
                     (row['responsibility_id'],),
                 )
-            return cursor.rowcount
+            from .supervision import recover as recover_supervision
+            return cursor.rowcount + recover_supervision(connection)
 
     def current_cursor(self, scope: str, source_id: str) -> str | None:
         with self.lock:
@@ -1234,6 +1237,8 @@ class TeamRuntime:
                 sources.append(memory.preview(item))
             source_total = self.connection.execute('SELECT count(*) FROM source_monitor_status WHERE scope=?', (scope,)).fetchone()[0]
             responsibility_total = self.connection.execute('SELECT count(*) FROM responsibilities WHERE scope=?', (scope,)).fetchone()[0]
+            from .supervision import context_projection
+            supervision = context_projection(self.connection, scope)
             return {
                 'scope': scope,
                 'mandate_revision': self.mandate_revision(scope),
@@ -1243,9 +1248,12 @@ class TeamRuntime:
                 'tasks': task_page['records'],
                 'effects': effect_page['records'],
                 'pending_holes': hole_page['records'],
+                'supervised_runs': supervision['supervised_runs'],
+                'result_inbox': supervision['result_inbox'],
                 'context_window': {'tasks': {k:v for k,v in task_page.items() if k != 'records'},
                                    'effects': {k:v for k,v in effect_page.items() if k != 'records'},
                                    'holes': {k:v for k,v in hole_page.items() if k != 'records'},
+                                   **supervision['context_window'],
                                    'sources_total': source_total,
                                    'responsibilities_total': responsibility_total},
             }
@@ -1260,5 +1268,9 @@ class TeamRuntime:
 
     def context(self, scope: str) -> dict[str, Any]:
         with self.lock:
+            from .supervision import context_projection
+            context = memory.working_context(self.connection, scope)
+            supervision = context_projection(self.connection, scope)
+            context['context_window'].update(supervision.pop('context_window'))
             return {'scope': scope, 'mandate_revision': self.mandate_revision(scope),
-                    **memory.working_context(self.connection, scope)}
+                    **context, **supervision}
