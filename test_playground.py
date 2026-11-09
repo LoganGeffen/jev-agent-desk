@@ -133,10 +133,17 @@ class PlaygroundTests(unittest.TestCase):
         self.assertEqual({tab['id'] for tab in self.app.observe()['tabs']}, before | {created['id']})
 
     def test_agent_start_accepts_only_exact_shell_and_named_provider(self):
-        tmux(self.socket, 'set-option', '-g', 'default-shell', '/bin/sh')
-        state = self.app.create_tab('New conversation', 'workspace')
-        tab = next(tab for tab in state['tabs'] if tab['id'] == state['selected'])
-        pane = tab['panes'][0]
+        window = tmux(self.socket, 'new-window', '-d', '-P', '-F', '#{window_id}',
+                      '-t', 'tabs:', '/bin/sh')
+        deadline = time.monotonic() + 2
+        while True:
+            pane = self.app.panes(window)[0]
+            if pane['command'] == 'sh':
+                break
+            if time.monotonic() >= deadline:
+                self.fail('Disposable shell did not become ready')
+            time.sleep(.01)
+        tab = {'id': window}
         calls = []
         original = tmux
         def guarded(socket, *args, **kwargs):
