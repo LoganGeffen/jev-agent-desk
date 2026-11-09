@@ -15,8 +15,9 @@ A transition is:
 1. Revalidate source and destination thread ID, cwd, shared backend, tmux pane, process generation, and
    Codex 0.167.0 F8 key.
 2. Persist the transition generation before any external action.
-3. Stop the old thread through `thread/realtime/stop`; require its backend close plus exact media-helper
-   exit or close acknowledgement.
+3. Revalidate the exact source helper, then send F8 to that source TUI. The native client closes its own
+   media generation; require its backend close plus exact media-helper exit or close acknowledgement. The
+   controller never submits the unconditioned thread-only stop RPC itself.
 4. Send F8 only to the validated destination pane; require `thread/realtime/started` from a subscribed
    controller connection.
 5. Require the destination helper's transport, devices, and startup controls acknowledgement, bound to
@@ -25,6 +26,11 @@ A transition is:
 No device acknowledgement means `start_requested`, not `switched`. A failed return does not pop the
 return target. An unrelated realtime start becomes `conflict`; the controller never stops it. A restart
 forgets any claimed owner and requires reconciliation.
+
+Every app-server start from transition admission through commit is fenced. The one expected destination
+start is allowed; any other or duplicate start commits `conflict`, preserves the return stack, and prevents
+further effects. A missing start event after F8 remains `start_requested` because key acceptance is
+ambiguous; it is never treated as known `no_owner`.
 
 Codex 0.167.0 does not expose a query for a phone or other client call that was already active before the
 controller subscribed. Initial `no_owner` declaration is therefore an activation boundary, not discovery:
@@ -64,7 +70,8 @@ must not be migrated while it is in use.
    install -m 700 tools/codex_voice_launcher.py /home/logan/.codex/packages/standalone/releases/0.167.0-x86_64-unknown-linux-musl/codex-resources/voice/bin/codex-voice-host
    ```
 
-4. Start the controller from the configured environment. It binds only owner-private Unix sockets:
+4. Start the controller from the configured environment. It takes the owner-private lifetime lock before
+   opening state or replacing either Unix socket, so a second service refuses without disturbing the first:
 
    ```sh
    python -m team_runtime.voice_switching serve --config /private/voice-switch.json
@@ -84,6 +91,7 @@ must not be migrated while it is in use.
 
    ```sh
    python -m team_runtime.voice_switching initialize-no-owner \
+     --known-empty \
      --socket /home/logan/.local/state/jev-voice-switch/control.sock
    python -m team_runtime.voice_switching start --target orchestrator \
      --socket /home/logan/.local/state/jev-voice-switch/control.sock

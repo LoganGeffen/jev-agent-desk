@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -275,6 +276,26 @@ class StateStore:
         return self.notice(notice_id)
 
 
+class ExclusiveProcessLock:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        self.path = path
+        self.file = path.open('a+')
+        os.chmod(path, 0o600)
+        try:
+            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            self.file.close()
+            raise SwitchRefused(
+                'controller_active', 'Another voice controller already owns the process lock.',
+            ) from error
+
+    def close(self) -> None:
+        fcntl.flock(self.file, fcntl.LOCK_UN)
+        self.file.close()
+
+
 class CodexAppServer:
     def __init__(self, socket_path: Path, timeout: float = 10):
         from websockets.sync.client import unix_connect
@@ -381,9 +402,6 @@ class CodexAppServer:
             )
         return thread
 
-    def stop(self, target: Target) -> None:
-        self.call('thread/realtime/stop', {'threadId': target.thread_id})
-
     def inject_notice(self, target: Target, text: str) -> None:
         self.call('thread/inject_items', {'threadId': target.thread_id, 'items': [{
             'type': 'message', 'role': 'developer', 'content': [{'type': 'input_text', 'text': text}],
@@ -430,6 +448,13 @@ class TmuxVoiceDriver:
         self.validate(target)
         self._tmux(target, 'send-keys', '-t', target.pane_id, target.voice_key)
 
+    def stop(self, target: Target, expected_media: str) -> None:
+        if expected_media not in self.active_media_processes(target):
+            raise SwitchRefused(
+                'source_media_changed', 'The confirmed source media process is no longer the registered one.',
+            )
+        self._tmux(target, 'send-keys', '-t', target.pane_id, target.voice_key)
+
     def focus(self, target: Target) -> None:
         self.validate(target)
         self._tmux(target, 'select-window', '-t', f'{target.tmux_session}:{target.window_id}')
@@ -446,15 +471,15 @@ class TmuxVoiceDriver:
             return False
         return any(path.name == str(pid) for path in _descendant_processes(live['pid']))
 
-    def matches_telemetry(self, target: Target, event: dict[str, Any]) -> bool:
+    def matches_telemetry(self, target: Target, event: dict[str, Any],
+                          require_alive: bool = True) -> bool:
         live = self.validate(target)
-        identity = f"{event['pid']}:{event['started']}"
-        if identity not in self.active_media_processes(target):
+        if event.get('_media_helper') is not True or live['process'] not in (event.get('_ancestry') or []):
             return False
-        ancestry = event.get('_ancestry') or []
-        return live['process'] in ancestry or self.owns_process(
-            target, event['pid'], event['started'],
-        )
+        identity = f"{event['pid']}:{event['started']}"
+        if require_alive and identity not in self.active_media_processes(target):
+            return False
+        return True
 
     def active_media_processes(self, target: Target) -> set[str]:
         live = self.validate(target)
@@ -526,6 +551,15 @@ class MediaTelemetry:
                 except (OSError, ValueError, StopIteration):
                     break
             event['_ancestry'] = ancestry
+            try:
+                arguments = [os.fsdecode(value) for value in
+                             (Path('/proc') / str(event['pid']) / 'cmdline').read_bytes().split(b'\0')
+                             if value]
+                event['_media_helper'] = any(Path(value).name in {
+                    'codex-voice-host', 'codex_voice_launcher.py', 'VoicePushToTalk.exe'
+                } for value in arguments[:3])
+            except OSError:
+                event['_media_helper'] = False
             with self.condition:
                 event['_seq'] = len(self.events) + 1
                 event['_at'] = time.monotonic()
@@ -543,9 +577,10 @@ class MediaTelemetry:
                               and event['_seq'] not in checked]
                 for event in candidates:
                     checked.add(event['_seq'])
-                    matches = (driver.matches_telemetry(target, event)
-                               if hasattr(driver, 'matches_telemetry')
-                               else driver.owns_process(target, event['pid'], event['started']))
+                    matches = (driver.matches_telemetry(
+                        target, event, require_alive=kind != 'closed',
+                    ) if hasattr(driver, 'matches_telemetry')
+                        else driver.owns_process(target, event['pid'], event['started']))
                     if matches:
                         return event
                 remaining = deadline - time.monotonic()
@@ -586,8 +621,13 @@ class VoiceSwitchController:
         if recover:
             self.store.recover()
 
-    def initialize_no_owner(self) -> dict[str, Any]:
+    def initialize_no_owner(self, known_empty: bool = False) -> dict[str, Any]:
         with self.lock:
+            if known_empty is not True:
+                raise SwitchRefused(
+                    'known_empty_required',
+                    'Codex cannot enumerate calls that predate subscription; explicit known-empty bootstrap is required.',
+                )
             if self.backend.active:
                 raise SwitchRefused(
                     'out_of_band_voice', 'The app-server reports active realtime sessions; none were stopped.',
@@ -600,6 +640,11 @@ class VoiceSwitchController:
                     active_targets=sorted(active_media),
                 )
             state = self.store.initialize_no_owner()
+            state['detail'] = {
+                'declared_by': 'host',
+                'precondition': 'explicit_known_empty_after_controller_subscription',
+            }
+            self.store.save(state)
             return self._public(state)
 
     def _active_media(self) -> dict[str, set[str]]:
@@ -620,7 +665,10 @@ class VoiceSwitchController:
             'owner': owner.label if owner else None,
             'return_to': [self.registry.targets[key].label for key in state['return_stack']],
             'pending': ({key: value for key, value in pending.items()
-                         if key not in {'backend_after', 'media_after', 'source_media'}} if pending else None),
+                         if key not in {
+                             'backend_after', 'media_after', 'start_after', 'start_media_after',
+                             'source_media',
+                         }} if pending else None),
             'detail': state.get('detail'),
         }
 
@@ -686,6 +734,33 @@ class VoiceSwitchController:
         self.store.save(state)
         return state
 
+    def _started_events(self, after: int) -> list[dict[str, Any]]:
+        condition = getattr(self.backend, 'condition', None)
+        if condition:
+            with condition:
+                return [event for event in self.backend.events
+                        if event['_seq'] > after and event['method'] == 'thread/realtime/started']
+        return [event for event in self.backend.events
+                if event['_seq'] > after and event['method'] == 'thread/realtime/started']
+
+    def _transition_conflict(self, state: dict[str, Any],
+                             expected_started: int | None = None) -> dict[str, Any] | None:
+        pending = state.get('pending')
+        if not pending:
+            return None
+        started = self._started_events(pending['backend_after'])
+        conflicts = [event for event in started if event['_seq'] != expected_started]
+        if not conflicts:
+            return None
+        threads = sorted({event['params']['threadId'] for event in conflicts})
+        state.update(
+            ownership='conflict', owner_key=None, pending=None, media_process=None,
+            last_backend_seq=self.backend.sequence, last_media_seq=self.media.sequence,
+            detail={'reason': 'out_of_band_start_during_transition', 'threads': threads},
+        )
+        self.store.transition(state, 'conflict', state['detail'])
+        return {**self._public(state), 'result': 'conflict'}
+
     def _validate_transition(self, state: dict[str, Any], source: Target | None, target: Target) -> None:
         self.backend.validate(target)
         self.driver.validate(target)
@@ -722,17 +797,25 @@ class VoiceSwitchController:
             expected = 'no_owner' if source is None else 'confirmed'
             if state['ownership'] != expected or (source and state.get('owner_key') != source.key):
                 raise SwitchRefused('stale_generation', 'Voice ownership changed before the transition began.')
+            backend_before = self.backend.sequence
+            media_before = self.media.sequence
             self._validate_transition(state, source, target)
             state = self.store.begin(kind, source.key if source else None, target.key,
-                                     self.backend.sequence, self.media.sequence)
+                                     backend_before, media_before)
             pending = state['pending']
+            conflict = self._transition_conflict(state)
+            if conflict:
+                return conflict
 
             if source:
                 backend_after = self.backend.sequence
                 media_after = self.media.sequence
                 try:
-                    self.backend.stop(source)
+                    self.driver.stop(source, pending['source_media'])
                 except Exception:
+                    conflict = self._transition_conflict(state)
+                    if conflict:
+                        return conflict
                     state.update(
                         ownership='uncertain', owner_key=None, pending=None, media_process=None,
                         last_backend_seq=self.backend.sequence, last_media_seq=self.media.sequence,
@@ -740,6 +823,9 @@ class VoiceSwitchController:
                     )
                     self.store.transition(state, 'stop_uncertain', state['detail'])
                     return {**self._public(state), 'result': 'failed'}
+                conflict = self._transition_conflict(state)
+                if conflict:
+                    return conflict
                 closed = self.backend.wait(
                     'thread/realtime/closed', source.thread_id, backend_after, self.timeout,
                 )
@@ -748,6 +834,9 @@ class VoiceSwitchController:
                 )
                 if not media_closed and pending.get('source_media') and hasattr(self.media, 'process_gone'):
                     media_closed = self.media.process_gone(pending['source_media'])
+                conflict = self._transition_conflict(state)
+                if conflict:
+                    return conflict
                 if not closed or not media_closed:
                     state.update(
                         ownership='uncertain', owner_key=None, pending=None, media_process=None,
@@ -763,17 +852,24 @@ class VoiceSwitchController:
                     last_media_seq=(media_closed['_seq'] if isinstance(media_closed, dict)
                                     else self.media.sequence),
                 )
-                pending.update(stage='source_closed', backend_after=self.backend.sequence,
-                               media_after=self.media.sequence)
+                pending.update(stage='source_closed', start_media_after=self.media.sequence)
                 self.store.transition(state, 'source_closed')
 
-            pending.update(stage='start_sent', backend_after=self.backend.sequence,
-                           media_after=self.media.sequence)
+            pending.update(
+                stage='start_sent', start_after=self.backend.sequence,
+                start_media_after=self.media.sequence,
+            )
             state['pending'] = pending
             self.store.transition(state, 'start_sent')
+            conflict = self._transition_conflict(state)
+            if conflict:
+                return conflict
             try:
                 self.driver.start(target)
             except Exception as error:
+                conflict = self._transition_conflict(state)
+                if conflict:
+                    return conflict
                 state.update(
                     ownership='no_owner', owner_key=None, pending=None, media_process=None,
                     detail={'reason': 'start_key_failed', 'error': type(error).__name__},
@@ -782,21 +878,32 @@ class VoiceSwitchController:
                 return {**self._public(state), 'result': 'failed'}
 
             started = self.backend.wait(
-                'thread/realtime/started', target.thread_id, pending['backend_after'], self.timeout,
+                'thread/realtime/started', target.thread_id, pending['start_after'], self.timeout,
             )
             if not started:
                 state.update(
-                    ownership='no_owner', owner_key=None, pending=None, media_process=None,
+                    ownership='start_requested', owner_key=None, media_process=None,
                     last_backend_seq=self.backend.sequence, last_media_seq=self.media.sequence,
-                    detail={'reason': 'target_start_not_observed'},
+                    detail={'reason': 'target_start_unconfirmed'},
                 )
-                self.store.transition(state, 'failed_no_owner', state['detail'])
-                return {**self._public(state), 'result': 'failed'}
+                conflict = self._transition_conflict(state)
+                if conflict:
+                    return conflict
+                self.store.transition(state, 'start_requested', state['detail'])
+                return {**self._public(state), 'result': 'start_requested'}
 
             pending.update(stage='backend_started', started_seq=started['_seq'])
             state['last_backend_seq'] = started['_seq']
             state['pending'] = pending
-            ready = self.media.wait('ready', target, pending['media_after'], self.timeout, self.driver)
+            conflict = self._transition_conflict(state, started['_seq'])
+            if conflict:
+                return conflict
+            ready = self.media.wait(
+                'ready', target, pending['start_media_after'], self.timeout, self.driver,
+            )
+            conflict = self._transition_conflict(state, started['_seq'])
+            if conflict:
+                return conflict
             if not ready:
                 state.update(
                     ownership='start_requested', owner_key=None, media_process=None,
@@ -811,6 +918,9 @@ class VoiceSwitchController:
         pending = state['pending']
         if pending['generation'] != state['generation'] or pending['target_key'] != target.key:
             raise SwitchRefused('stale_generation', 'A stale media acknowledgement was ignored.')
+        conflict = self._transition_conflict(state, pending.get('started_seq'))
+        if conflict:
+            return conflict
         stack = list(state['return_stack'])
         if pending['kind'] == 'switch' and pending.get('source_key'):
             stack.append(pending['source_key'])
@@ -821,16 +931,23 @@ class VoiceSwitchController:
         try:
             self.driver.focus(target)
         except Exception as error:
+            conflict = self._transition_conflict(state, pending.get('started_seq'))
+            if conflict:
+                return conflict
             state.update(
                 ownership='confirmed', owner_key=target.key, return_stack=stack, pending=None,
+                last_backend_seq=pending['started_seq'],
                 last_media_seq=ready['_seq'], media_process=self._media_process(ready),
                 detail={'reason': 'voice_switched_focus_failed', 'error': type(error).__name__},
             )
             self.store.transition(state, 'committed_focus_failed', state['detail'])
             return {**self._public(state), 'result': 'switched', 'focus': 'failed'}
+        conflict = self._transition_conflict(state, pending.get('started_seq'))
+        if conflict:
+            return conflict
         state.update(
             ownership='confirmed', owner_key=target.key, return_stack=stack, pending=None,
-            last_backend_seq=self.backend.sequence, last_media_seq=ready['_seq'],
+            last_backend_seq=pending['started_seq'], last_media_seq=ready['_seq'],
             media_process=self._media_process(ready), detail=None,
         )
         self.store.transition(state, 'committed')
@@ -842,8 +959,24 @@ class VoiceSwitchController:
         if state['ownership'] != 'start_requested' or not pending:
             return
         target = self.registry.targets[pending['target_key']]
+        started_seq = pending.get('started_seq')
+        if pending.get('stage') == 'start_sent':
+            started = self.backend.wait(
+                'thread/realtime/started', target.thread_id, pending['start_after'], 0,
+            )
+            conflict = self._transition_conflict(state, started['_seq'] if started else None)
+            if conflict or not started:
+                return
+            pending.update(stage='backend_started', started_seq=started['_seq'])
+            state['last_backend_seq'] = started['_seq']
+            state['pending'] = pending
+            self.store.transition(state, 'backend_started')
+            started_seq = started['_seq']
+        conflict = self._transition_conflict(state, started_seq)
+        if conflict:
+            return
         closed = self.backend.wait(
-            'thread/realtime/closed', target.thread_id, pending.get('started_seq', 0), 0,
+            'thread/realtime/closed', target.thread_id, started_seq or 0, 0,
         )
         if closed:
             state.update(
@@ -852,8 +985,9 @@ class VoiceSwitchController:
             )
             self.store.transition(state, 'failed_no_owner', state['detail'])
             return
-        ready = self.media.wait('ready', target, pending['media_after'], 0, self.driver)
-        if ready and pending['generation'] == state['generation']:
+        ready = self.media.wait('ready', target, pending['start_media_after'], 0, self.driver)
+        conflict = self._transition_conflict(state, started_seq)
+        if ready and not conflict and pending['generation'] == state['generation']:
             self._commit(state, target, ready)
 
     @staticmethod
@@ -939,13 +1073,13 @@ def load_config(path: Path) -> dict[str, Any]:
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError(f'invalid voice switch config: {type(error).__name__}') from error
     required = {
-        'version', 'state_db', 'control_socket', 'backend_socket', 'telemetry_socket',
+        'version', 'state_db', 'lock_file', 'control_socket', 'backend_socket', 'telemetry_socket',
         'expected_codex_version', 'transition_timeout', 'targets',
     }
     if not isinstance(value, dict) or set(value) != required or value['version'] != 1:
         raise ValueError('invalid voice switch config fields or version')
     base = path.resolve().parent
-    for key in ('state_db', 'control_socket', 'backend_socket', 'telemetry_socket'):
+    for key in ('state_db', 'lock_file', 'control_socket', 'backend_socket', 'telemetry_socket'):
         candidate = Path(value[key])
         value[key] = str((base / candidate).resolve() if not candidate.is_absolute() else candidate.resolve())
     if (isinstance(value['transition_timeout'], bool)
@@ -986,8 +1120,8 @@ class ControlService:
     def dispatch(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if action == 'status' and arguments == {}:
             return self.controller.status()
-        if action == 'initialize_no_owner' and arguments == {}:
-            return self.controller.initialize_no_owner()
+        if action == 'initialize_no_owner' and arguments == {'known_empty': True}:
+            return self.controller.initialize_no_owner(known_empty=True)
         if action == 'start' and set(arguments) == {'target'}:
             return self.controller.start(arguments['target'])
         if action == 'switch' and set(arguments) <= {'target', 'purpose'} and 'target' in arguments:
@@ -1042,16 +1176,26 @@ class ControlService:
 
 def build_service(config_path: Path) -> tuple[ControlService, list[Any]]:
     config = load_config(config_path)
-    registry = Registry(config['targets'])
-    store = StateStore(Path(config['state_db']))
-    backend = CodexAppServer(Path(config['backend_socket']), config['transition_timeout'])
-    driver = TmuxVoiceDriver(config['expected_codex_version'])
-    media = MediaTelemetry(Path(config['telemetry_socket']))
-    controller = VoiceSwitchController(
-        registry, store, backend, driver, media, timeout=config['transition_timeout'],
-    )
-    service = ControlService(controller, Path(config['control_socket']))
-    return service, [media, backend, store]
+    process_lock = ExclusiveProcessLock(Path(config['lock_file']))
+    resources: list[Any] = [process_lock]
+    try:
+        registry = Registry(config['targets'])
+        store = StateStore(Path(config['state_db']))
+        resources.append(store)
+        backend = CodexAppServer(Path(config['backend_socket']), config['transition_timeout'])
+        resources.append(backend)
+        driver = TmuxVoiceDriver(config['expected_codex_version'])
+        media = MediaTelemetry(Path(config['telemetry_socket']))
+        resources.append(media)
+        controller = VoiceSwitchController(
+            registry, store, backend, driver, media, timeout=config['transition_timeout'],
+        )
+        service = ControlService(controller, Path(config['control_socket']))
+        return service, list(reversed(resources))
+    except Exception:
+        for resource in reversed(resources):
+            resource.close()
+        raise
 
 
 def inspect_target(config_path: Path, key: str) -> dict[str, Any]:
@@ -1077,9 +1221,12 @@ def main(argv: list[str] | None = None) -> int:
     inspect = subparsers.add_parser('inspect')
     inspect.add_argument('--config', type=Path, required=True)
     inspect.add_argument('--target', required=True)
-    for name in ('status', 'initialize-no-owner', 'return'):
+    for name in ('status', 'return'):
         command = subparsers.add_parser(name)
         command.add_argument('--socket', type=Path, required=True)
+    initialize = subparsers.add_parser('initialize-no-owner')
+    initialize.add_argument('--socket', type=Path, required=True)
+    initialize.add_argument('--known-empty', action='store_true', required=True)
     for name in ('start', 'switch'):
         command = subparsers.add_parser(name)
         command.add_argument('--socket', type=Path, required=True)
@@ -1104,6 +1251,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         action = arguments.command.replace('-', '_')
         payload: dict[str, Any] = {}
+        if arguments.command == 'initialize-no-owner':
+            payload['known_empty'] = arguments.known_empty
         if arguments.command in {'start', 'switch'}:
             payload['target'] = arguments.target
         if arguments.command == 'switch':

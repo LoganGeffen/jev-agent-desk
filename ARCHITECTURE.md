@@ -9,11 +9,13 @@ history and voice modules below serve both.
 
 `team_runtime.voice_switching` is separate from browser voice and from background task supervision. A
 private control service binds exact shared-app-server thread/cwd identities to exact tmux pane/process
-generations. It persists one serialized lease transition and a return stack before effects. The old native
-voice is stopped through the app-server and its exact helper must close or exit before F8 is sent to the
-validated target pane. A switch commits only after the subscribed app-server connection observes target
-start and the target helper reports transport, device and startup-control readiness. Focus follows commit;
-focus alone never changes the voice recipient.
+generations. It takes an exclusive process-lifetime lock, then persists one serialized lease transition and
+a return stack before effects. The old native voice is stopped with F8 in its revalidated source TUI, which
+owns that exact media generation; the controller does not send the app-server's unconditioned thread-only
+stop RPC. Its exact helper must close or exit before F8 is sent to the validated target pane. A switch
+commits only after the subscribed app-server connection observes the one expected target start and the
+target helper reports transport, device and startup-control readiness. Any other start in the complete
+transition interval becomes a conflict. Focus follows commit; focus alone never changes the voice recipient.
 
 Unknown readiness is `start_requested`; stop uncertainty is `uncertain`; a failed start after confirmed
 close is `no_owner`. The return stack changes only with a committed transition. Starts not admitted by the

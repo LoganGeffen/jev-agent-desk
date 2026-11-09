@@ -1,6 +1,7 @@
 {
   "version": 1,
   "state_db": "/home/logan/.local/state/jev-voice-switch/state.sqlite3",
+  "lock_file": "/home/logan/.local/state/jev-voice-switch/controller.lock",
   "control_socket": "/home/logan/.local/state/jev-voice-switch/control.sock",
   "backend_socket": "/replace/with/shared/codex-daemon.sock",
   "telemetry_socket": "/home/logan/.local/state/jev-voice-switch/telemetry.sock",

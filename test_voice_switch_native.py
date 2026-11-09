@@ -53,6 +53,7 @@ def telemetry(event):
 
 transport=False
 devices=False
+controls=False
 try:
     while True:
         size=struct.unpack('>I',exact(4))[0]
@@ -65,7 +66,7 @@ try:
         elif kind=='startTransport': response={'type':'offer','sdp':'v=synthetic-offer\r\n'}
         elif kind=='applyAnswer': transport=True; response={'type':'transportReady'}
         elif kind=='openDevices': devices=True; response={'type':'devicesOpened'}
-        elif kind=='setAudioControls': response={'type':'audioControlsApplied'}
+        elif kind=='setAudioControls': controls=True; response={'type':'audioControlsApplied'}
         elif kind=='inspectAudio': response={'type':'audioState','state':{'microphonePeak':0,'speakerPeak':0}}
         elif kind=='close':
             response={'type':'closed'}
@@ -75,9 +76,9 @@ try:
             break
         else: raise ValueError(kind)
         send(response)
-        if transport and devices:
+        if transport and devices and controls:
             telemetry('ready')
-            transport=devices=False
+            transport=devices=controls=False
 except EOFError:
     pass
 '''
@@ -307,6 +308,14 @@ supports_websockets = false
             time.sleep(.1)
         self.fail(f'native pane identity did not resolve: {last}')
 
+    def assert_disposable_environment(self, pane_id):
+        pid = self.tmux('display-message', '-p', '-t', pane_id, '#{pane_pid}').stdout.strip()
+        entries = (Path('/proc') / pid / 'environ').read_bytes().split(b'\0')
+        environment = dict(entry.split(b'=', 1) for entry in entries if b'=' in entry)
+        self.assertEqual(environment[b'CODEX_HOME'], os.fsencode(self.codex_home))
+        self.assertEqual(environment[b'HOME'], os.fsencode(self.home))
+        self.assertEqual(environment[b'NATIVE_SWITCH_DUMMY_KEY'], b'synthetic-not-a-credential')
+
     def test_cli_a_to_b_to_a_with_real_thread_and_pane_identities(self):
         setup = CodexAppServer(self.backend_socket, 10)
         self.addCleanup(setup.close)
@@ -332,6 +341,8 @@ supports_websockets = false
                  in (row.split('\t') for row in panes)}
         identity_a = self.wait_identity(found['A'][1], a)
         identity_b = self.wait_identity(found['B'][1], b)
+        self.assert_disposable_environment(found['A'][1])
+        self.assert_disposable_environment(found['B'][1])
 
         media = MediaTelemetry(self.telemetry_socket)
         self.addCleanup(media.close)
@@ -351,7 +362,7 @@ supports_websockets = false
         controller = VoiceSwitchController(
             Registry(targets), store, backend, driver, media, timeout=10, recover=False,
         )
-        controller.initialize_no_owner()
+        controller.initialize_no_owner(known_empty=True)
         started = controller.start('central')
         if started['result'] != 'switched':
             self.server_log.flush()

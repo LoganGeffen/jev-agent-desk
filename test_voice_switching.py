@@ -10,10 +10,12 @@ import unittest
 
 from team_runtime.voice_switching import (
     ControlService,
+    ExclusiveProcessLock,
     Registry,
     StateStore,
     SwitchRefused,
     Target,
+    TmuxVoiceDriver,
     VoiceSwitchController,
     request_control,
 )
@@ -118,6 +120,7 @@ class FakeMedia:
         def perform():
             with self.condition:
                 self.events.append({'event': kind, 'target': item.key,
+                                    'pid': ord(item.key), 'started': '1',
                                     '_seq': len(self.events) + 1, '_at': time.monotonic()})
                 self.condition.notify_all()
         if delay:
@@ -153,6 +156,10 @@ class FakeDriver:
         self.focused = []
         self.active_media = set()
         self.focus_fails = set()
+        self.fail_start = set()
+        self.external_on_start = None
+        self.external_on_stop = None
+        self.external_on_focus = None
 
     def validate(self, item):
         if item.key in self.wrong:
@@ -161,14 +168,29 @@ class FakeDriver:
 
     def start(self, item):
         self.validate(item)
+        if item.key in self.fail_start:
+            raise SwitchRefused('pane_identity_changed', 'start was not sent')
         self.started.append(item.key)
+        if self.external_on_start:
+            self.backend.emit('thread/realtime/started', self.external_on_start.thread_id)
         if item.key not in self.no_start:
             self.backend.emit('thread/realtime/started', item.thread_id, self.start_delay)
         if item.key not in self.no_ready:
+            self.active_media.add(item.key)
             self.media.emit('ready', item, self.ready_delay)
+
+    def stop(self, item, expected_media):
+        if expected_media not in self.active_media_processes(item):
+            raise SwitchRefused('source_media_changed', 'source media changed')
+        if self.external_on_stop:
+            self.backend.emit('thread/realtime/started', self.external_on_stop.thread_id)
+        self.active_media.discard(item.key)
+        self.backend.stop(item)
 
     def focus(self, item):
         self.validate(item)
+        if self.external_on_focus:
+            self.backend.emit('thread/realtime/started', self.external_on_focus.thread_id)
         if item.key in self.focus_fails:
             raise SwitchRefused('pane_unavailable', 'focus failed')
         self.focused.append(item.key)
@@ -196,7 +218,7 @@ class VoiceSwitchCase(unittest.TestCase):
             self.registry, self.store, self.backend, self.driver, self.media,
             timeout=.3, recover=False,
         )
-        self.controller.initialize_no_owner()
+        self.controller.initialize_no_owner(known_empty=True)
 
     def close_source(self, item, delay=0):
         self.media.emit('closed', item, delay)
@@ -289,7 +311,7 @@ class VoiceSwitchCase(unittest.TestCase):
     def test_failed_return_preserves_stack_and_leaves_explicit_no_owner(self):
         self.start_a()
         self.assertEqual(self.switch_b()['result'], 'switched')
-        self.driver.no_start.add('a')
+        self.driver.fail_start.add('a')
         self.close_source(self.targets[1])
         result = self.controller.return_()
         self.assertEqual(result['result'], 'failed')
@@ -306,6 +328,45 @@ class VoiceSwitchCase(unittest.TestCase):
         self.assertEqual(result['status'], 'uncertain')
         self.assertEqual(result['return_to'], ['Orchestrator'])
         self.assertNotIn('a', self.driver.started[2:])
+
+    def test_ambiguous_start_timeout_stays_requested_and_late_start_can_commit(self):
+        self.driver.no_start.add('a')
+        result = self.controller.start('central')
+        self.assertEqual(result['result'], 'start_requested')
+        self.assertEqual(result['status'], 'start_requested')
+        self.assertIsNotNone(result['pending'])
+        self.backend.emit('thread/realtime/started', self.targets[0].thread_id)
+        self.media.emit('ready', self.targets[0])
+        committed = self.controller.status()
+        self.assertEqual(committed['owner'], 'Orchestrator')
+
+    def test_external_start_during_target_start_commits_conflict_not_owner(self):
+        self.start_a()
+        self.driver.external_on_start = self.targets[2]
+        self.close_source(self.targets[0])
+        result = self.controller.switch('phase f')
+        self.assertEqual(result['result'], 'conflict')
+        self.assertEqual(result['status'], 'conflict')
+        self.assertIsNone(result['owner'])
+        self.assertEqual(result['return_to'], [])
+
+    def test_external_start_during_commit_focus_is_not_swallowed(self):
+        self.start_a()
+        self.driver.external_on_focus = self.targets[2]
+        self.close_source(self.targets[0])
+        result = self.controller.switch('phase f')
+        self.assertEqual(result['result'], 'conflict')
+        self.assertEqual(result['status'], 'conflict')
+        self.assertEqual(result['detail']['threads'], [self.targets[2].thread_id])
+
+    def test_same_thread_restart_at_native_stop_boundary_never_starts_target(self):
+        self.start_a()
+        self.driver.external_on_stop = self.targets[0]
+        before = self.driver.started.count('b')
+        result = self.controller.switch('phase f')
+        self.assertEqual(result['result'], 'conflict')
+        self.assertEqual(self.driver.started.count('b'), before)
+        self.assertEqual(result['detail']['threads'], [self.targets[0].thread_id])
 
     def test_out_of_band_voice_conflict_never_stops_or_hijacks_it(self):
         self.start_a()
@@ -419,6 +480,41 @@ class VoiceSwitchCase(unittest.TestCase):
         self.close_source(self.targets[1])
         returned = request_control(socket_path, 'return')
         self.assertEqual(returned['result']['owner'], 'Orchestrator')
+
+    def test_known_empty_bootstrap_is_explicit(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        store = StateStore(Path(temporary.name) / 'state.sqlite3')
+        self.addCleanup(store.close)
+        controller = VoiceSwitchController(
+            self.registry, store, self.backend, self.driver, self.media, recover=False,
+        )
+        with self.assertRaises(SwitchRefused) as caught:
+            controller.initialize_no_owner()
+        self.assertEqual(caught.exception.code, 'known_empty_required')
+
+    def test_second_process_lock_refuses_without_replacing_existing_files(self):
+        root = Path(self.temporary.name) / 'process-lock'
+        lock_path = root / 'controller.lock'
+        sentinel = root / 'control.sock'
+        first = ExclusiveProcessLock(lock_path)
+        self.addCleanup(first.close)
+        sentinel.write_text('existing-service')
+        with self.assertRaises(SwitchRefused) as caught:
+            ExclusiveProcessLock(lock_path)
+        self.assertEqual(caught.exception.code, 'controller_active')
+        self.assertEqual(sentinel.read_text(), 'existing-service')
+
+    def test_closed_media_ack_uses_ingestion_binding_after_helper_exit(self):
+        driver = object.__new__(TmuxVoiceDriver)
+        driver.validate = lambda _item: {'process': '10:20'}
+        driver.active_media_processes = lambda _item: set()
+        event = {
+            'pid': 30, 'started': '40', '_media_helper': True,
+            '_ancestry': ['30:40', '10:20'],
+        }
+        self.assertTrue(driver.matches_telemetry(self.targets[0], event, require_alive=False))
+        self.assertFalse(driver.matches_telemetry(self.targets[0], event, require_alive=True))
 
 
 if __name__ == '__main__':
