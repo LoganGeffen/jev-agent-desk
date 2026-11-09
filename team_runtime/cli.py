@@ -193,6 +193,10 @@ def main(argv: list[str] | None = None) -> int:
     register.add_argument('--reviewer-run', required=True)
     register.add_argument('--authority-ref', required=True)
     register.add_argument('--linked-task', required=True)
+    revise = supervision_actions.add_parser('revise-review')
+    revise.add_argument('--owner-run', required=True)
+    revise.add_argument('--reviewer-run', required=True)
+    revise.add_argument('--authority-ref', required=True)
     for name in ('status', 'inbox', 'claim'):
         supervision_actions.add_parser(name)
     settle = supervision_actions.add_parser('settle')
@@ -216,6 +220,12 @@ def main(argv: list[str] | None = None) -> int:
                 'authority_ref': arguments.authority_ref,
             }
             payload['linked_task_id'] = arguments.linked_task
+        elif action == 'revise-review':
+            payload = {
+                'owner_run_id': arguments.owner_run,
+                'reviewer_run_id': arguments.reviewer_run,
+                'authority_ref': arguments.authority_ref,
+            }
         elif action == 'settle':
             payload = {'notice_id': arguments.notice, 'outcome': arguments.outcome}
         else:

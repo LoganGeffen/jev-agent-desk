@@ -77,7 +77,8 @@ An optional deterministic background-supervision loop shares this process and da
 host control action over a private Unix socket, not a model tool. It requires an existing open Command Desk
 task plus distinct pre-existing `agent-lead` owner and reviewer runs; it never launches work. Nonterminal
 states only update the one-to-one task projection. Terminal owner and reviewer receipts are checked through
-the harness validator. Only a reviewed completion or terminal root-action blocker creates a deduplicated quiet
+the harness validator, and completion additionally requires a passing reviewer check bound to the exact owner
+receipt digest. Only a reviewed completion or terminal root-action blocker creates a deduplicated quiet
 inbox row. Inbox delivery attempts are durable; restart changes an unresolved attempt to uncertain and never
 reclaims it automatically. `team_context` and `team_status` expose bounded metadata and concise summaries,
 not raw worker evidence or synthetic user messages.

@@ -146,7 +146,19 @@ def build(profile, payload, integration, *, fetch=snapshot):
     data = {'snapshot_id': nonce, 'fetched_at': datetime.now(timezone.utc).isoformat(), 'scopes': scopes,
             'read_only_retrieval_sockets': profile['memory_sockets']}
     if profile.get('working_memory'):
-        data['scopes'] = [{k: v for k, v in scope.items() if k not in {'records', 'totals', 'omitted'}} for scope in scopes]
+        data['scopes'] = []
+        for scope in scopes:
+            projected = {k: v for k, v in scope.items() if k not in {'records', 'totals', 'omitted'}}
+            names = ('supervised_runs', 'result_inbox')
+            records = {name: scope.get('records', {}).get(name, []) for name in names
+                       if scope.get('records', {}).get(name)}
+            if records:
+                projected['records'] = records
+                projected['totals'] = {name: scope.get('totals', {}).get(name, len(rows))
+                                       for name, rows in records.items()}
+                projected['omitted'] = {name: scope.get('omitted', {}).get(name, 0)
+                                        for name in records}
+            data['scopes'].append(projected)
         data['working_memory'] = []
         for scope in sorted(profile['memory_sockets'], key=lambda s: s != 'work'):
             scope_budget = {'work': 5400, 'personal': 900, 'jev': 400}.get(scope, 500)

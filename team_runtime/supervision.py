@@ -22,6 +22,10 @@ NOTICE_OUTCOMES = {'delivered', 'failed', 'uncertain'}
 MAX_REQUEST_BYTES = 64 * 1024
 
 
+class EvidenceRejected(ValueError):
+    pass
+
+
 def install_schema(connection) -> None:
     connection.executescript('''
         CREATE TABLE IF NOT EXISTS supervised_runs (
@@ -51,7 +55,8 @@ def install_schema(connection) -> None:
             revision INTEGER NOT NULL,
             observation_error TEXT,
             created_at REAL NOT NULL,
-            updated_at REAL NOT NULL
+            updated_at REAL NOT NULL,
+            observed_at REAL NOT NULL
         );
         CREATE TABLE IF NOT EXISTS supervision_notices (
             notice_id TEXT PRIMARY KEY,
@@ -71,6 +76,11 @@ def install_schema(connection) -> None:
         CREATE INDEX IF NOT EXISTS supervision_notices_inbox
             ON supervision_notices(scope, status, created_at);
     ''')
+    columns = {row['name'] for row in connection.execute('PRAGMA table_info(supervised_runs)')}
+    if 'observed_at' not in columns:
+        connection.execute(
+            'ALTER TABLE supervised_runs ADD COLUMN observed_at REAL NOT NULL DEFAULT 0'
+        )
 
 
 def recover(connection) -> int:
@@ -103,13 +113,13 @@ def _run_id(value: Any) -> str:
 
 def _timestamp(value: Any) -> datetime:
     if not isinstance(value, str):
-        raise ValueError('receipt timestamp is invalid')
+        raise EvidenceRejected('receipt timestamp is invalid')
     try:
         parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
     except ValueError as error:
-        raise ValueError('receipt timestamp is invalid') from error
+        raise EvidenceRejected('receipt timestamp is invalid') from error
     if parsed.tzinfo is None:
-        raise ValueError('receipt timestamp is invalid')
+        raise EvidenceRejected('receipt timestamp is invalid')
     return parsed
 
 
@@ -140,15 +150,15 @@ def read_run(run_root: Path, run_id: str) -> dict[str, Any]:
     run, _ = _read_json(directory / 'RUN.json')
     status, _ = _read_json(directory / 'STATUS.json')
     if any(value.get('run_id') != run_id for value in (task, run, status)):
-        raise ValueError('run metadata identity changed')
+        raise EvidenceRejected('run metadata identity changed')
     mission = task.get('mission')
     if (not isinstance(mission, str) or
             task.get('mission_sha256') != hashlib.sha256(mission.encode()).hexdigest()):
-        raise ValueError('run task digest is invalid')
+        raise EvidenceRejected('run task digest is invalid')
     if Path(str(run.get('run_dir', ''))).resolve() != directory:
-        raise ValueError('run directory binding changed')
+        raise EvidenceRejected('run directory binding changed')
     if not Path(str(run.get('cwd', ''))).is_absolute():
-        raise ValueError('run working directory is invalid')
+        raise EvidenceRejected('run working directory is invalid')
     return {
         'run_id': run_id,
         'directory': directory,
@@ -184,10 +194,10 @@ class AgentLeadValidator:
             raise ValueError('agent-lead validation was unavailable') from error
         if (result.returncode != 0 or not isinstance(validation, dict) or
                 validation.get('run_id') != run['run_id'] or validation.get('valid') is not True):
-            raise ValueError('agent-lead rejected the run receipt')
+            raise EvidenceRejected('agent-lead rejected the run receipt')
         receipt, digest = _read_json(run['directory'] / 'RECEIPT.json')
         if receipt.get('run_id') != run['run_id'] or receipt.get('receipt_validated') is not True:
-            raise ValueError('validated receipt identity changed')
+            raise EvidenceRejected('validated receipt identity changed')
         return receipt, digest
 
 
@@ -296,8 +306,8 @@ class SupervisionStore:
                    (supervision_id,task_id,task_revision,title,scope,run_id,run_dir,owner_task_sha256,
                     reviewer_run_id,reviewer_run_dir,reviewer_task_sha256,authority_ref,
                     authority_principal,owner_id,owner_generation,task_status,status,attention,owner_state,
-                    reviewer_state,evidence_refs,revision,observation_error,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,'running','authorized','quiet',?,?,'[]',1,NULL,?,?)''',
+                    reviewer_state,evidence_refs,revision,observation_error,created_at,updated_at,observed_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,'running','authorized','quiet',?,?,'[]',1,NULL,?,?,0)''',
                 (supervision_id, task_id, task_revision, title, scope, owner_id, str(owner['directory']),
                  owner['task_sha256'], reviewer_id, str(reviewer['directory']), reviewer['task_sha256'],
                  authority_ref, principal.principal_id, f'agent-lead:{owner_id}',
@@ -310,14 +320,88 @@ class SupervisionStore:
 
     def runs(self, scope: str, *, active_only: bool = False, limit: int = 20) -> list[dict[str, Any]]:
         clause = " AND s.status NOT IN ('blocked','review_failed','complete')" if active_only else ''
+        order = 's.observed_at,s.created_at' if active_only else 's.updated_at DESC'
         with self.runtime.lock:
             rows = self.runtime.connection.execute(
                 f'''SELECT s.*
-                    FROM supervised_runs s
-                    WHERE s.scope=?{clause} ORDER BY s.updated_at DESC LIMIT ?''',
+                    FROM supervised_runs s WHERE s.scope=?{clause} ORDER BY {order} LIMIT ?''',
                 (scope, limit),
             ).fetchall()
         return [self._decode(row) for row in rows]
+
+    def run(self, scope: str, run_id: str) -> dict[str, Any] | None:
+        with self.runtime.lock:
+            row = self.runtime.connection.execute(
+                'SELECT * FROM supervised_runs WHERE scope=? AND run_id=?', (scope, run_id)
+            ).fetchone()
+        return self._decode(row) if row is not None else None
+
+    def mark_observed(self, supervision_id: str) -> None:
+        with self.runtime.lock, self.runtime._transaction() as connection:
+            connection.execute(
+                'UPDATE supervised_runs SET observed_at=? WHERE supervision_id=?',
+                (time.time(), supervision_id),
+            )
+
+    def revise_review(
+        self,
+        principal: UserPrincipal,
+        owner: dict[str, Any],
+        reviewer: dict[str, Any],
+        authority_ref: str,
+        linked_task: dict[str, Any],
+    ) -> dict[str, Any]:
+        if not isinstance(principal, UserPrincipal) or principal.authenticated is not True:
+            raise AuthenticationRequired('authenticated user required')
+        scope = next(iter(principal.scopes)) if len(principal.scopes) == 1 else None
+        if scope is None:
+            raise ScopeDenied('supervisor requires one fixed scope')
+        authority_ref = _text(authority_ref, 'authority reference')
+        reviewer_id = reviewer['run_id']
+        owner_id = owner['run_id']
+        if reviewer_id == owner_id:
+            raise ValueError('owner and reviewer runs must be distinct')
+        reviewer_contract = reviewer['task'].get('mission', '') + '\n' + '\n'.join(
+            item for item in reviewer['task'].get('acceptance_criteria', []) if isinstance(item, str)
+        )
+        if owner_id not in reviewer_contract:
+            raise ValueError('reviewer task is not bound to the owner run')
+        now = time.time()
+        with self.runtime.lock, self.runtime._transaction() as connection:
+            row = connection.execute(
+                'SELECT * FROM supervised_runs WHERE run_id=? AND scope=?', (owner_id, scope)
+            ).fetchone()
+            if row is None:
+                raise KeyError(owner_id)
+            if row['status'] != 'review_failed':
+                raise ValueError('review replacement requires a failed review')
+            if row['owner_task_sha256'] != owner['task_sha256']:
+                raise EvidenceRejected('registered owner task metadata changed')
+            if linked_task.get('id') != row['task_id']:
+                raise ValueError('linked command task changed')
+            conflict = connection.execute(
+                'SELECT 1 FROM supervised_runs WHERE reviewer_run_id=? LIMIT 1', (reviewer_id,)
+            ).fetchone()
+            if conflict:
+                raise ValueError('reviewer already has a supervision owner')
+            connection.execute(
+                '''UPDATE supervised_runs SET task_revision=?,title=?,reviewer_run_id=?,reviewer_run_dir=?,
+                   reviewer_task_sha256=?,authority_ref=?,authority_principal=?,task_status='review',
+                   status='awaiting_review',attention='quiet',reviewer_state=?,revision=revision+1,
+                   observation_error=NULL,updated_at=?,observed_at=0 WHERE supervision_id=?''',
+                (linked_task['revision'], linked_task['objective'], reviewer_id,
+                 str(reviewer['directory']), reviewer['task_sha256'], authority_ref,
+                 principal.principal_id, reviewer['status']['state'], now, row['supervision_id']),
+            )
+            connection.execute(
+                """UPDATE supervision_notices SET status='delivered',updated_at=?
+                   WHERE supervision_id=? AND kind='blocker' AND status!='delivered'""",
+                (now, row['supervision_id']),
+            )
+            updated = connection.execute(
+                'SELECT * FROM supervised_runs WHERE supervision_id=?', (row['supervision_id'],)
+            ).fetchone()
+        return self._decode(updated)
 
     def transition(
         self,
@@ -362,7 +446,11 @@ class SupervisionStore:
                     '''INSERT INTO supervision_notices
                        (notice_id,supervision_id,scope,kind,status,summary,evidence_refs,created_at,updated_at)
                        VALUES (?,?,?,?,?,?,?,?,?)
-                       ON CONFLICT(supervision_id,kind) DO NOTHING''',
+                       ON CONFLICT(supervision_id,kind) DO UPDATE SET
+                           notice_id=excluded.notice_id,status='pending',summary=excluded.summary,
+                           evidence_refs=excluded.evidence_refs,created_at=excluded.created_at,
+                           updated_at=excluded.updated_at
+                       WHERE supervision_notices.status='delivered' ''',
                     (f'notice_{uuid.uuid4().hex}', supervision_id, row['scope'], notice_kind,
                      'pending', summary, json.dumps(refs), now, now),
                 )
@@ -459,11 +547,24 @@ class BackgroundSupervisor:
             self.principal, owner, reviewer, arguments['authority_ref'], linked_task
         )
 
+    def revise_review(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        if set(arguments) != {'owner_run_id', 'reviewer_run_id', 'authority_ref'}:
+            raise ValueError('invalid review revision fields')
+        owner = read_run(self.run_root, arguments['owner_run_id'])
+        reviewer = read_run(self.run_root, arguments['reviewer_run_id'])
+        existing = self.store.run(self.scope, owner['run_id'])
+        if existing is None:
+            raise KeyError(owner['run_id'])
+        linked_task = self.command_registry.task(existing['task_id'])
+        return self.store.revise_review(
+            self.principal, owner, reviewer, arguments['authority_ref'], linked_task
+        )
+
     def tick(self) -> None:
         for item in self.store.runs(self.scope, active_only=True):
             try:
                 self._observe(item)
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            except EvidenceRejected as error:
                 self.store.transition(
                     item['supervision_id'], status='blocked', attention='root_action',
                     task_status='blocked', owner_state=item['owner_state'],
@@ -471,6 +572,14 @@ class BackgroundSupervisor:
                     notice_kind='blocker',
                     notice_summary=f"Supervision for {item['run_id']} needs root attention; run evidence could not be verified.",
                 )
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                self.store.transition(
+                    item['supervision_id'], status=item['status'], attention='quiet',
+                    task_status=item['task_status'], owner_state=item['owner_state'],
+                    reviewer_state=item['reviewer_state'], observation_error=type(error).__name__,
+                )
+            finally:
+                self.store.mark_observed(item['supervision_id'])
 
     def _observe(self, item: dict[str, Any]) -> None:
         owner = read_run(self.run_root, item['run_id'])
@@ -487,7 +596,7 @@ class BackgroundSupervisor:
             )
             return
         if owner_state not in TERMINAL_STATES:
-            raise ValueError('owner state is unsupported')
+            raise EvidenceRejected('owner state is unsupported')
         owner_receipt, owner_digest = self.validator.validate(owner)
         owner_ref = f"agent-lead:{owner['run_id']}:receipt:{owner_digest}"
         if owner_receipt.get('outcome') != 'complete':
@@ -505,7 +614,7 @@ class BackgroundSupervisor:
             )
             return
         if reviewer_state not in TERMINAL_STATES:
-            raise ValueError('reviewer state is unsupported')
+            raise EvidenceRejected('reviewer state is unsupported')
         reviewer_receipt, reviewer_digest = self.validator.validate(reviewer)
         reviewer_ref = f"agent-lead:{reviewer['run_id']}:receipt:{reviewer_digest}"
         refs = [owner_ref, reviewer_ref]
@@ -517,8 +626,21 @@ class BackgroundSupervisor:
                 notice_summary=f"Independent review for {owner['run_id']} did not pass; completion remains unverified.",
             )
             return
+        review_check = f"review:{owner['run_id']}:receipt:{owner_digest}"
+        verdicts = [
+            check for check in reviewer_receipt.get('checks', [])
+            if isinstance(check, dict) and check.get('name') == review_check
+        ]
+        if len(verdicts) != 1 or verdicts[0].get('status') != 'pass':
+            self.store.transition(
+                item['supervision_id'], status='review_failed', attention='root_action',
+                task_status='blocked', owner_state=owner_state, reviewer_state=reviewer_state,
+                evidence_refs=refs, notice_kind='blocker',
+                notice_summary=f"Independent review for {owner['run_id']} did not provide a receipt-bound pass verdict; completion remains unverified.",
+            )
+            return
         if _timestamp(reviewer_receipt.get('ended_at')) < _timestamp(owner_receipt.get('ended_at')):
-            raise ValueError('review ended before owner result')
+            raise EvidenceRejected('review ended before owner result')
         summary = _text(owner_receipt.get('summary'), 'owner summary', 900)
         self.store.transition(
             item['supervision_id'], status='complete', attention='result_ready', task_status='complete',
@@ -622,6 +744,8 @@ class SupervisionControl:
                 raise ValueError
             if action == 'register':
                 result = self.supervisor.register(arguments)
+            elif action == 'revise-review':
+                result = self.supervisor.revise_review(arguments)
             elif action == 'status' and not arguments:
                 result = {
                     'runs': self.supervisor.store.runs(self.supervisor.scope),
