@@ -30,16 +30,19 @@ function environment() {
   const env = {
     RTCPeerConnection: Peer, MediaStream: class { constructor(tracks) { this.tracks = tracks; } getTracks() { return this.tracks; } },
     mediaDevices: {getUserMedia: async constraints => { log.push(constraints); return {getAudioTracks: () => [track], getTracks: () => [track]}; }},
-    AudioContext: class { createMediaStreamSource() { return node; } createAnalyser() { return {...node, getFloatTimeDomainData() {}}; } async resume() {} async close() {} },
+    userGesture: () => true,
+    AudioContext: class { state = 'running'; createMediaStreamSource() { return node; } createAnalyser() { return {...node, getFloatTimeDomainData() {}}; } async resume() {} async close() { this.state = 'closed'; } },
     audio,
   };
   return {env, Peer, track, audio, log};
 }
 
 test('phone runtime answers the native voice-host protocol with default devices and no setSinkId', async () => {
-  const {createVoiceRuntime} = load();
+  const {createVoiceRuntime, createPhoneMedia} = load();
   const {env, Peer, track, audio} = environment();
-  const runtime = createVoiceRuntime(env);
+  const media = createPhoneMedia(env);
+  await media.activate();
+  const runtime = createVoiceRuntime(env, media);
   assert.deepEqual(plain(await runtime.handle({type: 'hello', protocol: 1})), {type: 'ready'});
   assert.deepEqual(plain(await runtime.handle({type: 'initializeRuntime'})), {type: 'runtimeReady'});
   assert.equal((plain(await runtime.handle({type: 'listDevices', kind: 'input'}))).devices[0].isDefault, true);
@@ -53,15 +56,19 @@ test('phone runtime answers the native voice-host protocol with default devices 
   assert.equal(track.enabled, true);
   assert.equal(audio.muted, false);
   assert.deepEqual(plain(await runtime.handle({type: 'close'})), {type: 'closed'});
+  assert.equal(track.stopped, false);
+  await media.release();
   assert.equal(track.stopped, true);
   assert.equal(Peer.last.closed, true);
   assert.equal(audio.muted, true);
 });
 
 test('a remote track arriving after close never restarts playback', async () => {
-  const {createVoiceRuntime} = load();
+  const {createVoiceRuntime, createPhoneMedia} = load();
   const {env, Peer, audio} = environment();
-  const runtime = createVoiceRuntime(env);
+  const media = createPhoneMedia(env);
+  await media.activate();
+  const runtime = createVoiceRuntime(env, media);
   await runtime.handle({type: 'startTransport'});
   await runtime.handle({type: 'close'});
   const plays = audio.plays;
@@ -72,20 +79,161 @@ test('a remote track arriving after close never restarts playback', async () => 
 });
 
 test('relay client authenticates first, tags replies by session and closes the previous session', async () => {
-  const {connectPhoneVoice} = load();
+  const {connectPhoneVoice, createPhoneMedia} = load();
   const {env, Peer} = environment();
   const sent = [];
   class Socket { static OPEN = 1; readyState = 1; constructor(url) { this.url = url; Socket.last = this; } send(text) { sent.push(JSON.parse(text)); } }
   env.WebSocket = Socket;
   const statuses = [];
-  connectPhoneVoice(env, 'ws://localhost/ws', 'secret-token', status => statuses.push(status));
+  const media = createPhoneMedia(env); await media.activate();
+  connectPhoneVoice(env, 'ws://localhost/ws', 'secret-token', status => statuses.push(status), media);
   Socket.last.onopen();
   assert.deepEqual(sent[0], {type: 'auth', token: 'secret-token'});
-  await Socket.last.onmessage({data: JSON.stringify({session: 1, request: {type: 'startTransport'}})});
+  await Socket.last.onmessage({data: JSON.stringify({session: 1, requestId: 1, request: {type: 'startTransport'}})});
   const first = Peer.last;
-  await Socket.last.onmessage({data: JSON.stringify({session: 2, request: {type: 'hello'}})});
+  await Socket.last.onmessage({data: JSON.stringify({session: 2, requestId: 2, request: {type: 'hello'}})});
   assert.equal(first.closed, true);
   assert.deepEqual(sent.slice(1).map(message => message.session), [1, 2]);
-  await Socket.last.onmessage({data: JSON.stringify({session: 2, request: {type: 'bogus'}})});
+  await Socket.last.onmessage({data: JSON.stringify({session: 2, requestId: 3, request: {type: 'bogus'}})});
   assert.equal(sent.at(-1).response.type, 'error');
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return {promise, resolve};
+}
+
+async function opened(env, media, api) {
+  const runtime = api.createVoiceRuntime(env, media);
+  await runtime.handle({type: 'startTransport'});
+  await runtime.handle({type: 'applyAnswer', sdp: 'v=answer'});
+  await runtime.handle({type: 'openDevices', selection: {}});
+  return runtime;
+}
+
+test('activation must start in gesture and late capture is stopped after cancellation', async () => {
+  const api = load(), {env, track} = environment();
+  env.userGesture = () => false;
+  const media = api.createPhoneMedia(env);
+  await assert.rejects(media.activate(), /gesture/);
+  env.userGesture = () => true;
+  const gate = deferred();
+  env.mediaDevices.getUserMedia = () => gate.promise;
+  const activating = media.activate();
+  await media.release();
+  gate.resolve({getTracks: () => [track], getAudioTracks: () => [track]});
+  await assert.rejects(activating, /cancelled/);
+  assert.equal(track.stopped, true);
+  assert.throws(media.acquire, /activation required/);
+});
+
+test('ordinary session replacement retains capture and running audio context without another gesture', async () => {
+  const api = load(), {env, track, log} = environment();
+  const media = api.createPhoneMedia(env); await media.activate();
+  const firstContext = media.acquire().context;
+  env.userGesture = () => false;
+  const a = await opened(env, media, api);
+  await a.close();
+  const b = await opened(env, media, api);
+  await b.close();
+  const returned = await opened(env, media, api);
+  assert.equal(log.length, 1);
+  assert.equal(media.acquire().context, firstContext);
+  assert.equal(firstContext.state, 'running');
+  assert.equal(track.stopped, false);
+  await returned.close(); await media.release();
+  assert.equal(track.stopped, true);
+  assert.equal(firstContext.state, 'closed');
+});
+
+test('close during replaceTrack prevents obsolete devicesOpened and does not create a new context', async () => {
+  const api = load(), {env, Peer, track} = environment();
+  const media = api.createPhoneMedia(env); await media.activate();
+  const context = media.acquire().context;
+  const runtime = api.createVoiceRuntime(env, media);
+  await runtime.handle({type: 'startTransport'}); await runtime.handle({type: 'applyAnswer', sdp: 'v=answer'});
+  const gate = deferred(); Peer.last.transceiver.sender.replaceTrack = () => gate.promise;
+  const pending = runtime.handle({type: 'openDevices', selection: {}});
+  await runtime.close(); gate.resolve();
+  await assert.rejects(pending, /session closed/);
+  assert.equal(track.enabled, false);
+  assert.equal(media.acquire().context, context);
+  await media.release();
+});
+
+test('close during delayed answer never reports transportReady', async () => {
+  const api = load(), {env, Peer} = environment();
+  const media = api.createPhoneMedia(env); await media.activate();
+  const runtime = api.createVoiceRuntime(env, media); await runtime.handle({type: 'startTransport'});
+  const gate = deferred(); Peer.last.setRemoteDescription = () => gate.promise;
+  const pending = runtime.handle({type: 'applyAnswer', sdp: 'v=answer'});
+  await runtime.close(); gate.resolve();
+  await assert.rejects(pending, /session closed/);
+  await media.release();
+});
+
+test('stale sessions and duplicate requests cannot close current peer or emit a new response', async () => {
+  const api = load(), {env, Peer} = environment();
+  const media = api.createPhoneMedia(env); await media.activate();
+  const sent = [], statuses = [];
+  class Socket { static OPEN = 1; readyState = 1; send(text) { sent.push(JSON.parse(text)); } }
+  env.WebSocket = Socket;
+  const socket = api.connectPhoneVoice(env, 'ws://localhost', 'synthetic', s => statuses.push(s), media);
+  await socket.onmessage({data: JSON.stringify({type: 'attached'})});
+  await socket.onmessage({data: JSON.stringify({session: 2, requestId: 1, request: {type: 'startTransport'}})});
+  const current = Peer.last;
+  await socket.onmessage({data: JSON.stringify({session: 1, requestId: 2, request: {type: 'close'}})});
+  await socket.onmessage({data: JSON.stringify({session: 2, requestId: 1, request: {type: 'close'}})});
+  assert.equal(current.closed, false);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].requestId, 1);
+  assert.equal(statuses.includes('in voice'), false);
+  assert.equal(statuses[0], 'paired; waiting for session');
+  socket.onclose();
+  assert.equal(current.closed, true);
+  assert.throws(media.acquire, /activation required/);
+});
+
+test('late answer callback cannot change new runtime status or send an obsolete response', async () => {
+  const api = load(), {env, Peer} = environment();
+  const media = api.createPhoneMedia(env); await media.activate();
+  const sent = [], statuses = [];
+  class Socket { static OPEN = 1; readyState = 1; send(text) { sent.push(JSON.parse(text)); } }
+  env.WebSocket = Socket;
+  const socket = api.connectPhoneVoice(env, 'ws://localhost', 'synthetic', s => statuses.push(s), media);
+  await socket.onmessage({data: JSON.stringify({session: 1, requestId: 1, request: {type: 'startTransport'}})});
+  const gate = deferred(); Peer.last.setRemoteDescription = () => gate.promise;
+  const pending = socket.onmessage({data: JSON.stringify({session: 1, requestId: 2, request: {type: 'applyAnswer', sdp: 'v=answer'}})});
+  await socket.onmessage({data: JSON.stringify({session: 2, requestId: 3, request: {type: 'hello'}})});
+  gate.resolve(); await pending;
+  assert.deepEqual(sent.map(s => [s.session, s.requestId]), [[1, 1], [2, 3]]);
+  assert.equal(statuses.at(-1), 'session connected');
+  socket.onclose();
+});
+
+test('suspended context and denied playback never produce devicesOpened', async () => {
+  const api = load(), {env, Peer, audio} = environment();
+  const media = api.createPhoneMedia(env); await media.activate();
+  const runtime = api.createVoiceRuntime(env, media);
+  await runtime.handle({type: 'startTransport'}); await runtime.handle({type: 'applyAnswer', sdp: 'v=answer'});
+  media.acquire().context.state = 'suspended';
+  await assert.rejects(runtime.handle({type: 'openDevices', selection: {}}), /activation required/);
+  await runtime.close(); await media.release();
+  const next = api.createPhoneMedia(env); await next.activate();
+  const second = api.createVoiceRuntime(env, next);
+  await second.handle({type: 'startTransport'}); await second.handle({type: 'applyAnswer', sdp: 'v=answer'});
+  Peer.last.ontrack({track: {kind: 'audio'}});
+  audio.play = async () => { throw new Error('gesture required'); };
+  await assert.rejects(second.handle({type: 'openDevices', selection: {}}), /gesture required/);
+  await second.close(); await next.release();
+});
+
+test('device loss is surfaced on native inspectAudio poll', async () => {
+  const api = load(), {env, track} = environment();
+  const media = api.createPhoneMedia(env); await media.activate();
+  const runtime = await opened(env, media, api);
+  await track.onended();
+  await assert.rejects(runtime.handle({type: 'inspectAudio'}), /activation required/);
+  await runtime.close();
 });

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hmac
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -83,6 +84,8 @@ class Relay:
         self.session = 0
         self.helper_active = False
         self.pending: asyncio.Future | None = None
+        self.request_id = 0
+        self.pending_id = None
 
     async def phone_connection(self, websocket) -> None:
         try:
@@ -104,6 +107,7 @@ class Relay:
                 message = json.loads(raw)
                 # Replies for an ended or different session are dropped: late media answers never apply.
                 if (isinstance(message, dict) and message.get('session') == self.session
+                        and message.get('requestId') == self.pending_id
                         and self.helper_active and self.pending and not self.pending.done()
                         and isinstance(message.get('response'), dict)):
                     self.pending.set_result(message['response'])
@@ -129,18 +133,27 @@ class Relay:
                     break
                 request = json.loads(await reader.readexactly(length))
                 self.pending = asyncio.get_running_loop().create_future()
-                await phone.send(json.dumps({'session': session, 'request': request}))
+                self.request_id += 1
+                self.pending_id = self.request_id
+                await phone.send(json.dumps({'session': session, 'requestId': self.pending_id, 'request': request}))
                 response = await asyncio.wait_for(self.pending, REQUEST_TIMEOUT)
                 writer.write(encode(response))
                 await writer.drain()
         except Exception:
             pass
         finally:
+            if self.pending is not None:
+                if self.pending.done() and not self.pending.cancelled():
+                    self.pending.exception()
+                elif not self.pending.done():
+                    self.pending.cancel()
             self.pending = None
+            self.pending_id = None
             self.helper_active = False
             if self.phone is phone:
                 try:
-                    await phone.send(json.dumps({'session': session, 'request': {'type': 'close'}}))
+                    self.request_id += 1
+                    await phone.send(json.dumps({'session': session, 'requestId': self.request_id, 'request': {'type': 'close'}}))
                 except Exception:
                     pass
             writer.close()
@@ -167,16 +180,30 @@ async def serve(port: int, token: str, socket_path: Path, ready=None) -> None:
 
     socket_path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(socket_path.parent, 0o700)
-    if socket_path.exists():
-        socket_path.unlink()
-    unix = await asyncio.start_unix_server(relay.helper_connection, path=str(socket_path))
-    os.chmod(socket_path, 0o600)
-    async with websocket_serve(relay.phone_connection, '127.0.0.1', port, process_request=request,
-                               max_size=MAX_FRAME * 2) as server:
-        if ready:
-            ready(server.sockets[0].getsockname()[1], relay)
-        async with unix:
-            await asyncio.Future()
+    lock_path = socket_path.with_name(socket_path.name + '.lock')
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError('phone relay already owns socket') from error
+        if socket_path.exists():
+            socket_path.unlink()
+        unix = await asyncio.start_unix_server(relay.helper_connection, path=str(socket_path))
+        os.chmod(socket_path, 0o600)
+        try:
+            async with websocket_serve(relay.phone_connection, '127.0.0.1', port, process_request=request,
+                                       max_size=MAX_FRAME * 2) as server:
+                if ready:
+                    ready(server.sockets[0].getsockname()[1], relay)
+                async with unix:
+                    await asyncio.Future()
+        finally:
+            unix.close()
+            await unix.wait_closed()
+            socket_path.unlink(missing_ok=True)
+    finally:
+        os.close(descriptor)
 
 
 def select(endpoint: str, socket_path: Path | None) -> dict:

@@ -1,14 +1,61 @@
-// Phone browser as the media endpoint of a native Codex voice session. Codex on the laptop keeps the
-// thread, credentials and signalling; this page only answers the voice-host protocol with WebRTC media.
-// Adapted from the installed Windows bridge page; phones use default devices and may lack setSinkId.
-function createVoiceRuntime(env) {
-  const {RTCPeerConnection, MediaStream, mediaDevices, AudioContext, audio} = env;
+function createPhoneMedia(env) {
+  let stream = null, context = null, generation = 0, activating = false;
+  async function activate() {
+    if (stream || activating) throw new Error('media already activated');
+    if (!env.userGesture()) throw new Error('user gesture required');
+    activating = true;
+    const current = ++generation;
+    const nextContext = new env.AudioContext();
+    context = nextContext;
+    try {
+      const resumed = nextContext.resume();
+      const captured = env.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true,
+        noiseSuppression: true, autoGainControl: true}, video: false});
+      // Observe resume rejection immediately while the permission prompt remains pending.
+      const resumeResult = resumed.then(() => null, error => error);
+      const next = await captured;
+      next.getTracks().forEach(track => { track.enabled = false; });
+      if (generation !== current) {
+        next.getTracks().forEach(track => track.stop());
+        throw new Error('activation cancelled');
+      }
+      stream = next;
+      stream.getTracks().forEach(track => { track.onended = () => release(); });
+      const resumeError = await resumeResult;
+      if (generation !== current) throw new Error('activation cancelled');
+      if (resumeError) throw resumeError;
+      if (context.state !== 'running') throw new Error('audio activation requires gesture');
+      return acquire();
+    } catch (error) {
+      if (generation === current) await release();
+      throw error;
+    } finally { if (generation === current) activating = false; }
+  }
+  function acquire() {
+    if (!stream || !context || context.state !== 'running' ||
+        stream.getAudioTracks().some(track => track.readyState === 'ended')) throw new Error('media activation required');
+    return {stream, context};
+  }
+  function mute() { if (stream) stream.getTracks().forEach(track => { track.enabled = false; }); }
+  async function release() {
+    ++generation; activating = false;
+    const oldContext = context; context = null;
+    if (stream) stream.getTracks().forEach(track => { track.onended = null; track.enabled = false; track.stop(); });
+    stream = null;
+    env.audio.muted = true; env.audio.pause(); env.audio.srcObject = null;
+    if (oldContext) await oldContext.close();
+  }
+  return {activate, acquire, mute, release};
+}
+
+function createVoiceRuntime(env, media) {
+  const {RTCPeerConnection, MediaStream, audio} = env;
   let peer = null, channel = null, input = null, incoming = null, context = null;
   let answered = false, closed = false, muted = true, suppressed = true, failure = null;
   let inputMeter = null, outputMeter = null, readyResolve, readyReject;
   const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
   ready.catch(() => {});
-  function check() { if (failure) throw new Error(failure); }
+  function check() { if (closed) throw new Error('session closed'); if (failure) throw new Error(failure); }
   function meter(stream) {
     const source = context.createMediaStreamSource(stream);
     const analyser = context.createAnalyser();
@@ -28,12 +75,12 @@ function createVoiceRuntime(env) {
     if (closed) return;
     closed = true; muted = suppressed = true;
     audio.muted = true;
-    if (input) input.getTracks().forEach(track => { track.enabled = false; track.stop(); });
+    media.mute();
     if (peer) peer.close();
     audio.srcObject = null;
     audio.pause();
     clearMeter(inputMeter); clearMeter(outputMeter);
-    if (context) await context.close();
+    readyReject(new Error('session closed'));
   }
   async function handle(message) {
     const kind = message.type;
@@ -50,7 +97,7 @@ function createVoiceRuntime(env) {
       peer.addTransceiver('audio', {direction: 'sendrecv'});
       channel = peer.createDataChannel('oai-events');
       channel.onopen = () => readyResolve();
-      channel.onclose = () => { if (!closed) { failure = 'data channel closed'; readyReject(new Error(failure)); } };
+      channel.onclose = () => { if (!closed) { failure = 'data channel closed'; close(); } };
       peer.ondatachannel = event => event.channel.close();
       peer.ontrack = event => {
         // A track that arrives after close must never restart playback.
@@ -58,13 +105,14 @@ function createVoiceRuntime(env) {
         incoming = new MediaStream([event.track]);
         audio.srcObject = incoming;
         audio.muted = suppressed;
-        audio.play().catch(() => { failure = 'speaker playback unavailable'; });
+        audio.play().catch(() => { if (!closed) failure = 'speaker playback unavailable'; });
         if (context) { clearMeter(outputMeter); outputMeter = meter(incoming); }
       };
       peer.onconnectionstatechange = () => {
-        if (!closed && peer.connectionState === 'failed') failure = 'transport failed';
+        if (!closed && ['failed', 'disconnected', 'closed'].includes(peer.connectionState)) { failure = 'transport failed'; close(); }
       };
-      await peer.setLocalDescription(await peer.createOffer());
+      const offer = await peer.createOffer(); check();
+      await peer.setLocalDescription(offer); check();
       if (peer.iceGatheringState !== 'complete') {
         await new Promise((resolve, reject) => {
           const timer = setTimeout(() => { peer.removeEventListener('icegatheringstatechange', changed); reject(new Error('ICE gathering timeout')); }, 10000);
@@ -73,14 +121,17 @@ function createVoiceRuntime(env) {
           changed();
         });
       }
+      check();
       return {type: 'offer', sdp: peer.localDescription.sdp};
     }
     if (kind === 'applyAnswer') {
       if (!peer || answered || typeof message.sdp !== 'string' || message.sdp.length > 65536) throw new Error('invalid answer');
-      await peer.setRemoteDescription({type: 'answer', sdp: message.sdp});
+      await peer.setRemoteDescription({type: 'answer', sdp: message.sdp}); check();
       let timer;
-      const result = await Promise.race([ready.then(() => true), new Promise(resolve => { timer = setTimeout(() => resolve(false), 20000); })]);
-      clearTimeout(timer);
+      let result;
+      try { result = await Promise.race([ready.then(() => true), new Promise(resolve => { timer = setTimeout(() => resolve(false), 20000); })]); }
+      finally { clearTimeout(timer); }
+      check();
       if (!result) return {type: 'transportTimedOut'};
       answered = true;
       return {type: 'transportReady'};
@@ -89,23 +140,22 @@ function createVoiceRuntime(env) {
       if (!answered || input || closed) throw new Error('invalid device state');
       const selection = message.selection || {};
       if (selection.channel != null && (selection.channel.length !== 1 || selection.channel[0] !== 1)) throw new Error('browser capture supports mono only');
-      input = await mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true,
-        noiseSuppression: true, autoGainControl: true}, video: false});
+      const devices = media.acquire();
+      input = devices.stream; context = devices.context;
       const track = input.getAudioTracks()[0];
       track.enabled = false;
-      track.onended = () => { if (!closed) failure = 'microphone ended'; };
       const transceiver = peer.getTransceivers().find(t => t.receiver.track.kind === 'audio');
-      await transceiver.sender.replaceTrack(track);
-      context = new AudioContext();
-      await context.resume();
+      await transceiver.sender.replaceTrack(track); check();
+      media.acquire();
       inputMeter = meter(input);
       if (incoming) outputMeter = meter(incoming);
       audio.muted = true;
-      if (incoming) await audio.play();
+      if (incoming) { await audio.play(); check(); }
       return {type: 'devicesOpened'};
     }
     if (kind === 'setAudioControls') {
       if (!input || closed) throw new Error('devices not open');
+      media.acquire();
       const c = message.controls || {};
       if (typeof c.microphoneMuted !== 'boolean' || typeof c.speakerSuppressed !== 'boolean') throw new Error('invalid controls');
       muted = c.microphoneMuted; suppressed = c.speakerSuppressed;
@@ -113,36 +163,52 @@ function createVoiceRuntime(env) {
       audio.muted = suppressed;
       return {type: 'audioControlsApplied'};
     }
-    if (kind === 'inspectAudio') return {type: 'audioState', state: {microphonePeak: peak(inputMeter, !muted), speakerPeak: peak(outputMeter, !suppressed)}};
+    if (kind === 'inspectAudio') {
+      if (input) media.acquire();
+      return {type: 'audioState', state: {microphonePeak: peak(inputMeter, !muted), speakerPeak: peak(outputMeter, !suppressed)}};
+    }
     if (kind === 'close') { await close(); return {type: 'closed'}; }
     throw new Error('unknown request');
   }
   return {handle, close, get closed() { return closed; }};
 }
 
-// One relay connection; each Codex voice session is a numbered runtime and replies carry that number,
-// so a reply for an ended session is dropped by the relay instead of reaching a newer one.
-function connectPhoneVoice(env, url, token, onStatus) {
+function connectPhoneVoice(env, url, token, onStatus, media) {
   const socket = new env.WebSocket(url);
-  let session = null, runtime = null;
-  socket.onopen = () => { socket.send(JSON.stringify({type: 'auth', token})); onStatus('connecting'); };
-  socket.onclose = () => { if (runtime) runtime.close(); runtime = null; onStatus('disconnected'); };
+  let session = 0, requestId = 0, runtime = null, disconnected = false;
+  socket.onopen = () => { socket.send(JSON.stringify({type: 'auth', token})); onStatus('pairing'); };
+  socket.onclose = () => {
+    disconnected = true;
+    if (runtime) runtime.close(); runtime = null;
+    media.release(); onStatus('disconnected; activate to reconnect');
+  };
   socket.onmessage = async event => {
-    const message = JSON.parse(event.data);
-    if (message.type === 'attached') { onStatus('ready'); return; }
-    if (typeof message.session !== 'number' || !message.request) return;
-    if (message.session !== session) {
-      if (runtime) await runtime.close();
-      session = message.session;
-      runtime = createVoiceRuntime(env);
+    if (disconnected) return;
+    let message;
+    try { message = JSON.parse(event.data); } catch { socket.close(); return; }
+    if (message.type === 'attached') { onStatus('paired; waiting for session'); return; }
+    if (!Number.isSafeInteger(message.session) || message.session < session ||
+        !Number.isSafeInteger(message.requestId) || message.requestId < 1 || !message.request) return;
+    if (message.session > session) {
+      if (runtime) runtime.close();
+      session = message.session; requestId = 0;
+      runtime = createVoiceRuntime(env, media);
     }
+    if (!runtime || message.requestId <= requestId) return;
+    requestId = message.requestId;
     const current = runtime;
     let response;
-    try { response = await current.handle(message.request); } catch (error) { response = {type: 'error', message: String(error.message || error).slice(0, 200)}; }
-    onStatus(current.closed ? 'ready' : 'in voice');
-    if (socket.readyState === env.WebSocket.OPEN) socket.send(JSON.stringify({session: message.session, response}));
+    try { response = await current.handle(message.request); }
+    catch (error) { response = {type: 'error', message: String(error.message || error).slice(0, 200)}; }
+    if (disconnected || current !== runtime || message.session !== session || message.requestId !== requestId) return;
+    const statuses = {ready: 'session connected', runtimeReady: 'session initialized', offer: 'connecting media',
+      transportReady: 'transport connected; opening devices', devicesOpened: 'devices configured; awaiting controls',
+      audioControlsApplied: 'media controls applied', transportTimedOut: 'transport timed out',
+      closed: 'paired; waiting for session', error: 'media unavailable; activation may be required'};
+    if (statuses[response.type]) onStatus(statuses[response.type]);
+    if (socket.readyState === env.WebSocket.OPEN) socket.send(JSON.stringify({session, requestId, response}));
   };
   return socket;
 }
 
-if (typeof module !== 'undefined') module.exports = {createVoiceRuntime, connectPhoneVoice};
+if (typeof module !== 'undefined') module.exports = {createPhoneMedia, createVoiceRuntime, connectPhoneVoice};

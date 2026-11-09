@@ -58,9 +58,9 @@ class FakePhone:
                         continue
                     if self.stale_first:
                         self.stale_first = False
-                        self.ws.send(json.dumps({'session': message['session'] + 99,
+                        self.ws.send(json.dumps({'session': message['session'] + 99, 'requestId': message['requestId'],
                                                  'response': {'type': 'offer', 'sdp': 'stale'}}))
-                    self.ws.send(json.dumps({'session': message['session'],
+                    self.ws.send(json.dumps({'session': message['session'], 'requestId': message['requestId'],
                                              'response': ANSWERS[message['request']['type']]}))
             except ConnectionClosed:
                 pass
@@ -157,6 +157,45 @@ class PhoneBridgeTests(unittest.TestCase):
         second = self.helper()
         self.assertEqual(self.exchange(second, {'type': 'hello'}), {'type': 'ready'})
         self.assertEqual(phone.received[-1]['session'], 2)
+
+    def test_same_session_duplicate_reply_cannot_fulfill_later_request(self):
+        phone = FakePhone(self.port, answer=False)
+        self.addCleanup(phone.close)
+        phone.attached()
+        process = self.helper()
+        process.stdin.write(frame({'type': 'hello'}))
+        process.stdin.flush()
+        first = json.loads(phone.ws.recv(timeout=5))
+        phone.ws.send(json.dumps({'session': first['session'], 'requestId': first['requestId'],
+                                  'response': {'type': 'ready'}}))
+        self.assertEqual(phone_voice_bridge.read_frame(process.stdout), {'type': 'ready'})
+        process.stdin.write(frame({'type': 'startTransport'}))
+        process.stdin.flush()
+        second = json.loads(phone.ws.recv(timeout=5))
+        self.assertEqual(first['session'], second['session'])
+        self.assertNotEqual(first['requestId'], second['requestId'])
+        phone.ws.send(json.dumps({'session': first['session'], 'requestId': first['requestId'],
+                                  'response': {'type': 'ready'}}))
+        phone.ws.send(json.dumps({'session': second['session'], 'requestId': second['requestId'],
+                                  'response': ANSWERS['startTransport']}))
+        self.assertEqual(phone_voice_bridge.read_frame(process.stdout), ANSWERS['startTransport'])
+
+    def test_second_relay_refuses_before_unlinking_live_socket(self):
+        inode = self.socket.stat().st_ino
+        token_file = Path(self.temporary.name) / 'token'
+        token_file.write_text(TOKEN)
+        token_file.chmod(0o600)
+        result = subprocess.run([sys.executable, str(BRIDGE), 'serve', '--port', '0',
+                                 '--token-file', str(token_file), '--socket', str(self.socket)],
+                                capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'already owns socket', result.stderr)
+        self.assertEqual(self.socket.stat().st_ino, inode)
+        phone = FakePhone(self.port)
+        self.addCleanup(phone.close)
+        self.assertEqual(phone.attached(), {'type': 'attached'})
+        phone.run()
+        self.assertEqual(self.exchange(self.helper(), {'type': 'hello'}), {'type': 'ready'})
 
     def test_phone_disconnect_fails_session_without_replay(self):
         phone = FakePhone(self.port, answer=False)

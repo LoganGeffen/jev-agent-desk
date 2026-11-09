@@ -503,7 +503,7 @@ supports_websockets = false
                 for raw in phone:
                     message = json.loads(raw)
                     seen.append((message['session'], message['request']['type']))
-                    phone.send(json.dumps({'session': message['session'],
+                    phone.send(json.dumps({'session': message['session'], 'requestId': message['requestId'],
                                            'response': answers[message['request']['type']]}))
             except Exception:
                 pass
