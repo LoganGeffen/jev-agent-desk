@@ -43,6 +43,13 @@ retried and never starts audio when no voice is confirmed. Acceptance is recorde
 heard, delivered or task-complete. The supervisor remains the sole owner of run state and receipt
 validation.
 
+`team_runtime.voice_notice_bridge` connects that supervisor status protocol to the voice notice action.
+Only explicitly mapped supervision IDs and fresh matching evidence are eligible; result notices require
+the supervisor's reviewed-complete state and both receipt references. A separate durable attempt ledger
+prevents replay after uncertainty. The bridge leaves the supervisor inbox untouched because voice/context
+submission is not proof the user heard a result. Without activity observations, the controller keeps
+the notice in home context rather than assuming silence.
+
 ## Persistent team runtime (opt-in)
 
 `team_runtime` is an isolated foundation beside the two existing request paths. It

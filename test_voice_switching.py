@@ -54,7 +54,7 @@ class FakeBackend:
         self.inject_fails = False
         self.voiced = []
         self.voice_fails = False
-        self.speaking = {}
+        self.speaking = {'a': 0, 'b': 0}
         self.connected = True
 
     @property
@@ -724,6 +724,23 @@ class VoiceSwitchCase(unittest.TestCase):
         self.assertEqual(first['voice'], 'voice_uncertain')
         self.backend.voice_fails = False
         self.controller.deliver_due_notices()
+        self.assertEqual(self.backend.voiced, [])
+
+    def test_disconnected_notice_is_held_without_consuming_voice_attempt(self):
+        self.start_a()
+        self.backend.connected = False
+        result = self.notice('disconnected')
+        self.assertEqual(result['voice_held'], 'backend_disconnected')
+        self.assertEqual(self.store.load()['ownership'], 'unknown')
+        self.assertEqual(self.store.notice('disconnected')['voice_state'], 'awaiting_gap')
+        self.assertEqual(self.backend.voiced, [])
+
+    def test_missing_activity_keeps_notice_in_context_only(self):
+        self.start_a()
+        self.backend.speaking.clear()
+        result = self.notice('unknown-activity')
+        self.assertEqual(result['voice_held'], 'activity_unknown')
+        self.assertEqual(len(self.backend.injected), 1)
         self.assertEqual(self.backend.voiced, [])
 
 

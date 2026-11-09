@@ -12,7 +12,9 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import team_runtime.voice_switching as switching
 from team_runtime.voice_switching import MediaTelemetry, SwitchRefused
 from tools.codex_voice_launcher import proxy
 
@@ -230,6 +232,41 @@ class ExactMediaReleaseTests(unittest.TestCase):
         self.assertNotIn(identity, self.media.handles)
         with self.assertRaises(SwitchRefused):
             self.media.release(self.target, identity)
+
+    def test_registry_replacement_cannot_retarget_inflight_release(self):
+        first, identity = self.launch()
+        second, replacement = self.launch()
+        original = switching.pidfd_send_signal
+
+        def interleave(fd, signum):
+            self.media._drop_handle(identity)
+            self.media._bind_handle(second.pid, replacement)
+            original(fd, signum)
+
+        with patch.object(switching, 'pidfd_send_signal', interleave):
+            self.media.release(self.target, identity)
+        self.assertEqual(first.wait(timeout=5), 0)
+        self.assertIsNone(second.poll())
+        self.assertEqual(self.exchange(second, {'type': 'hello'}), {'type': 'ready'})
+
+    def test_repeated_release_does_not_interrupt_helper_cleanup(self):
+        pid_file = Path(self.temporary.name) / 'helper.pid'
+        self.helper.write_text(f'#!{sys.executable}\nimport os,time\n'
+                               f'open({str(pid_file)!r}, "w").write(str(os.getpid()))\n'
+                               'time.sleep(30)\n')
+        environment = {**os.environ, 'HOME': str(self.home), 'CODEX_VOICE_WINDOWS_HELPER': str(self.helper)}
+        process = subprocess.Popen([sys.executable, str(LAUNCHER)], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, env=environment)
+        self.addCleanup(self.reap, process)
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        child = int(pid_file.read_text())
+        process.send_signal(signal.SIGUSR1)
+        time.sleep(.1)
+        process.send_signal(signal.SIGUSR1)
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertFalse(Path(f'/proc/{child}').exists())
 
 
 if __name__ == '__main__':

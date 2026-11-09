@@ -712,16 +712,18 @@ class MediaTelemetry:
     def release(self, target: Target, identity: str) -> None:
         """Ask exactly the confirmed media incarnation to close; any failure means nothing was signalled."""
         with self.condition:
-            fd = self.handles.get(identity)
-        if fd is None:
-            raise SwitchRefused('source_media_changed', 'No bound handle exists for the confirmed media process.',
-                                target=target.label)
+            bound = self.handles.get(identity)
+            if bound is None:
+                raise SwitchRefused('source_media_changed', 'No bound handle exists for the confirmed media process.',
+                                    target=target.label)
+            fd = os.dup(bound)
         try:
             pidfd_send_signal(fd, RELEASE_SIGNAL)
         except OSError as error:
-            self._drop_handle(identity)
             raise SwitchRefused('source_media_changed', 'The confirmed media process is no longer running.',
                                 target=target.label) from error
+        finally:
+            os.close(fd)
 
     @staticmethod
     def process_gone(identity: str) -> bool:
@@ -1319,7 +1321,11 @@ class VoiceSwitchController:
             # Quiet hours keep the orchestrator context only; no speech is queued for the morning.
             self.store.set_voice_state([row['notice_id'] for row in waiting], 'held_quiet')
             return {'voice_held': 'quiet_hours'}
-        state = self.store.load() if not getattr(self.backend, 'connected', True) else self._reconcile_out_of_band()
+        try:
+            self._require_backend()
+        except SwitchRefused:
+            return {'voice_held': 'backend_disconnected'}
+        state = self._reconcile_out_of_band()
         if state['ownership'] != 'confirmed' or not state.get('owner_key'):
             # A later start is a user action; a late notice must never be the reason audio begins.
             return {'voice_held': 'no_confirmed_voice'}
@@ -1330,6 +1336,8 @@ class VoiceSwitchController:
                 return self._defer(remaining)
         owner = self.registry.targets[state['owner_key']]
         speaking = getattr(self.backend, 'last_speaking', lambda _target: None)(owner)
+        if speaking is None:
+            return {'voice_held': 'activity_unknown'}
         if speaking is not None:
             remaining = speaking + policy['speaking_grace_seconds'] - time.monotonic()
             if remaining > 0:

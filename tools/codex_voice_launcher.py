@@ -17,6 +17,7 @@ class Released(Exception):
 
 
 def release(_signum, _frame):
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
     raise Released
 
 

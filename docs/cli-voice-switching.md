@@ -37,8 +37,10 @@ perform it only with all clients known quiet.
 
 ## Orchestrator notices
 
-The background supervisor may pass one claimed `result` (validated receipt required) or `blocker` to the
-`notice` action. Source text is ignored; labels are restricted to short names. Delivery has two tiers:
+`team_runtime.voice_notice_bridge` reads the background supervisor's private status socket and submits
+fresh reviewed results or blockers for explicitly mapped supervision IDs. It matches notice evidence to
+the current supervised run and requires both owner and reviewer receipt references for results. Source
+text is ignored; labels come from the authorized topic map. Delivery has two tiers:
 
 - **Orchestrator context.** A host template goes into the `home` thread with `thread/inject_items`
   (`context_queued`). This reaches that backing model on its next turn only.
@@ -50,8 +52,22 @@ The background supervisor may pass one claimed `result` (validated receipt requi
   Expired notices are dropped. No line is sent when no voice is confirmed, so a late notice never starts
   audio. `voice_submitted` means the realtime session accepted it, not that anyone heard it.
 
-The supervisor adapter must settle a claim as `uncertain`, not `delivered`, and must not retry. Routine
-progress and bare idle events are not accepted.
+The bridge never claims or settles the supervisor inbox: that remains available to the orchestrator.
+Its separate durable attempt ledger prevents repeat submission, including after a timeout or restart.
+Routine progress, bare idle events, unmapped work and notices older than ten minutes do not trigger it.
+Disconnected voice or missing activity observations retain context without attempting speech. Activity
+events are not physical silence measurements; natural timing of the voice model remains unverified.
+
+After installing the existing background-supervision service, map its authorized `supervision_id` values
+to short labels in a private JSON file, then run this separate foreground service (or supervise it normally):
+
+```sh
+python -m team_runtime.voice_notice_bridge --supervisor /private/supervision.sock \
+  --controller /private/control.sock --topics /private/voice-topics.json \
+  --state /private/voice-notice-attempts.sqlite
+```
+
+`--once` executes one intake pass. This bridge does not install or register the supervisor itself.
 
 ## Phone as microphone and speaker
 
@@ -68,9 +84,9 @@ python tools/phone_voice_bridge.py select phone --socket ~/.local/state/jev-voic
 ```
 
 The relay listens on 127.0.0.1 only. Reach it from the phone through a private tunnel that ends on
-loopback, such as an SSH local forward from an iOS SSH client to `localhost:8765` (Safari treats
-`http://localhost` as a secure context for the microphone) or a private HTTPS tailnet proxy. Open
-`/phone#token=TOKEN` and tap the button once. One phone can attach at a time; a wrong token is refused;
+loopback. A private HTTPS proxy or iOS SSH local forward is a candidate transport; actual Safari secure
+context, cross-app tunnel persistence and background audio require physical verification. Open
+`/phone#token=TOKEN` and explicitly enable microphone/audio. One phone can attach at a time; a wrong token is refused;
 replies for an ended session are dropped; a phone disconnect ends that voice session without replay.
 Selection applies to the next voice start and never moves an active call.
 `select laptop` restores the Windows bridge.
