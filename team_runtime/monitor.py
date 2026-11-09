@@ -143,6 +143,7 @@ class TeamMonitor:
         poll_seconds: float,
         role_seconds: float,
         max_workers: int = 2,
+        supervisor: Any | None = None,
     ):
         if not isinstance(scope, str) or not scope.strip():
             raise ValueError('scope must be a non-empty string')
@@ -165,6 +166,7 @@ class TeamMonitor:
             source_ids.add(source.source_id)
         self.scheduler = TeamScheduler(runtime, provider, max_workers=max_workers, event_limit=32)
         self.socket = ReadSocket(runtime, socket_path, scope)
+        self.supervisor = supervisor
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -176,16 +178,24 @@ class TeamMonitor:
                     f'monitor:{self.scope}:{role}', self.scope, role, self.role_seconds, 0
                 )
             self.socket.start()
+            if self.supervisor:
+                self.supervisor.start()
             next_poll = 0.0
+            next_supervision = 0.0
             while not self.stop_event.is_set():
                 self.scheduler.collect_completed()
                 now = time.monotonic()
                 if now >= next_poll:
                     self._poll_sources()
                     next_poll = now + self.poll_seconds
+                if self.supervisor and now >= next_supervision:
+                    self.supervisor.tick()
+                    next_supervision = now + self.supervisor.poll_seconds
                 self.scheduler.submit_due(time.time(), require_events=True)
                 self.stop_event.wait(min(0.1, max(0.0, next_poll - time.monotonic())))
         finally:
+            if self.supervisor:
+                self.supervisor.stop()
             self.scheduler.close()
             self.socket.stop()
             for source in self.sources:

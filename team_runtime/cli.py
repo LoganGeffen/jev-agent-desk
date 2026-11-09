@@ -26,8 +26,9 @@ def load_service_config(path: Path) -> dict[str, Any]:
     required = {
         'db', 'socket', 'scope', 'poll_seconds', 'role_seconds', 'provider_timeout', 'sources'
     }
-    if set(config) - {'working_memory'} != required:
-        raise ValueError(f'service config fields must be {sorted(required)}')
+    allowed = required | {'working_memory', 'supervision'}
+    if set(config) - allowed or required - set(config):
+        raise ValueError(f'service config fields must include {sorted(required)}')
     if not isinstance(config['scope'], str) or not config['scope'].strip():
         raise ValueError('scope must be a non-empty string')
     for field in ('poll_seconds', 'role_seconds', 'provider_timeout'):
@@ -49,6 +50,35 @@ def load_service_config(path: Path) -> dict[str, Any]:
         config[field] = str(resolved.resolve())
     if config['db'] == config['socket']:
         raise ValueError('db and socket paths must differ')
+    supervision = config.get('supervision')
+    if supervision is not None:
+        if not isinstance(supervision, dict):
+            raise ValueError('supervision must be an object')
+        required_supervision = {
+            'socket', 'run_root', 'agent_lead', 'command_cli', 'command_config',
+            'poll_seconds', 'principal_id'
+        }
+        if set(supervision) - (required_supervision | {'agent_lead_config'}) or required_supervision - set(supervision):
+            raise ValueError(f'supervision fields must include {sorted(required_supervision)}')
+        if (isinstance(supervision['poll_seconds'], bool) or
+                not isinstance(supervision['poll_seconds'], (int, float)) or
+                supervision['poll_seconds'] <= 0):
+            raise ValueError('supervision poll_seconds must be positive')
+        if not isinstance(supervision['principal_id'], str) or not supervision['principal_id'].strip():
+            raise ValueError('supervision principal_id must be non-empty')
+        for field in ('socket', 'run_root', 'agent_lead', 'agent_lead_config',
+                      'command_cli', 'command_config'):
+            if field not in supervision:
+                continue
+            value = supervision[field]
+            if not isinstance(value, str) or not value:
+                raise ValueError(f'supervision {field} must be a path string')
+            resolved = Path(value)
+            if not resolved.is_absolute():
+                resolved = path.resolve().parent / resolved
+            supervision[field] = str(resolved.resolve())
+        if supervision['socket'] in {config['db'], config['socket']}:
+            raise ValueError('supervision socket must have a distinct path')
     return config
 
 
@@ -67,6 +97,10 @@ def run_service(
         provider_factory = lambda timeout: CodexProvider(timeout=timeout, working_memory=config.get('working_memory'))
     runtime = TeamRuntime(config['db'])
     try:
+        supervisor = None
+        if config.get('supervision'):
+            from .supervision import BackgroundSupervisor
+            supervisor = BackgroundSupervisor(runtime, config['supervision'], config['scope'])
         monitor = TeamMonitor(
             runtime,
             source_factory(config),
@@ -75,6 +109,7 @@ def run_service(
             socket_path=config['socket'],
             poll_seconds=config['poll_seconds'],
             role_seconds=config['role_seconds'],
+            supervisor=supervisor,
         )
         previous_handlers = {name: signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM)}
         for name in previous_handlers:
@@ -150,6 +185,19 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument('--config', type=Path, required=True)
     rollover = subparsers.add_parser('rollover', help='run the host-owned interactive conversation continuity controller')
     rollover.add_argument('--config', type=Path, required=True)
+    supervision = subparsers.add_parser('supervision', help='operate the private background-supervision inbox')
+    supervision.add_argument('--socket', type=Path, required=True)
+    supervision_actions = supervision.add_subparsers(dest='supervision_action', required=True)
+    register = supervision_actions.add_parser('register')
+    register.add_argument('--owner-run', required=True)
+    register.add_argument('--reviewer-run', required=True)
+    register.add_argument('--authority-ref', required=True)
+    register.add_argument('--linked-task', required=True)
+    for name in ('status', 'inbox', 'claim'):
+        supervision_actions.add_parser(name)
+    settle = supervision_actions.add_parser('settle')
+    settle.add_argument('--notice', required=True)
+    settle.add_argument('--outcome', choices=['delivered', 'failed', 'uncertain'], required=True)
     arguments = parser.parse_args(argv)
     if arguments.command == 'demo':
         print(json.dumps(run_demo(arguments.db), indent=2, ensure_ascii=False))
@@ -158,4 +206,19 @@ def main(argv: list[str] | None = None) -> int:
     elif arguments.command == 'rollover':
         from .rollover import run
         run(arguments.config)
+    elif arguments.command == 'supervision':
+        from .supervision import request
+        action = arguments.supervision_action
+        if action == 'register':
+            payload = {
+                'owner_run_id': arguments.owner_run,
+                'reviewer_run_id': arguments.reviewer_run,
+                'authority_ref': arguments.authority_ref,
+            }
+            payload['linked_task_id'] = arguments.linked_task
+        elif action == 'settle':
+            payload = {'notice_id': arguments.notice, 'outcome': arguments.outcome}
+        else:
+            payload = {}
+        print(json.dumps(request(arguments.socket, action, payload), indent=2, ensure_ascii=False))
     return 0

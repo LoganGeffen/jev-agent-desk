@@ -30,6 +30,12 @@ Codex sign-in. Each role consumes evidence independently; unchanged polls do not
 start new inference. Source status includes last success, errors and coverage.
 The native Codex app supplies voice. No separate audio frontend is needed.
 
+An optional background supervisor tracks explicitly registered `agent-lead` owner/reviewer pairs after the
+initiating conversation returns. It reuses the monitor database and Command Desk task identity, keeps routine
+progress silent, and places only reviewed results or actionable failures in a deduplicated quiet inbox. It
+never launches workers or writes to a conversation. Configuration, root behavior, activation and rollback are
+in [docs/background-supervision.md](docs/background-supervision.md).
+
 ```sh
 python -m team_runtime serve --config /absolute/path/to/config.json
 python -m unittest test_team_runtime test_team_runtime_review test_team_native_probe \
