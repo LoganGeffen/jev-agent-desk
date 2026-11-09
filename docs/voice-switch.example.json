@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "state_db": "/home/logan/.local/state/jev-voice-switch/state.sqlite3",
   "lock_file": "/home/logan/.local/state/jev-voice-switch/controller.lock",
   "control_socket": "/home/logan/.local/state/jev-voice-switch/control.sock",
@@ -7,11 +7,22 @@
   "telemetry_socket": "/home/logan/.local/state/jev-voice-switch/telemetry.sock",
   "expected_codex_version": "codex-cli 0.167.0",
   "transition_timeout": 10,
+  "home": "orchestrator",
+  "notice_policy": {
+    "timezone": "America/New_York",
+    "quiet_start_hour": 22,
+    "quiet_end_hour": 8,
+    "cooldown_seconds": 600,
+    "speaking_grace_seconds": 4,
+    "voice_mode": "aware"
+  },
   "targets": [
     {
       "key": "orchestrator",
       "label": "Orchestrator",
-      "aliases": ["central"],
+      "aliases": [
+        "central"
+      ],
       "thread_id": "01a1a70f-2b79-7ae0-9fd9-344989a63e25",
       "cwd": "/replace/with/project",
       "backend_mode": "shared",
@@ -26,7 +37,10 @@
     {
       "key": "phase-f",
       "label": "Phase F",
-      "aliases": ["phase f", "kevelin prep"],
+      "aliases": [
+        "phase f",
+        "kevelin prep"
+      ],
       "thread_id": "01a1bdf2-d161-7b23-9e80-7cfc52b54afd",
       "cwd": "/replace/with/phase-f-project",
       "backend_mode": "shared",

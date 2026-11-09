@@ -10,23 +10,38 @@ history and voice modules below serve both.
 `team_runtime.voice_switching` is separate from browser voice and from background task supervision. A
 private control service binds exact shared-app-server thread/cwd identities to exact tmux pane/process
 generations. It takes an exclusive process-lifetime lock, then persists one serialized lease transition and
-a return stack before effects. The old native voice is stopped with F8 in its revalidated source TUI, which
-owns that exact media generation; the controller does not send the app-server's unconditioned thread-only
-stop RPC. Its exact helper must close or exit before F8 is sent to the validated target pane. A switch
-commits only after the subscribed app-server connection observes the one expected target start and the
-target helper reports transport, device and startup-control readiness. Any other start in the complete
-transition interval becomes a conflict. Focus follows commit; focus alone never changes the voice recipient.
+a return stack before effects.
 
-Unknown readiness is `start_requested`; stop uncertainty is `uncertain`; a failed start after confirmed
-close is `no_owner`. The return stack changes only with a committed transition. Starts not admitted by the
-controller become conflicts and are never stopped automatically. Service restart discards claimed ownership
-because an old app-server event stream cannot prove current device ownership.
+The old voice is released through a Linux pidfd that the controller opened when that exact media launcher
+reported readiness. The signal can reach only that process incarnation; if it has exited, nothing is
+signalled and the transition fails with `unknown` ownership. The launcher closes its media helper and Codex
+then stops its own realtime session. Neither the unconditioned thread-only stop RPC nor an F8 toggle is used
+for stopping. F8 is sent only to start the validated target pane. A switch commits only after the subscribed
+app-server connection observes the one expected target start and the target launcher reports transport,
+device and startup-control readiness. Any other start in the complete transition interval becomes a
+conflict. Focus follows commit; focus alone never changes the voice recipient.
 
-`team_runtime.voice_switch_mcp` exposes only explicit switch, return and status calls. The controller never
-sends user text, starts agent work or interrupts a turn. Its background-supervisor seam accepts validated
-result/blocker notice identities but ignores source text. Quiet `inject_items` acceptance is recorded as
-`context_queued`, never realtime-updated, delivered, heard or task-complete. The supervisor remains the sole
-owner of run state and receipt validation.
+Unknown readiness is `start_requested`; an ambiguous F8 submission also stays `start_requested` and is
+never resent; only a refusal before the key is sent becomes `no_owner`. Stop uncertainty is `uncertain`.
+The return stack changes only with a committed transition. Starts not admitted by the controller become
+conflicts and are never stopped automatically. A lost app-server subscription or a service restart discards
+claimed ownership because missed events cannot be reconstructed; reactivation needs a known-empty bootstrap.
+
+The media endpoint is chosen per voice start. By default the launcher forwards to the Windows bridge. An
+owner-only selection file can name `tools/phone_voice_bridge.py helper`, which relays the same framed
+protocol to one authenticated phone page (`phone-voice.html`) over a loopback-only relay. The phone owns
+only WebRTC media; Codex on the laptop keeps the thread, credentials and signalling, so switching and its
+fences are unchanged. Replies are tagged by relay session, so a late phone reply cannot affect a newer one.
+
+`team_runtime.voice_switch_mcp` exposes explicit switch, return, status and notice-hold calls. The
+controller never sends user text, starts agent work or interrupts a turn. Its background-supervisor seam
+accepts validated result/blocker notice identities and ignores source text. Each notice goes into the
+orchestrator (home) thread with `inject_items`; separately, one coalesced host-template line goes into the
+live voice session that currently owns voice (`thread/realtime/appendText`, developer role). The live line
+waits for quiet hours, a user hold, a cooldown and a short gap after observed realtime activity. It is never
+retried and never starts audio when no voice is confirmed. Acceptance is recorded as submitted, never as
+heard, delivered or task-complete. The supervisor remains the sole owner of run state and receipt
+validation.
 
 ## Persistent team runtime (opt-in)
 

@@ -1,42 +1,79 @@
 # Native CLI voice switching
 
 This slice moves Codex's existing native voice between exact CLI conversations. It does not create a
-voice proxy, persona, prompt router, or replacement session. The native TUI remains the only media
-owner and the app-server remains the thread owner.
+voice proxy, persona, prompt router, or replacement session. The native TUI remains the only voice client
+and the app-server remains the thread owner. The user always talks to the real thread with its own context.
 
 ## Boundary
 
 `team_runtime.voice_switching` owns one serialized lease, a durable return stack, exact thread/backend/tmux
 bindings, and a private loopback control socket. `team_runtime.voice_switch_mcp` exposes only
-`voice_switch`, `voice_return`, and `voice_switch_status` to the native conversation.
+`voice_switch`, `voice_return`, `voice_switch_status` and `voice_notices` to the native conversation.
 
 A transition is:
 
 1. Revalidate source and destination thread ID, cwd, shared backend, tmux pane, process generation, and
    Codex 0.167.0 F8 key.
 2. Persist the transition generation before any external action.
-3. Revalidate the exact source helper, then send F8 to that source TUI. The native client closes its own
-   media generation; require its backend close plus exact media-helper exit or close acknowledgement. The
-   controller never submits the unconditioned thread-only stop RPC itself.
+3. Release the source through the pidfd opened when its exact media launcher reported readiness. The
+   kernel delivers the signal only to that process incarnation; an exited or replaced launcher means
+   nothing is signalled and the transition stops with `unknown` ownership. The launcher closes its helper,
+   Codex stops its own realtime session, and the controller requires the backend close plus the launcher's
+   close acknowledgement or exit. No F8 toggle or thread-only stop RPC is used for stopping.
 4. Send F8 only to the validated destination pane; require `thread/realtime/started` from a subscribed
-   controller connection.
-5. Require the destination helper's transport, devices, and startup controls acknowledgement, bound to
+   controller connection. A failure after validation is ambiguous: the result stays `start_requested`, the
+   key is never resent, and a later exact start plus readiness can still commit.
+5. Require the destination launcher's transport, devices, and startup controls acknowledgement, bound to
    the destination pane process tree. Only then commit the owner and return stack and focus the pane.
 
-No device acknowledgement means `start_requested`, not `switched`. A failed return does not pop the
-return target. An unrelated realtime start becomes `conflict`; the controller never stops it. A restart
-forgets any claimed owner and requires reconciliation.
-
-Every app-server start from transition admission through commit is fenced. The one expected destination
-start is allowed; any other or duplicate start commits `conflict`, preserves the return stack, and prevents
-further effects. A missing start event after F8 remains `start_requested` because key acceptance is
-ambiguous; it is never treated as known `no_owner`.
+Every app-server start from admission through commit is fenced: the one expected destination start is
+allowed; any other start becomes `conflict` and is never stopped. A lost app-server subscription makes
+every later decision fail closed (`backend_disconnected`); a mid-transition loss records `uncertain`.
+Restart the service and declare known-empty voice again. Each result reports `timing_ms` per stage.
 
 Codex 0.167.0 does not expose a query for a phone or other client call that was already active before the
 controller subscribed. Initial `no_owner` declaration is therefore an activation boundary, not discovery:
-perform it only with all clients known quiet. The controller also refuses initialization when it observes
-an app-server realtime owner or a media helper in any registered CLI pane. Once subscribed, every observed
-out-of-band start becomes `conflict` and is never stopped automatically.
+perform it only with all clients known quiet.
+
+## Orchestrator notices
+
+The background supervisor may pass one claimed `result` (validated receipt required) or `blocker` to the
+`notice` action. Source text is ignored; labels are restricted to short names. Delivery has two tiers:
+
+- **Orchestrator context.** A host template goes into the `home` thread with `thread/inject_items`
+  (`context_queued`). This reaches that backing model on its next turn only.
+- **Live voice.** One coalesced host line goes into whichever session currently owns voice, using
+  `thread/realtime/appendText` with the developer role (`voice_mode: "aware"`) or spoken host text
+  (`voice_mode: "speak"`). In another session the line says it is from the orchestrator, tells the session
+  not to act on it, and suggests "back to the orchestrator" at a natural pause. It waits for: no user hold
+  (`voice_notices`), outside quiet hours, the cooldown, and a short gap after observed realtime activity.
+  Expired notices are dropped. No line is sent when no voice is confirmed, so a late notice never starts
+  audio. `voice_submitted` means the realtime session accepted it, not that anyone heard it.
+
+The supervisor adapter must settle a claim as `uncertain`, not `delivered`, and must not retry. Routine
+progress and bare idle events are not accepted.
+
+## Phone as microphone and speaker
+
+`tools/phone_voice_bridge.py` lets a phone browser be the media endpoint of the same native sessions. SSH or
+any other tunnel carries only the page and signalling; audio flows over WebRTC from the phone. Codex
+credentials, the thread and the controller stay on the laptop.
+
+```sh
+umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/.config/jev-voice/phone-token
+python tools/phone_voice_bridge.py serve --port 8765 \
+  --token-file ~/.config/jev-voice/phone-token \
+  --socket ~/.local/state/jev-voice-switch/phone-relay.sock
+python tools/phone_voice_bridge.py select phone --socket ~/.local/state/jev-voice-switch/phone-relay.sock
+```
+
+The relay listens on 127.0.0.1 only. Reach it from the phone through a private tunnel that ends on
+loopback, such as an SSH local forward from an iOS SSH client to `localhost:8765` (Safari treats
+`http://localhost` as a secure context for the microphone) or a private HTTPS tailnet proxy. Open
+`/phone#token=TOKEN` and tap the button once. One phone can attach at a time; a wrong token is refused;
+replies for an ended session are dropped; a phone disconnect ends that voice session without replay.
+Selection applies to the next voice start and never moves an active call.
+`select laptop` restores the Windows bridge.
 
 ## Activation after review
 
@@ -49,7 +86,8 @@ must not be migrated while it is in use.
    codex -c 'tui.terminal_title=["session-id"]' resume THREAD_ID --remote unix:///path/to/codex-daemon.sock
    ```
 
-2. Copy `docs/voice-switch.example.json` to a private owner-only directory. Fill the exact daemon and tmux
+2. Copy `docs/voice-switch.example.json` to a private owner-only directory. Set `home` to the
+   orchestrator key and review `notice_policy`. Fill the exact daemon and tmux
    sockets, cwd, window/pane IDs, and `process` value (`pane_pid:start_ticks`). Keep a standalone-owned
    thread as `backend_mode: "standalone"`; the controller will refuse it. Verify every final binding:
 
@@ -58,8 +96,9 @@ must not be migrated while it is in use.
    python -m team_runtime.voice_switching inspect --config /private/voice-switch.json --target phase-f
    ```
 
-3. Install the reviewed telemetry candidate with voice stopped. Back up both current files first. The
-   candidate transparently forwards the existing framed helper protocol and adds only a readiness datagram.
+3. Install the reviewed launcher with voice stopped. Back up both current files first. The launcher
+   transparently forwards the existing framed helper protocol, adds readiness/close datagrams, honours the
+   release signal from the controller, and reads the optional owner-only media endpoint selection.
 
    ```sh
    cp -p /home/logan/.local/lib/codex-windows-voice/upgrade-0.167.0/launch.py \
@@ -98,25 +137,14 @@ must not be migrated while it is in use.
    ```
 
 After `result: "switched"`, natural requests such as “switch to Phase F” and “back to the orchestrator”
-use the MCP tools. `start_requested`, `conflict`, `uncertain`, and `no_owner` are not successful switches.
-
-## Background-supervisor seam
-
-The controller does not observe runs or duplicate supervisor task state. The supervisor owner may pass one
-claimed `result` or `blocker` notice to the `notice` CLI action. Results require a validated receipt. The
-controller expires first, deduplicates by `notice_id`, ignores all source text, and injects only a bounded
-host template into the current backing thread.
-
-`context_queued` means only that `thread/inject_items` accepted next-turn backing-model context. It is not
-realtime voice context, delivery to the user, task completion, or speech. Therefore the supervisor adapter
-must settle that claim as `uncertain`, not `delivered`; it must not retry automatically. Rejection before
-submission maps to `failed`, and a submission exception maps to `uncertain`. Routine progress and bare idle
-events are not accepted as result notices.
+use the MCP tools. `start_requested`, `conflict`, `uncertain`, `unknown` and `no_owner` are not
+successful switches.
 
 ## Rollback
 
-Stop native voice and stop the controller. Restore the two backed-up 0.167.0 helper files, remove the
-`native_voice_switch` MCP entry, and reopen the CLI conversations at an idle point. The controller database
+Stop native voice and stop the controller and any phone relay. Run `select laptop` (or delete
+`~/.local/state/jev-voice-switch/media-endpoint.json`). Restore the two backed-up 0.167.0 helper files,
+remove the `native_voice_switch` MCP entry, and reopen the CLI conversations at an idle point. The controller database
 and sockets may remain for inspection; deleting them is not required. Rollback does not alter thread
 history or interrupt agent work.
 
@@ -131,7 +159,11 @@ codex mcp remove native_voice_switch
 ## Verification boundary
 
 Automated tests use a disposable shared app-server, real Codex 0.167.0 TUI panes and real thread/process
-identities, the native F8 path, a loopback synthetic model/realtime provider, and a mock media helper. They
-prove A→B→A routing and background-turn continuity without opening a microphone or speaker. They do not
-prove the Windows bridge's physical microphone, sustained playback, human listening quality, iPhone
-switching, or behavior after a future Codex update. Those remain physical activation checks.
+identities, the native F8 path, the staged launcher with real pidfd release, a loopback synthetic
+model/realtime provider, and a synthetic media bridge or synthetic phone client. They prove A→B→A routing,
+background-turn continuity, live-voice notice arrival on the destination's realtime sideband
+(`session.context.append`), and the phone relay path without opening a microphone or speaker. Measured
+`timing_ms` covers control and synthetic media only. They do not prove the Windows bridge's physical
+microphone, sustained playback, human listening quality, whether the voice model mentions a notice, iPhone
+Safari capture/background/route behavior, native iPhone task switching, or behavior after a future Codex
+update. Those remain physical activation checks.

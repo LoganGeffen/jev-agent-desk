@@ -45,6 +45,18 @@ TOOLS = [
         'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
         'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True},
     },
+    {
+        'name': 'voice_notices',
+        'description': (
+            'Hold or resume gentle orchestrator notices in live voice when the user asks for quiet or '
+            'for updates again. Held notices stay in the orchestrator context and are never discarded.'
+        ),
+        'inputSchema': {
+            'type': 'object', 'properties': {'hold': {'type': 'boolean'}},
+            'required': ['hold'], 'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True},
+    },
 ]
 
 
@@ -95,6 +107,10 @@ def handle(message: dict, socket_path: Path) -> dict | None:
             if arguments != {}:
                 raise ValueError('voice_switch_status takes no arguments')
             action = 'status'
+        elif name == 'voice_notices':
+            if not isinstance(arguments, dict) or set(arguments) != {'hold'} or not isinstance(arguments['hold'], bool):
+                raise ValueError('voice_notices takes exactly one boolean hold')
+            action = 'hold_notices'
         else:
             raise ValueError('unknown tool')
         try:

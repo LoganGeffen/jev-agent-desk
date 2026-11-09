@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jev phone voice</title>
+<style>
+  body { font: 18px system-ui, sans-serif; margin: 2rem; text-align: center; }
+  button { font-size: 1.2rem; padding: 1rem 2rem; }
+  #status { margin-top: 1.5rem; color: #555; }
+</style>
+</head>
+<body>
+<p>Audio for the conversation that currently owns voice on the laptop.</p>
+<button id="enable">Use this phone for voice</button>
+<div id="status">not connected</div>
+<script src="phone-voice.js"></script>
+<script>
+  const status = document.getElementById('status');
+  const audio = new Audio();
+  audio.autoplay = true;
+  audio.playsInline = true;
+  audio.muted = true;
+  document.body.appendChild(audio);
+  // The token travels in the fragment, which browsers never send in HTTP requests.
+  const token = new URLSearchParams(location.hash.slice(1)).get('token') || '';
+  history.replaceState(null, '', location.pathname);
+  document.getElementById('enable').onclick = async () => {
+    // A user gesture grants microphone permission and unlocks playback; the stream is released at once.
+    const probe = await navigator.mediaDevices.getUserMedia({audio: true, video: false});
+    probe.getTracks().forEach(track => track.stop());
+    audio.play().catch(() => {});
+    const env = {RTCPeerConnection, MediaStream, mediaDevices: navigator.mediaDevices, AudioContext, audio, WebSocket};
+    const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+    connectPhoneVoice(env, url, token, text => { status.textContent = text; });
+  };
+</script>
+</body>
+</html>

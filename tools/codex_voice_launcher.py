@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import stat
 import struct
@@ -11,8 +12,17 @@ import subprocess
 import sys
 
 
+class Released(Exception):
+    pass
+
+
+def release(_signum, _frame):
+    raise Released
+
+
 WINDOWS_HELPER = '/mnt/c/Users/logan/AppData/Local/CodexVoiceBridge/browser-runtime-0.167.0/VoicePushToTalk.exe'
 TELEMETRY_SOCKET = Path.home() / '.local/state/jev-voice-switch/telemetry.sock'
+ENDPOINT_FILE = Path.home() / '.local/state/jev-voice-switch/media-endpoint.json'
 MAX_FRAME = 131072
 
 
@@ -92,6 +102,7 @@ def proxy(helper, arguments, input_stream=None, output_stream=None, telemetry_so
     process = subprocess.Popen(
         [helper, *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     )
+    released = False
     transport_ready = False
     devices_opened = False
     controls_applied = False
@@ -123,7 +134,16 @@ def proxy(helper, arguments, input_stream=None, output_stream=None, telemetry_so
                 ready_emitted = True
         process.stdin.close()
         return process.wait(timeout=5)
+    except Released:
+        released = True
+        return 0
     finally:
+        if released and not process.stdin.closed:
+            try:
+                process.stdin.close()
+                process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         if process.poll() is None:
             process.terminate()
             try:
@@ -134,12 +154,35 @@ def proxy(helper, arguments, input_stream=None, output_stream=None, telemetry_so
         if not process.stdin.closed:
             process.stdin.close()
         process.stdout.close()
+        if released:
+            emit('closed', telemetry_socket)
+
+
+def media_endpoint(arguments, endpoint_file=ENDPOINT_FILE):
+    """An owner-only selection file may name the phone relay helper for the next voice start."""
+    try:
+        info = endpoint_file.stat()
+    except FileNotFoundError:
+        return os.environ.get('CODEX_VOICE_WINDOWS_HELPER', WINDOWS_HELPER), arguments
+    if info.st_uid != os.getuid() or info.st_mode & 0o077 or endpoint_file.parent.stat().st_mode & 0o077:
+        raise RuntimeError('media endpoint selection must be owner-only')
+    value = json.loads(endpoint_file.read_text())
+    if (not isinstance(value, dict) or set(value) != {'helper', 'arguments'} or not isinstance(value['helper'], str)
+            or not isinstance(value['arguments'], list) or not all(isinstance(item, str) for item in value['arguments'])):
+        raise ValueError('invalid media endpoint selection')
+    return value['helper'], value['arguments']
 
 
 def main():
+    # The voice controller signals this exact process through a pidfd; Codex then stops its own session.
+    signal.signal(signal.SIGUSR1, release)
     try:
-        repair_interop_environment()
-        return proxy(os.environ.get('CODEX_VOICE_WINDOWS_HELPER', WINDOWS_HELPER), sys.argv[1:])
+        helper, arguments = media_endpoint(sys.argv[1:])
+        if helper.lower().endswith('.exe'):
+            repair_interop_environment()
+        return proxy(helper, arguments)
+    except Released:
+        return 0
     except (EOFError, ValueError, RuntimeError, OSError) as error:
         print('Codex Windows voice: ' + str(error), file=sys.stderr)
         return 23

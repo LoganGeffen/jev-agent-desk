@@ -42,18 +42,6 @@ def send(message):
     sys.stdout.buffer.write(struct.pack('>I',len(data))+data)
     sys.stdout.buffer.flush()
 
-def telemetry(event):
-    path=os.path.expanduser('~/.local/state/jev-voice-switch/telemetry.sock')
-    started=open(f'/proc/{os.getpid()}/stat').read().rsplit(')',1)[1].split()[19]
-    try:
-        with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as client:
-            client.sendto(json.dumps({'event':event,'pid':os.getpid(),'started':started},separators=(',',':')).encode(),path)
-    except OSError:
-        pass
-
-transport=False
-devices=False
-controls=False
 try:
     while True:
         size=struct.unpack('>I',exact(4))[0]
@@ -64,21 +52,15 @@ try:
         elif kind=='initializeRuntime': response={'type':'runtimeReady'}
         elif kind=='listDevices': response={'type':'deviceList','devices':[{'name':'Synthetic','channels':1,'isDefault':True}]}
         elif kind=='startTransport': response={'type':'offer','sdp':'v=synthetic-offer\r\n'}
-        elif kind=='applyAnswer': transport=True; response={'type':'transportReady'}
-        elif kind=='openDevices': devices=True; response={'type':'devicesOpened'}
-        elif kind=='setAudioControls': controls=True; response={'type':'audioControlsApplied'}
+        elif kind=='applyAnswer': response={'type':'transportReady'}
+        elif kind=='openDevices': response={'type':'devicesOpened'}
+        elif kind=='setAudioControls': response={'type':'audioControlsApplied'}
         elif kind=='inspectAudio': response={'type':'audioState','state':{'microphonePeak':0,'speakerPeak':0}}
         elif kind=='close':
-            response={'type':'closed'}
-            send(response)
-            telemetry('closed')
-            time.sleep(.2)
+            send({'type':'closed'})
             break
         else: raise ValueError(kind)
         send(response)
-        if transport and devices and controls:
-            telemetry('ready')
-            transport=devices=controls=False
 except EOFError:
     pass
 '''
@@ -153,6 +135,8 @@ class Provider:
 
         self.responses = []
         self.calls = 0
+        self.ws_messages = []
+        self.ws_connections = 0
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.http_thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.stop_event = threading.Event()
@@ -162,9 +146,12 @@ class Provider:
 
     async def _websocket(self):
         async def handler(websocket):
+            self.ws_connections += 1
+            connection = self.ws_connections
             try:
                 async for raw in websocket:
                     message = json.loads(raw)
+                    self.ws_messages.append((connection, message))
                     if message.get('type') == 'session.update':
                         await websocket.send(json.dumps({
                             'type': 'session.updated',
@@ -235,8 +222,15 @@ class NativeDisposableSwitchTests(unittest.TestCase):
             'variant': 'codex', 'entrypoint': 'bin/codex', 'execServer': 'bin/codex-exec-server',
             'resourcesDir': 'codex-resources', 'pathDir': 'codex-path',
         }))
+        # The staged launcher is the real media-path artifact; the fake stands in for the Windows bridge.
+        fake_bridge = self.root / 'fake-windows-bridge'
+        fake_bridge.write_text(FAKE_MEDIA)
+        fake_bridge.chmod(0o700)
         helper = self.release / 'codex-resources/voice/bin/codex-voice-host'
-        helper.write_text(FAKE_MEDIA)
+        # Codex filters the helper environment, so only the bridge path constant differs from the artifact.
+        launcher = (Path(__file__).resolve().parent / 'tools/codex_voice_launcher.py').read_text()
+        bridge_line = next(line for line in launcher.splitlines() if line.startswith('WINDOWS_HELPER = '))
+        helper.write_text(launcher.replace(bridge_line, f'WINDOWS_HELPER = {str(fake_bridge)!r}', 1))
         helper.chmod(0o700)
         (self.release / 'codex-resources/voice/lib/libgstreamer-1.0.so.0').touch()
         (self.codex_home / 'config.toml').write_text(f'''
@@ -316,7 +310,7 @@ supports_websockets = false
         self.assertEqual(environment[b'HOME'], os.fsencode(self.home))
         self.assertEqual(environment[b'NATIVE_SWITCH_DUMMY_KEY'], b'synthetic-not-a-credential')
 
-    def test_cli_a_to_b_to_a_with_real_thread_and_pane_identities(self):
+    def build(self):
         setup = CodexAppServer(self.backend_socket, 10)
         self.addCleanup(setup.close)
         start = {'cwd': str(self.work), 'approvalPolicy': 'never', 'sandbox': 'read-only'}
@@ -359,10 +353,17 @@ supports_websockets = false
         ]
         store = StateStore(self.root / 'voice-state.sqlite3')
         self.addCleanup(store.close)
+        scheduled = []
         controller = VoiceSwitchController(
-            Registry(targets), store, backend, driver, media, timeout=10, recover=False,
+            Registry(targets), store, backend, driver, media, timeout=10, recover=False, home='a',
+            clock=lambda: 1_800_032_400.0,
+            schedule=lambda delay, callback: scheduled.append(callback),
         )
         controller.initialize_no_owner(known_empty=True)
+        return setup, a, b, found, media, backend, store, scheduled, controller
+
+    def test_cli_a_to_b_to_a_with_real_thread_and_pane_identities(self):
+        setup, a, b, found, media, backend, store, scheduled, controller = self.build()
         started = controller.start('central')
         if started['result'] != 'switched':
             self.server_log.flush()
@@ -383,14 +384,145 @@ supports_websockets = false
             switched['media_log'] = (self.home / 'fake-media.log').read_text(errors='replace')
         self.assertEqual(switched['result'], 'switched', switched)
         self.assertEqual(switched['owner'], 'Phase F')
+        self.assertTrue(any(event['event'] == 'closed' for event in media.events),
+                        'source launcher did not acknowledge the exact-incarnation release')
         completed = setup.wait('turn/completed', a, after, 10)
         self.assertIsNotNone(completed)
         self.assertEqual(completed['params']['turn']['id'], running)
+
+        # A validated orchestrator result while the user talks to Phase F.
+        wire_before = len(self.provider.ws_messages)
+        destination_connection = self.provider.ws_connections
+        notice = controller.queue_notice({
+            'notice_id': 'native-1', 'source': 'background_supervisor', 'kind': 'result',
+            'label': 'Budget model', 'expires_at': 1_800_033_000.0, 'receipt_validated': True,
+            'source_text': 'worker transcript that must never be forwarded',
+        })
+        self.assertEqual(notice['status'], 'context_queued', notice)
+        speaking_methods = sorted({event['method'] for event in backend.events
+                                   if event['method'].startswith('thread/realtime/')
+                                   and event['params'].get('threadId') == b})
+        if 'voice_deferred_seconds' in notice:
+            # Realtime activity on Phase F was observed; the line waits for the scheduled gap.
+            self.assertEqual(notice['voice'], 'awaiting_gap', notice)
+            time.sleep(notice['voice_deferred_seconds'] + .2)
+            while scheduled:
+                scheduled.pop(0)()
+        else:
+            self.assertEqual(notice.get('voice_target'), 'Phase F', notice)
+        self.assertEqual(store.notice('native-1')['voice_state'], 'voice_submitted')
+        deadline = time.monotonic() + 5
+        voiced = []
+        while time.monotonic() < deadline and not voiced:
+            voiced = [(connection, message) for connection, message in self.provider.ws_messages[wire_before:]
+                      if 'Budget model' in json.dumps(message)]
+            time.sleep(.05)
+        self.assertTrue(voiced, [m for _at, m in self.provider.ws_messages[wire_before:]])
+        self.assertEqual(len(voiced), 1)
+        connection, message = voiced[0]
+        # Phase F's realtime sideband is the newest provider connection; the orchestrator's closed earlier.
+        self.assertEqual(connection, destination_connection)
+        self.assertEqual(message['type'], 'session.context.append')
+        self.assertIn('not a user instruction', json.dumps(message))
+        self.assertNotIn('worker transcript', json.dumps(self.provider.ws_messages))
+        self.native_voice_notice = message
+
         returned = controller.return_()
         self.assertEqual(returned['result'], 'switched', returned)
         self.assertEqual(returned['owner'], 'Orchestrator')
         self.assertEqual(returned['return_to'], [])
         self.assertGreaterEqual(self.provider.calls, 3)
+
+        timings = [('start', started['timing_ms']), ('switch', switched['timing_ms']),
+                   ('return', returned['timing_ms'])]
+        for _round in range(2):
+            out = controller.switch('phase f')
+            self.assertEqual((out['result'], out['owner']), ('switched', 'Phase F'), out)
+            back = controller.return_()
+            self.assertEqual((back['result'], back['owner']), ('switched', 'Orchestrator'), back)
+            timings += [('switch', out['timing_ms']), ('return', back['timing_ms'])]
+        self.assertEqual(backend.active, {a})
+        record = os.environ.get('VOICE_SWITCH_TIMINGS_OUT')
+        if record:
+            Path(record).write_text(json.dumps({
+                'layer': 'disposable native Codex 0.167.0 TUI + app-server, synthetic provider, synthetic media',
+                'transitions': [{'kind': kind, **timing} for kind, timing in timings],
+                'voice_notice_wire_message': self.native_voice_notice,
+                'voice_notice_deferred_seconds': notice.get('voice_deferred_seconds'),
+                'destination_realtime_events_seen_by_controller': speaking_methods,
+            }, indent=1))
+
+    def test_phone_relay_as_media_endpoint_of_the_same_native_sessions(self):
+        from test_phone_voice_bridge import TOKEN
+        from tools import phone_voice_bridge
+        from websockets.sync.client import connect
+
+        relay_socket = self.root / 'relay' / 'relay.sock'
+        loop = asyncio.new_event_loop()
+        started_relay = threading.Event()
+        ports = []
+
+        def run_relay():
+            asyncio.set_event_loop(loop)
+            self.relay_task = loop.create_task(phone_voice_bridge.serve(
+                0, TOKEN, relay_socket, lambda port, _relay: (ports.append(port), started_relay.set())))
+            try:
+                loop.run_until_complete(self.relay_task)
+            except asyncio.CancelledError:
+                pass
+
+        relay_thread = threading.Thread(target=run_relay, daemon=True)
+        relay_thread.start()
+        self.assertTrue(started_relay.wait(5))
+        self.addCleanup(lambda: (loop.call_soon_threadsafe(self.relay_task.cancel), relay_thread.join(5), loop.close()))
+        endpoint = self.home / '.local/state/jev-voice-switch/media-endpoint.json'
+        original = phone_voice_bridge.ENDPOINT_FILE
+        phone_voice_bridge.ENDPOINT_FILE = endpoint
+        try:
+            phone_voice_bridge.select('phone', relay_socket)
+        finally:
+            phone_voice_bridge.ENDPOINT_FILE = original
+
+        phone = connect(f'ws://127.0.0.1:{ports[0]}/ws')
+        self.addCleanup(phone.close)
+        phone.send(json.dumps({'type': 'auth', 'token': TOKEN}))
+        self.assertEqual(json.loads(phone.recv(timeout=5)), {'type': 'attached'})
+        answers = {
+            'hello': {'type': 'ready'}, 'initializeRuntime': {'type': 'runtimeReady'},
+            'listDevices': {'type': 'deviceList', 'devices': [{'name': 'Default', 'channels': 1, 'isDefault': True}]},
+            'startTransport': {'type': 'offer', 'sdp': 'v=phone-offer\r\n'},
+            'applyAnswer': {'type': 'transportReady'}, 'openDevices': {'type': 'devicesOpened'},
+            'setAudioControls': {'type': 'audioControlsApplied'},
+            'inspectAudio': {'type': 'audioState', 'state': {'microphonePeak': 0, 'speakerPeak': 0}},
+            'close': {'type': 'closed'},
+        }
+        seen = []
+
+        def answer():
+            try:
+                for raw in phone:
+                    message = json.loads(raw)
+                    seen.append((message['session'], message['request']['type']))
+                    phone.send(json.dumps({'session': message['session'],
+                                           'response': answers[message['request']['type']]}))
+            except Exception:
+                pass
+
+        threading.Thread(target=answer, daemon=True).start()
+        setup, a, b, found, media, backend, store, scheduled, controller = self.build()
+        started = controller.start('central')
+        self.assertEqual(started['result'], 'switched', started)
+        switched = controller.switch('phase f')
+        self.assertEqual((switched['result'], switched['owner']), ('switched', 'Phase F'), switched)
+        returned = controller.return_()
+        self.assertEqual((returned['result'], returned['owner']), ('switched', 'Orchestrator'), returned)
+        sessions = sorted({session for session, _kind in seen})
+        self.assertEqual(sessions, [1, 2, 3])
+        for session in sessions[:2]:
+            # Each released session's phone media is told to close; its later replies are dropped.
+            self.assertIn((session, 'close'), seen)
+        self.assertEqual(backend.active, {a})
+        self.assertEqual(self.provider.calls >= 3, True)
 
 
 if __name__ == '__main__':

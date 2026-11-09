@@ -2,14 +2,21 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
+import time
+from types import SimpleNamespace
 import unittest
 
+from team_runtime.voice_switching import MediaTelemetry, SwitchRefused
 from tools.codex_voice_launcher import proxy
+
+LAUNCHER = Path(__file__).resolve().parent / 'tools/codex_voice_launcher.py'
 
 
 HELPER = r'''
@@ -135,6 +142,94 @@ class AdapterTelemetryTests(unittest.TestCase):
                      output, Path(self.temporary.name) / 'missing.sock')
         self.assertEqual(code, 0)
         self.assertEqual(decode_all(output.getvalue()), [{'type': 'ready'}, {'type': 'closed'}])
+
+
+class ExactMediaReleaseTests(unittest.TestCase):
+    """Real launcher processes, real pidfds: release can only reach the confirmed incarnation."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.helper = root / 'helper.py'
+        self.helper.write_text(f'#!{sys.executable}\n' + HELPER)
+        self.helper.chmod(0o700)
+        self.home = root / 'home'
+        self.home.mkdir()
+        self.media = MediaTelemetry(self.home / '.local/state/jev-voice-switch/telemetry.sock')
+        self.addCleanup(self.media.close)
+        self.target = SimpleNamespace(label='Orchestrator')
+        self.processes = []
+
+    def launch(self):
+        environment = {**os.environ, 'HOME': str(self.home), 'CODEX_VOICE_WINDOWS_HELPER': str(self.helper)}
+        process = subprocess.Popen([sys.executable, str(LAUNCHER)], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, env=environment)
+        self.processes.append(process)
+        self.addCleanup(self.reap, process)
+        for message in ({'type': 'hello'}, {'type': 'startTransport'}, {'type': 'applyAnswer'},
+                        {'type': 'openDevices'}, {'type': 'setAudioControls'}):
+            self.exchange(process, message)
+        ready = self.wait_event('ready', process.pid)
+        return process, f"{ready['pid']}:{ready['started']}"
+
+    @staticmethod
+    def exchange(process, message):
+        process.stdin.write(frame(message))
+        process.stdin.flush()
+        header = process.stdout.read(4)
+        return json.loads(process.stdout.read(struct.unpack('>I', header)[0]))
+
+    def wait_event(self, kind, pid, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.media.condition:
+                found = next((event for event in self.media.events
+                              if event['event'] == kind and event['pid'] == pid), None)
+            if found:
+                return found
+            time.sleep(.01)
+        self.fail(f'no {kind} telemetry from {pid}')
+
+    @staticmethod
+    def reap(process):
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
+        for stream in (process.stdin, process.stdout):
+            stream.close()
+
+    def test_release_closes_exact_bound_launcher_and_its_helper(self):
+        process, identity = self.launch()
+        self.assertIn(identity, self.media.handles)
+        self.media.release(self.target, identity)
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual(process.stdout.read(), b'')
+        self.wait_event('closed', process.pid)
+        self.assertNotIn(identity, self.media.handles)
+
+    def test_replacement_after_exit_is_never_signalled(self):
+        first, first_identity = self.launch()
+        first.send_signal(signal.SIGKILL)
+        first.wait(timeout=5)
+        second, second_identity = self.launch()
+        self.assertNotEqual(first_identity, second_identity)
+        with self.assertRaises(SwitchRefused) as caught:
+            self.media.release(self.target, first_identity)
+        self.assertEqual(caught.exception.code, 'source_media_changed')
+        time.sleep(.2)
+        self.assertIsNone(second.poll())
+        self.assertEqual(self.exchange(second, {'type': 'hello'}), {'type': 'ready'})
+
+    def test_normally_closed_media_drops_its_handle(self):
+        process, identity = self.launch()
+        self.assertEqual(self.exchange(process, {'type': 'close'}), {'type': 'closed'})
+        process.stdin.close()
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.wait_event('closed', process.pid)
+        self.assertNotIn(identity, self.media.handles)
+        with self.assertRaises(SwitchRefused):
+            self.media.release(self.target, identity)
 
 
 if __name__ == '__main__':

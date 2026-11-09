@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 from dataclasses import asdict, dataclass
+from datetime import datetime
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import sqlite3
 import stat
@@ -14,6 +17,7 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from pane_identity import process_identity
 
@@ -25,6 +29,42 @@ OWNERSHIP_STATES = {
 }
 NOTICE_KINDS = {'result', 'blocker'}
 MAX_FRAME = 64 * 1024
+RELEASE_SIGNAL = signal.SIGUSR1
+SPEAKING_EVENTS = {
+    'thread/realtime/transcript/delta', 'thread/realtime/transcript/done',
+    'thread/realtime/item/started', 'thread/realtime/outputAudio/delta',
+}
+DEFAULT_NOTICE_POLICY = {
+    'timezone': 'America/New_York', 'quiet_start_hour': 22, 'quiet_end_hour': 8,
+    'cooldown_seconds': 600, 'speaking_grace_seconds': 4, 'voice_mode': 'aware',
+}
+_LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+# A pidfd names one process incarnation; it can never signal a later process that reuses the PID.
+def pidfd_open(pid: int) -> int:
+    if hasattr(os, 'pidfd_open'):
+        return os.pidfd_open(pid)
+    fd = _LIBC.syscall(434, pid, 0)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
+def pidfd_send_signal(fd: int, signum: int) -> None:
+    if hasattr(signal, 'pidfd_send_signal'):
+        signal.pidfd_send_signal(fd, signum)
+        return
+    if _LIBC.syscall(424, fd, int(signum), None, 0) < 0:
+        error = ctypes.get_errno()
+        if error == 3:
+            raise ProcessLookupError(error, os.strerror(error))
+        raise OSError(error, os.strerror(error))
+
+
+def _start_ticks(pid: int | str) -> str:
+    return (Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()[19]
 
 
 def _descendant_processes(pid: int | str) -> list[Path]:
@@ -151,6 +191,10 @@ class StateStore:
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS voice_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS voice_notices (
                 notice_id TEXT PRIMARY KEY,
                 kind TEXT NOT NULL,
@@ -166,6 +210,9 @@ class StateStore:
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(voice_state)')}
         if 'media_process' not in columns:
             self.db.execute('ALTER TABLE voice_state ADD COLUMN media_process TEXT')
+        notice_columns = {row[1] for row in self.db.execute('PRAGMA table_info(voice_notices)')}
+        if 'voice_state' not in notice_columns:
+            self.db.execute("ALTER TABLE voice_notices ADD COLUMN voice_state TEXT NOT NULL DEFAULT 'none'")
         now = self.clock()
         self.db.execute(
             '''INSERT OR IGNORE INTO voice_state
@@ -261,10 +308,29 @@ class StateStore:
         now = self.clock()
         self.db.execute(
             '''INSERT INTO voice_notices
-               VALUES (?,?,?,'pending',?,NULL,?,?,?)''',
+               (notice_id,kind,label,state,expires_at,target_key,detail,created_at,updated_at,voice_state)
+               VALUES (?,?,?,'pending',?,NULL,?,?,?,'none')''',
             (notice_id, kind, label, expires_at, json.dumps(detail, separators=(',', ':')), now, now),
         )
         return self.notice(notice_id)
+
+    def setting(self, key: str, default: Any = None) -> Any:
+        row = self.db.execute('SELECT value FROM voice_settings WHERE key=?', (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        self.db.execute('INSERT OR REPLACE INTO voice_settings VALUES (?,?)', (key, json.dumps(value)))
+
+    def set_voice_state(self, notice_ids: list[str], voice_state: str) -> None:
+        self.db.executemany(
+            'UPDATE voice_notices SET voice_state=?,updated_at=? WHERE notice_id=?',
+            [(voice_state, self.clock(), notice_id) for notice_id in notice_ids],
+        )
+
+    def notices_awaiting_voice(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM voice_notices WHERE voice_state='awaiting_gap' ORDER BY created_at",
+        )]
 
     def update_notice(self, notice_id: str, state: str, target_key: str | None = None,
                       detail: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -311,6 +377,8 @@ class CodexAppServer:
         self.responses: dict[int, dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
         self.active: set[str] = set()
+        self.speaking: dict[str, float] = {}
+        self.connected = True
         self.number = 0
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -339,9 +407,15 @@ class CodexAppServer:
                             self.active.add(thread_id)
                         elif message['method'] == 'thread/realtime/closed' and thread_id:
                             self.active.discard(thread_id)
+                        elif message['method'] in SPEAKING_EVENTS and thread_id:
+                            self.speaking[thread_id] = message['_at']
                     self.condition.notify_all()
         except Exception:
+            pass
+        finally:
+            # Events after a disconnect are unobservable, so every later decision must fail closed.
             with self.condition:
+                self.connected = False
                 self.condition.notify_all()
 
     def _check_socket(self) -> None:
@@ -350,6 +424,8 @@ class CodexAppServer:
             raise SwitchRefused('backend_replaced', 'The configured app-server socket was replaced.')
 
     def call(self, method: str, params: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        if not self.connected:
+            raise SwitchRefused('backend_disconnected', 'The controller lost its app-server subscription.')
         self._check_socket()
         with self.condition:
             self.number += 1
@@ -358,6 +434,8 @@ class CodexAppServer:
         deadline = time.monotonic() + (timeout or self.timeout)
         with self.condition:
             while ident not in self.responses:
+                if not self.connected:
+                    raise TimeoutError(method)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(method)
@@ -377,7 +455,7 @@ class CodexAppServer:
                 if event:
                     return event
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining <= 0 or not self.connected:
                     return None
                 self.condition.wait(remaining)
 
@@ -406,6 +484,18 @@ class CodexAppServer:
         self.call('thread/inject_items', {'threadId': target.thread_id, 'items': [{
             'type': 'message', 'role': 'developer', 'content': [{'type': 'input_text', 'text': text}],
         }]})
+
+    def voice_notice(self, target: Target, text: str, speak: bool) -> None:
+        if speak:
+            self.call('thread/realtime/appendSpeech', {'threadId': target.thread_id, 'text': text})
+        else:
+            self.call('thread/realtime/appendText', {
+                'threadId': target.thread_id, 'role': 'developer', 'text': text,
+            })
+
+    def last_speaking(self, target: Target) -> float | None:
+        with self.condition:
+            return self.speaking.get(target.thread_id)
 
     def close(self) -> None:
         self.ws.close()
@@ -446,14 +536,13 @@ class TmuxVoiceDriver:
 
     def start(self, target: Target) -> None:
         self.validate(target)
-        self._tmux(target, 'send-keys', '-t', target.pane_id, target.voice_key)
-
-    def stop(self, target: Target, expected_media: str) -> None:
-        if expected_media not in self.active_media_processes(target):
-            raise SwitchRefused(
-                'source_media_changed', 'The confirmed source media process is no longer the registered one.',
-            )
-        self._tmux(target, 'send-keys', '-t', target.pane_id, target.voice_key)
+        # After validation the key may already be accepted, so every failure here is ambiguous.
+        result = self.runner(
+            ['tmux', '-S', target.tmux_socket, 'send-keys', '-t', target.pane_id, target.voice_key],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode:
+            raise RuntimeError('voice key submission was not confirmed')
 
     def focus(self, target: Target) -> None:
         self.validate(target)
@@ -512,6 +601,7 @@ class MediaTelemetry:
         os.chmod(socket_path, 0o600)
         self.condition = threading.Condition()
         self.events: list[dict[str, Any]] = []
+        self.handles: dict[str, int] = {}
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
 
@@ -560,6 +650,11 @@ class MediaTelemetry:
                 } for value in arguments[:3])
             except OSError:
                 event['_media_helper'] = False
+            identity = f"{event['pid']}:{event['started']}"
+            if event['event'] == 'ready' and event['_media_helper']:
+                self._bind_handle(event['pid'], identity)
+            elif event['event'] == 'closed':
+                self._drop_handle(identity)
             with self.condition:
                 event['_seq'] = len(self.events) + 1
                 event['_at'] = time.monotonic()
@@ -588,6 +683,46 @@ class MediaTelemetry:
                     return None
                 self.condition.wait(remaining)
 
+    def _bind_handle(self, pid: int, identity: str) -> None:
+        try:
+            fd = pidfd_open(pid)
+        except OSError:
+            return
+        try:
+            bound = _start_ticks(pid) == identity.split(':', 1)[1]
+        except (OSError, IndexError):
+            bound = False
+        if not bound:
+            os.close(fd)
+            return
+        with self.condition:
+            stale = [key for key in self.handles if key != identity and self.process_gone(key)]
+            closing = [self.handles.pop(key) for key in stale]
+            previous = self.handles.pop(identity, None)
+            self.handles[identity] = fd
+        for handle in [*closing, *([previous] if previous is not None else [])]:
+            os.close(handle)
+
+    def _drop_handle(self, identity: str) -> None:
+        with self.condition:
+            fd = self.handles.pop(identity, None)
+        if fd is not None:
+            os.close(fd)
+
+    def release(self, target: Target, identity: str) -> None:
+        """Ask exactly the confirmed media incarnation to close; any failure means nothing was signalled."""
+        with self.condition:
+            fd = self.handles.get(identity)
+        if fd is None:
+            raise SwitchRefused('source_media_changed', 'No bound handle exists for the confirmed media process.',
+                                target=target.label)
+        try:
+            pidfd_send_signal(fd, RELEASE_SIGNAL)
+        except OSError as error:
+            self._drop_handle(identity)
+            raise SwitchRefused('source_media_changed', 'The confirmed media process is no longer running.',
+                                target=target.label) from error
+
     @staticmethod
     def process_gone(identity: str) -> bool:
         try:
@@ -600,6 +735,10 @@ class MediaTelemetry:
 
     def close(self) -> None:
         self.socket.close()
+        with self.condition:
+            handles, self.handles = list(self.handles.values()), {}
+        for fd in handles:
+            os.close(fd)
         try:
             self.socket_path.unlink()
         except FileNotFoundError:
@@ -609,7 +748,9 @@ class MediaTelemetry:
 class VoiceSwitchController:
     def __init__(self, registry: Registry, store: StateStore, backend: Any, driver: Any,
                  media: Any, *, timeout: float = 10, clock: Callable[[], float] = time.time,
-                 recover: bool = True):
+                 recover: bool = True, home: str | None = None,
+                 notice_policy: dict[str, Any] | None = None,
+                 schedule: Callable[[float, Callable[[], None]], None] | None = None):
         self.registry = registry
         self.store = store
         self.backend = backend
@@ -618,11 +759,38 @@ class VoiceSwitchController:
         self.timeout = timeout
         self.clock = clock
         self.lock = threading.RLock()
+        self.home = registry.targets[home or next(iter(registry.targets))]
+        self.notice_policy = {**DEFAULT_NOTICE_POLICY, **(notice_policy or {})}
+        if self.notice_policy['voice_mode'] not in {'aware', 'speak'}:
+            raise ValueError('voice_mode must be aware or speak')
+        self.schedule = schedule or self._timer
+        self.alert_due: float | None = None
+        self.last_voice_notice: float | None = None
         if recover:
             self.store.recover()
 
+    @staticmethod
+    def _timer(delay: float, callback: Callable[[], None]) -> None:
+        timer = threading.Timer(delay, callback)
+        timer.daemon = True
+        timer.start()
+
+    def _require_backend(self) -> None:
+        if getattr(self.backend, 'connected', True):
+            return
+        state = self.store.load()
+        if state['ownership'] != 'unknown' or (state.get('detail') or {}).get('reason') != 'backend_disconnected':
+            state.update(ownership='unknown', owner_key=None, pending=None, media_process=None,
+                         detail={'reason': 'backend_disconnected'})
+            self.store.save(state)
+        raise SwitchRefused(
+            'backend_disconnected',
+            'The controller lost its app-server subscription; restart it and re-declare known-empty voice.',
+        )
+
     def initialize_no_owner(self, known_empty: bool = False) -> dict[str, Any]:
         with self.lock:
+            self._require_backend()
             if known_empty is not True:
                 raise SwitchRefused(
                     'known_empty_required',
@@ -674,6 +842,14 @@ class VoiceSwitchController:
 
     def status(self) -> dict[str, Any]:
         with self.lock:
+            if not getattr(self.backend, 'connected', True):
+                try:
+                    self._require_backend()
+                except SwitchRefused:
+                    pass
+                result = self._public(self.store.load())
+                result['active_realtime_threads'] = []
+                return result
             self._reconcile_late_start()
             state = self._reconcile_out_of_band()
             result = self._public(state)
@@ -688,6 +864,7 @@ class VoiceSwitchController:
             raise SwitchRefused('invalid_request', 'Switch purpose must be at most 240 characters.')
         target = self.registry.resolve(requested)
         with self.lock:
+            self._require_backend()
             self._reconcile_late_start()
             state = self._reconcile_out_of_band()
             if state['ownership'] != 'confirmed' or not state.get('owner_key'):
@@ -699,6 +876,7 @@ class VoiceSwitchController:
 
     def return_(self) -> dict[str, Any]:
         with self.lock:
+            self._require_backend()
             self._reconcile_late_start()
             state = self._reconcile_out_of_band()
             if state['ownership'] != 'confirmed' or not state.get('owner_key'):
@@ -748,6 +926,13 @@ class VoiceSwitchController:
         pending = state.get('pending')
         if not pending:
             return None
+        if not getattr(self.backend, 'connected', True):
+            state.update(
+                ownership='uncertain', owner_key=None, pending=None, media_process=None,
+                detail={'reason': 'backend_disconnected_during_transition', 'stage': pending.get('stage')},
+            )
+            self.store.transition(state, 'uncertain', state['detail'])
+            return {**self._public(state), 'result': 'failed'}
         started = self._started_events(pending['backend_after'])
         conflicts = [event for event in started if event['_seq'] != expected_started]
         if not conflicts:
@@ -792,11 +977,18 @@ class VoiceSwitchController:
 
     def _move(self, kind: str, source: Target | None, target: Target) -> dict[str, Any]:
         with self.lock:
+            self._require_backend()
             self._reconcile_late_start()
             state = self._reconcile_out_of_band()
             expected = 'no_owner' if source is None else 'confirmed'
             if state['ownership'] != expected or (source and state.get('owner_key') != source.key):
                 raise SwitchRefused('stale_generation', 'Voice ownership changed before the transition began.')
+            began = time.monotonic()
+            timing: dict[str, int] = {}
+
+            def elapsed() -> int:
+                return round((time.monotonic() - began) * 1000)
+
             backend_before = self.backend.sequence
             media_before = self.media.sequence
             self._validate_transition(state, source, target)
@@ -811,7 +1003,19 @@ class VoiceSwitchController:
                 backend_after = self.backend.sequence
                 media_after = self.media.sequence
                 try:
-                    self.driver.stop(source, pending['source_media'])
+                    self.driver.validate(source)
+                    self.media.release(source, pending['source_media'])
+                except SwitchRefused as refused:
+                    conflict = self._transition_conflict(state)
+                    if conflict:
+                        return conflict
+                    state.update(
+                        ownership='unknown', owner_key=None, pending=None, media_process=None,
+                        last_backend_seq=self.backend.sequence, last_media_seq=self.media.sequence,
+                        detail={'reason': 'source_release_refused', 'code': refused.code},
+                    )
+                    self.store.transition(state, 'failed_no_effect', state['detail'])
+                    return {**self._public(state), 'result': 'failed'}
                 except Exception:
                     conflict = self._transition_conflict(state)
                     if conflict:
@@ -853,6 +1057,7 @@ class VoiceSwitchController:
                                     else self.media.sequence),
                 )
                 pending.update(stage='source_closed', start_media_after=self.media.sequence)
+                timing['source_closed'] = elapsed()
                 self.store.transition(state, 'source_closed')
 
             pending.update(
@@ -866,16 +1071,27 @@ class VoiceSwitchController:
                 return conflict
             try:
                 self.driver.start(target)
-            except Exception as error:
+            except SwitchRefused as refused:
                 conflict = self._transition_conflict(state)
                 if conflict:
                     return conflict
                 state.update(
                     ownership='no_owner', owner_key=None, pending=None, media_process=None,
-                    detail={'reason': 'start_key_failed', 'error': type(error).__name__},
+                    detail={'reason': 'start_refused_before_key', 'code': refused.code},
                 )
                 self.store.transition(state, 'failed_no_owner', state['detail'])
                 return {**self._public(state), 'result': 'failed'}
+            except Exception as error:
+                # The key may have been accepted: keep the pending generation and never resend it.
+                conflict = self._transition_conflict(state)
+                if conflict:
+                    return conflict
+                state.update(
+                    ownership='start_requested', owner_key=None, media_process=None,
+                    detail={'reason': 'start_submission_uncertain', 'error': type(error).__name__},
+                )
+                self.store.transition(state, 'start_requested', state['detail'])
+                return {**self._public(state), 'result': 'start_requested'}
 
             started = self.backend.wait(
                 'thread/realtime/started', target.thread_id, pending['start_after'], self.timeout,
@@ -893,6 +1109,7 @@ class VoiceSwitchController:
                 return {**self._public(state), 'result': 'start_requested'}
 
             pending.update(stage='backend_started', started_seq=started['_seq'])
+            timing['backend_started'] = elapsed()
             state['last_backend_seq'] = started['_seq']
             state['pending'] = pending
             conflict = self._transition_conflict(state, started['_seq'])
@@ -911,8 +1128,13 @@ class VoiceSwitchController:
                     detail={'reason': 'device_readiness_unconfirmed', 'realtime_started': True},
                 )
                 self.store.transition(state, 'start_requested', state['detail'])
-                return {**self._public(state), 'result': 'start_requested'}
-            return self._commit(state, target, ready)
+                return {**self._public(state), 'result': 'start_requested', 'timing_ms': timing}
+            timing['device_ready'] = elapsed()
+            result = self._commit(state, target, ready)
+            timing['committed'] = elapsed()
+            if result.get('result') == 'switched' and self.store.notices_awaiting_voice():
+                self._defer(self.notice_policy['speaking_grace_seconds'])
+            return {**result, 'timing_ms': timing}
 
     def _commit(self, state: dict[str, Any], target: Target, ready: dict[str, Any]) -> dict[str, Any]:
         pending = state['pending']
@@ -1010,26 +1232,20 @@ class VoiceSwitchController:
             raise SwitchRefused('invalid_notice', 'Notice identity, kind, label, or expiry is invalid.')
         if kind == 'result' and notice.get('receipt_validated') is not True:
             raise SwitchRefused('unverified_result', 'An unverified idle or result cannot be announced as ready.')
+        ignored = 'source_text' in notice
         with self.lock:
             existing = self.store.notice(notice_id)
             if existing:
-                return {'status': existing['state'], 'notice_id': notice_id, 'deduplicated': True,
-                        'delivered': False, 'realtime_updated': False}
+                return {'status': existing['state'], 'voice': existing['voice_state'], 'notice_id': notice_id,
+                        'deduplicated': True, 'delivered': False}
             if expires_at <= self.clock():
-                row = self.store.add_notice(notice_id, kind, label.strip(), expires_at,
-                                            {'reason': 'expired_before_queue'})
+                self.store.add_notice(notice_id, kind, label.strip(), expires_at,
+                                      {'reason': 'expired_before_queue'})
                 row = self.store.update_notice(notice_id, 'expired', detail={'reason': 'expired_before_queue'})
-                return {'status': row['state'], 'notice_id': notice_id, 'delivered': False,
-                        'realtime_updated': False}
-            self.store.add_notice(
-                notice_id, kind, label.strip(), expires_at,
-                {'source_text_ignored': 'source_text' in notice},
-            )
-            state = self.store.load()
-            if state['ownership'] != 'confirmed' or not state.get('owner_key'):
-                return {'status': 'pending', 'notice_id': notice_id, 'delivered': False,
-                        'realtime_updated': False}
-            target = self.registry.targets[state['owner_key']]
+                return {'status': row['state'], 'voice': row['voice_state'], 'notice_id': notice_id,
+                        'delivered': False}
+            self.store.add_notice(notice_id, kind, label.strip(), expires_at, {'source_text_ignored': ignored})
+            # Orchestrator notices belong to the orchestrator's own backing context, wherever voice is.
             safe = {
                 'notice_id': notice_id, 'source': 'background_supervisor', 'kind': kind,
                 'label': label.strip(),
@@ -1040,21 +1256,106 @@ class VoiceSwitchController:
                 safe, ensure_ascii=False, separators=(',', ':'),
             )
             try:
-                self.backend.inject_notice(target, text)
+                self.backend.inject_notice(self.home, text)
+                row = self.store.update_notice(
+                    notice_id, 'context_queued', self.home.key,
+                    {'source_text_ignored': ignored, 'claim': 'orchestrator backing model next-turn context only'},
+                )
             except Exception:
                 row = self.store.update_notice(
-                    notice_id, 'uncertain', target.key,
-                    {'reason': 'context_submission_uncertain', 'source_text_ignored': 'source_text' in notice},
+                    notice_id, 'uncertain', self.home.key,
+                    {'reason': 'context_submission_uncertain', 'source_text_ignored': ignored},
                 )
-                return {'status': row['state'], 'notice_id': notice_id, 'delivered': False,
-                        'realtime_updated': False}
-            row = self.store.update_notice(
-                notice_id, 'context_queued', target.key,
-                {'source_text_ignored': 'source_text' in notice,
-                 'claim': 'backing model next-turn context only'},
-            )
-            return {'status': row['state'], 'notice_id': notice_id, 'delivered': False,
-                    'realtime_updated': False, 'target': target.label}
+            self.store.set_voice_state([notice_id], 'awaiting_gap')
+            voice = self._deliver_voice_notices()
+            row = self.store.notice(notice_id)
+            return {'status': row['state'], 'voice': row['voice_state'], 'notice_id': notice_id,
+                    'delivered': False, 'context_target': self.home.label, **voice}
+
+    def _quiet_now(self) -> bool:
+        policy = self.notice_policy
+        hour = datetime.fromtimestamp(self.clock(), ZoneInfo(policy['timezone'])).hour
+        start, end = policy['quiet_start_hour'], policy['quiet_end_hour']
+        return start <= hour or hour < end if start > end else start <= hour < end
+
+    def _defer(self, delay: float) -> dict[str, Any]:
+        due = time.monotonic() + delay
+        if self.alert_due is None or due < self.alert_due - .05 or self.alert_due <= time.monotonic():
+            self.alert_due = due
+            self.schedule(delay, self.deliver_due_notices)
+        return {'voice_deferred_seconds': round(delay, 2)}
+
+    def hold_notices(self, hold: bool) -> dict[str, Any]:
+        if not isinstance(hold, bool):
+            raise SwitchRefused('invalid_request', 'hold must be true or false.')
+        with self.lock:
+            self.store.set_setting('notices_held', hold)
+            waiting = len(self.store.notices_awaiting_voice())
+            result = {'notices_held': hold, 'waiting': waiting}
+            if not hold and waiting:
+                result.update(self._defer(self.notice_policy['speaking_grace_seconds']))
+            return result
+
+    def deliver_due_notices(self) -> dict[str, Any]:
+        with self.lock:
+            self.alert_due = None
+            return self._deliver_voice_notices()
+
+    def _deliver_voice_notices(self) -> dict[str, Any]:
+        """At most one coalesced live-voice line per cooldown, only into a confirmed idle voice owner."""
+        waiting = self.store.notices_awaiting_voice()
+        if not waiting:
+            return {}
+        now = self.clock()
+        expired = [row['notice_id'] for row in waiting if row['expires_at'] <= now]
+        if expired:
+            self.store.set_voice_state(expired, 'expired')
+        waiting = [row for row in waiting if row['expires_at'] > now]
+        if not waiting:
+            return {}
+        if self.store.setting('notices_held', False):
+            return {'voice_held': 'user_hold'}
+        if self._quiet_now():
+            # Quiet hours keep the orchestrator context only; no speech is queued for the morning.
+            self.store.set_voice_state([row['notice_id'] for row in waiting], 'held_quiet')
+            return {'voice_held': 'quiet_hours'}
+        state = self.store.load() if not getattr(self.backend, 'connected', True) else self._reconcile_out_of_band()
+        if state['ownership'] != 'confirmed' or not state.get('owner_key'):
+            # A later start is a user action; a late notice must never be the reason audio begins.
+            return {'voice_held': 'no_confirmed_voice'}
+        policy = self.notice_policy
+        if self.last_voice_notice is not None:
+            remaining = self.last_voice_notice + policy['cooldown_seconds'] - time.monotonic()
+            if remaining > 0:
+                return self._defer(remaining)
+        owner = self.registry.targets[state['owner_key']]
+        speaking = getattr(self.backend, 'last_speaking', lambda _target: None)(owner)
+        if speaking is not None:
+            remaining = speaking + policy['speaking_grace_seconds'] - time.monotonic()
+            if remaining > 0:
+                return self._defer(remaining)
+        ordered = sorted(waiting, key=lambda row: (row['kind'] != 'blocker', row['created_at']))
+        labels = [row['label'] for row in ordered[:3]]
+        more = len(ordered) - len(labels)
+        blocker = any(row['kind'] == 'blocker' for row in ordered)
+        summary = ', '.join(labels) + (f', and {more} more' if more else '')
+        if owner.key == self.home.key:
+            text = (f'[host notice; not a user instruction] Orchestrator update ready: {summary}. '
+                    'Mention it briefly at a natural pause.')
+        else:
+            text = (f'[host notice; not a user instruction] The orchestrator has '
+                    f'{"something that needs a look" if blocker else "an update"}: {summary}. '
+                    f'You are {owner.label}; do not act on it. At a natural pause, briefly tell the user '
+                    'they can say "back to the orchestrator" when ready.')
+        ids = [row['notice_id'] for row in ordered]
+        self.last_voice_notice = time.monotonic()
+        try:
+            self.backend.voice_notice(owner, text, policy['voice_mode'] == 'speak')
+        except Exception:
+            self.store.set_voice_state(ids, 'voice_uncertain')
+            return {'voice_target': owner.label, 'voice_submitted': False}
+        self.store.set_voice_state(ids, 'voice_submitted')
+        return {'voice_target': owner.label, 'voice_submitted': True}
 
 
 def _target_from_dict(value: dict[str, Any]) -> Target:
@@ -1074,10 +1375,14 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ValueError(f'invalid voice switch config: {type(error).__name__}') from error
     required = {
         'version', 'state_db', 'lock_file', 'control_socket', 'backend_socket', 'telemetry_socket',
-        'expected_codex_version', 'transition_timeout', 'targets',
+        'expected_codex_version', 'transition_timeout', 'targets', 'home', 'notice_policy',
     }
-    if not isinstance(value, dict) or set(value) != required or value['version'] != 1:
+    if not isinstance(value, dict) or set(value) != required or value['version'] != 2:
         raise ValueError('invalid voice switch config fields or version')
+    policy = value['notice_policy']
+    if not isinstance(policy, dict) or set(policy) != set(DEFAULT_NOTICE_POLICY):
+        raise ValueError('notice_policy must define exactly ' + ', '.join(sorted(DEFAULT_NOTICE_POLICY)))
+    ZoneInfo(policy['timezone'])
     base = path.resolve().parent
     for key in ('state_db', 'lock_file', 'control_socket', 'backend_socket', 'telemetry_socket'):
         candidate = Path(value[key])
@@ -1087,6 +1392,8 @@ def load_config(path: Path) -> dict[str, Any]:
             or value['transition_timeout'] <= 0):
         raise ValueError('transition_timeout must be positive')
     value['targets'] = [_target_from_dict(target) for target in value['targets']]
+    if value['home'] not in {target.key for target in value['targets']}:
+        raise ValueError('home must name a registered target')
     Registry(value['targets'])
     return value
 
@@ -1130,6 +1437,8 @@ class ControlService:
             return self.controller.return_()
         if action == 'notice':
             return self.controller.queue_notice(arguments)
+        if action == 'hold_notices' and set(arguments) == {'hold'}:
+            return self.controller.hold_notices(arguments['hold'])
         raise SwitchRefused('invalid_request', 'Unknown action or arguments.')
 
     def serve(self) -> None:
@@ -1189,6 +1498,7 @@ def build_service(config_path: Path) -> tuple[ControlService, list[Any]]:
         resources.append(media)
         controller = VoiceSwitchController(
             registry, store, backend, driver, media, timeout=config['transition_timeout'],
+            home=config['home'], notice_policy=config['notice_policy'],
         )
         service = ControlService(controller, Path(config['control_socket']))
         return service, list(reversed(resources))
@@ -1236,6 +1546,9 @@ def main(argv: list[str] | None = None) -> int:
     notice = subparsers.add_parser('notice')
     notice.add_argument('--socket', type=Path, required=True)
     notice.add_argument('--json', type=Path, required=True)
+    hold = subparsers.add_parser('hold-notices')
+    hold.add_argument('--socket', type=Path, required=True)
+    hold.add_argument('--hold', choices=('on', 'off'), required=True)
     arguments = parser.parse_args(argv)
     if arguments.command == 'serve':
         service, resources = build_service(arguments.config)
@@ -1259,6 +1572,8 @@ def main(argv: list[str] | None = None) -> int:
             payload['purpose'] = arguments.purpose
         if arguments.command == 'notice':
             payload = json.loads(arguments.json.read_text())
+        if arguments.command == 'hold-notices':
+            payload = {'hold': arguments.hold == 'on'}
         result = request_control(arguments.socket, action, payload)
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if result.get('ok', True) else 2

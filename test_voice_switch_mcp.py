@@ -13,7 +13,7 @@ class VoiceSwitchMcpTests(unittest.TestCase):
 
     def test_tools_are_narrow_and_status_distinguishes_start_requested(self):
         self.assertEqual([tool['name'] for tool in TOOLS],
-                         ['voice_switch', 'voice_return', 'voice_switch_status'])
+                         ['voice_switch', 'voice_return', 'voice_switch_status', 'voice_notices'])
         with patch('team_runtime.voice_switch_mcp.request_control', return_value={
             'ok': True,
             'result': {'result': 'start_requested', 'status': 'start_requested', 'owner': None},
@@ -37,6 +37,15 @@ class VoiceSwitchMcpTests(unittest.TestCase):
         for name in ('voice_return', 'voice_switch_status'):
             with self.assertRaises(ValueError):
                 handle(self.call(name, {'thread_id': 'forged'}), Path('/private/controller.sock'))
+
+    def test_notice_hold_takes_only_a_boolean(self):
+        with patch('team_runtime.voice_switch_mcp.request_control',
+                   return_value={'ok': True, 'result': {'notices_held': True}}) as request:
+            handle(self.call('voice_notices', {'hold': True}), Path('/private/controller.sock'))
+        self.assertEqual(request.call_args.args[1:], ('hold_notices', {'hold': True}))
+        for arguments in ({}, {'hold': 'yes'}, {'hold': True, 'notice_id': 'x'}):
+            with self.assertRaises(ValueError):
+                handle(self.call('voice_notices', arguments), Path('/private/controller.sock'))
 
     def test_unknown_fields_and_unavailable_controller_fail_closed(self):
         with self.assertRaises(ValueError):
