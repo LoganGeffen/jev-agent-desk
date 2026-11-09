@@ -219,8 +219,12 @@ class PlaygroundTests(unittest.TestCase):
 
     def test_latest_decision_survives_private_server_restart(self):
         event = self.app.submit("do nothing")
+        public = self.app.state()["latest"]
+        self.assertEqual(public["request"], event["request"])
+        self.assertNotIn("input", public)
+        self.assertNotIn("response", public)
         reloaded = Playground(self.socket, self.root / "events.jsonl", self.app.evaluate)
-        self.assertEqual(reloaded.state()["latest"], event)
+        self.assertEqual(reloaded.state()["latest"], public)
 
     def test_target_not_in_supplied_tabs_cannot_select_another_session(self):
         tmux(self.socket, "new-session", "-d", "-s", "outside", "sleep 60")
@@ -338,7 +342,11 @@ class PlaygroundTests(unittest.TestCase):
         self.assertEqual(event["after"]["selected"], selected)
         with urlopen(url + "/api/state") as response:
             state = json.load(response)
-        self.assertEqual(state["latest"], event)
+        self.assertEqual(state["latest"]["request_id"], "literal")
+        self.assertEqual(state["latest"]["request"], "Go to Beta")
+        self.assertEqual(state["latest"]["delivery"], "not_attempted")
+        for private in ("before", "after", "input", "response", "execution"):
+            self.assertNotIn(private, state["latest"])
         self.assertEqual(state["selected"], selected)
         direct = Request(url + "/api/select", data=json.dumps({"tab": self.tabs[0]["id"]}).encode(),
                          headers={"Content-Type": "application/json"})
