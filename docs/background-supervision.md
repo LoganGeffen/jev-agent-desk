@@ -85,7 +85,8 @@ as reference data, never as a user message.
    lost, leave it unresolved; restart converts `delivering` to `uncertain`, and the notice is never claimed
    again automatically.
    A failed review can be replaced only through a new explicitly authorized reviewer run. This keeps the
-   original owner and Command Desk task while consuming the old blocker:
+   original owner and Command Desk task. The old blocker moves to immutable notice history with its delivery
+   state unchanged; a later failure creates a distinct notice and never retries the old one:
 
    ```sh
    python -m team_runtime supervision --socket /private/state/supervision.sock revise-review \

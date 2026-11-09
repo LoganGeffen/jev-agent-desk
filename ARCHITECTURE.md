@@ -80,7 +80,8 @@ states only update the one-to-one task projection. Terminal owner and reviewer r
 the harness validator, and completion additionally requires a passing reviewer check bound to the exact owner
 receipt digest. Only a reviewed completion or terminal root-action blocker creates a deduplicated quiet
 inbox row. Inbox delivery attempts are durable; restart changes an unresolved attempt to uncertain and never
-reclaims it automatically. `team_context` and `team_status` expose bounded metadata and concise summaries,
+reclaims it automatically. Explicit review replacement archives the old blocker without changing its delivery
+state, and a later failure gets a new notice identity. `team_context` and `team_status` expose bounded metadata and concise summaries,
 not raw worker evidence or synthetic user messages.
 
 A private Unix socket exposes bounded context/status and read-only archive retrieval for one configured scope. The

@@ -322,6 +322,45 @@ class BackgroundSupervisionTests(unittest.TestCase):
         self.assertEqual(supervisor.store.runs('project')[0]['status'], 'complete')
         self.assertEqual(supervisor.store.notices('project')[0]['kind'], 'result')
 
+    def test_review_revision_preserves_uncertain_notice_and_uses_new_notice(self):
+        runtime = TeamRuntime(self.db)
+        self.addCleanup(runtime.close)
+        supervisor = self.supervisor(runtime)
+        self.register(supervisor)
+        self.finish(self.owner)
+        self.finish(self.reviewer, outcome='failed', ended_at='2026-11-09T17:00:01+00:00')
+        supervisor.tick()
+        original = supervisor.store.claim_notice('project')
+        supervisor.store.settle_notice('project', original['notice_id'], 'uncertain')
+        replacement_id = str(uuid.uuid4())
+        replacement = self.write_run(
+            replacement_id, name='replacement-reviewer',
+            mission=f'Independently review owner run {self.owner_id}.',
+        )
+
+        supervisor.revise_review({
+            'owner_run_id': self.owner_id,
+            'reviewer_run_id': replacement_id,
+            'authority_ref': 'native:thread/turn-2',
+        })
+
+        self.assertEqual(supervisor.store.notices('project'), [])
+        historical = runtime.connection.execute(
+            'SELECT * FROM supervision_notice_history WHERE notice_id=?',
+            (original['notice_id'],),
+        ).fetchone()
+        self.assertEqual(historical['status'], 'uncertain')
+        self.finish(replacement, outcome='failed', ended_at='2026-11-09T17:00:02+00:00')
+        supervisor.tick()
+        current = supervisor.store.notices('project')[0]
+        self.assertNotEqual(current['notice_id'], original['notice_id'])
+        self.assertEqual(current['status'], 'pending')
+        unchanged = runtime.connection.execute(
+            'SELECT status FROM supervision_notice_history WHERE notice_id=?',
+            (original['notice_id'],),
+        ).fetchone()[0]
+        self.assertEqual(unchanged, 'uncertain')
+
     def test_active_polling_reaches_more_than_one_batch(self):
         runtime = TeamRuntime(self.db)
         self.addCleanup(runtime.close)

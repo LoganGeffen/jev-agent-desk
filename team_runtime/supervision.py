@@ -71,6 +71,19 @@ def install_schema(connection) -> None:
             UNIQUE (supervision_id, kind),
             FOREIGN KEY (supervision_id) REFERENCES supervised_runs(supervision_id)
         );
+        CREATE TABLE IF NOT EXISTS supervision_notice_history (
+            notice_id TEXT PRIMARY KEY,
+            supervision_id TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            evidence_refs TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            superseded_at REAL NOT NULL,
+            FOREIGN KEY (supervision_id) REFERENCES supervised_runs(supervision_id)
+        );
         CREATE INDEX IF NOT EXISTS supervised_runs_scope
             ON supervised_runs(scope, updated_at DESC);
         CREATE INDEX IF NOT EXISTS supervision_notices_inbox
@@ -394,9 +407,17 @@ class SupervisionStore:
                  principal.principal_id, reviewer['status']['state'], now, row['supervision_id']),
             )
             connection.execute(
-                """UPDATE supervision_notices SET status='delivered',updated_at=?
-                   WHERE supervision_id=? AND kind='blocker' AND status!='delivered'""",
+                '''INSERT INTO supervision_notice_history
+                   (notice_id,supervision_id,scope,kind,status,summary,evidence_refs,
+                    created_at,updated_at,superseded_at)
+                   SELECT notice_id,supervision_id,scope,kind,status,summary,evidence_refs,
+                          created_at,updated_at,?
+                   FROM supervision_notices WHERE supervision_id=? AND kind='blocker' ''',
                 (now, row['supervision_id']),
+            )
+            connection.execute(
+                "DELETE FROM supervision_notices WHERE supervision_id=? AND kind='blocker'",
+                (row['supervision_id'],),
             )
             updated = connection.execute(
                 'SELECT * FROM supervised_runs WHERE supervision_id=?', (row['supervision_id'],)
@@ -446,11 +467,7 @@ class SupervisionStore:
                     '''INSERT INTO supervision_notices
                        (notice_id,supervision_id,scope,kind,status,summary,evidence_refs,created_at,updated_at)
                        VALUES (?,?,?,?,?,?,?,?,?)
-                       ON CONFLICT(supervision_id,kind) DO UPDATE SET
-                           notice_id=excluded.notice_id,status='pending',summary=excluded.summary,
-                           evidence_refs=excluded.evidence_refs,created_at=excluded.created_at,
-                           updated_at=excluded.updated_at
-                       WHERE supervision_notices.status='delivered' ''',
+                       ON CONFLICT(supervision_id,kind) DO NOTHING''',
                     (f'notice_{uuid.uuid4().hex}', supervision_id, row['scope'], notice_kind,
                      'pending', summary, json.dumps(refs), now, now),
                 )
