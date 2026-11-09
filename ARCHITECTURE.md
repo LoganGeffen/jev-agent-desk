@@ -5,6 +5,27 @@ conversation owned by the app. **Direct dictation** is the selectable alternativ
 and the original path, described under [Direct path](#direct-path). The tmux, identity,
 history and voice modules below serve both.
 
+## Native CLI voice switching (opt-in)
+
+`team_runtime.voice_switching` is separate from browser voice and from background task supervision. A
+private control service binds exact shared-app-server thread/cwd identities to exact tmux pane/process
+generations. It persists one serialized lease transition and a return stack before effects. The old native
+voice is stopped through the app-server and its exact helper must close or exit before F8 is sent to the
+validated target pane. A switch commits only after the subscribed app-server connection observes target
+start and the target helper reports transport, device and startup-control readiness. Focus follows commit;
+focus alone never changes the voice recipient.
+
+Unknown readiness is `start_requested`; stop uncertainty is `uncertain`; a failed start after confirmed
+close is `no_owner`. The return stack changes only with a committed transition. Starts not admitted by the
+controller become conflicts and are never stopped automatically. Service restart discards claimed ownership
+because an old app-server event stream cannot prove current device ownership.
+
+`team_runtime.voice_switch_mcp` exposes only explicit switch, return and status calls. The controller never
+sends user text, starts agent work or interrupts a turn. Its background-supervisor seam accepts validated
+result/blocker notice identities but ignores source text. Quiet `inject_items` acceptance is recorded as
+`context_queued`, never realtime-updated, delivered, heard or task-complete. The supervisor remains the sole
+owner of run state and receipt validation.
+
 ## Persistent team runtime (opt-in)
 
 `team_runtime` is an isolated foundation beside the two existing request paths. It

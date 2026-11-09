@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "state_db": "/home/logan/.local/state/jev-voice-switch/state.sqlite3",
+  "control_socket": "/home/logan/.local/state/jev-voice-switch/control.sock",
+  "backend_socket": "/replace/with/shared/codex-daemon.sock",
+  "telemetry_socket": "/home/logan/.local/state/jev-voice-switch/telemetry.sock",
+  "expected_codex_version": "codex-cli 0.167.0",
+  "transition_timeout": 10,
+  "targets": [
+    {
+      "key": "orchestrator",
+      "label": "Orchestrator",
+      "aliases": ["central"],
+      "thread_id": "01a1a70f-2b79-7ae0-9fd9-344989a63e25",
+      "cwd": "/replace/with/project",
+      "backend_mode": "shared",
+      "tmux_socket": "/replace/with/tmux.sock",
+      "tmux_session": "main",
+      "window_id": "@replace",
+      "pane_id": "%replace",
+      "process": "replace-pid:replace-start-ticks",
+      "codex_home": "/home/logan/.codex",
+      "voice_key": "F8"
+    },
+    {
+      "key": "phase-f",
+      "label": "Phase F",
+      "aliases": ["phase f", "kevelin prep"],
+      "thread_id": "01a1bdf2-d161-7b23-9e80-7cfc52b54afd",
+      "cwd": "/replace/with/phase-f-project",
+      "backend_mode": "shared",
+      "tmux_socket": "/replace/with/tmux.sock",
+      "tmux_session": "main",
+      "window_id": "@replace",
+      "pane_id": "%replace",
+      "process": "replace-pid:replace-start-ticks",
+      "codex_home": "/home/logan/.codex",
+      "voice_key": "F8"
+    }
+  ]
+}

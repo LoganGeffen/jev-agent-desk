@@ -274,6 +274,19 @@ See [Architecture](ARCHITECTURE.md#persistent-team-runtime-opt-in) and the
 [native probe](NATIVE_TEAM_PROBE.md) for the authority and recovery boundaries.
 Native MCP configuration follows the [official Codex host documentation](https://learn.chatgpt.com/docs/extend/mcp).
 
+## Native CLI voice switching
+
+The optional `team_runtime.voice_switching` service moves Codex 0.167.0 native voice between exact
+shared-daemon TUI panes. It serializes stop/close/device-ready/start, preserves a committed return stack,
+and refuses standalone writers, changed pane identities, unconfirmed media and unrelated realtime owners.
+The companion MCP exposes explicit switch, return and status tools; it adds no voice persona and sends no
+agent prompts. See [activation, rollback and proof limits](docs/cli-voice-switching.md). Regression coverage:
+
+```sh
+python -m unittest test_voice_switching test_voice_switch_mcp \
+  test_voice_switch_adapter test_voice_switch_native
+```
+
 ## Install and try the interface
 
 Requirements: Python 3.11+, tmux, and a browser. On Debian/Ubuntu:
