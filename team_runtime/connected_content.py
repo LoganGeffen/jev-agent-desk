@@ -105,6 +105,9 @@ def slack_blocks(raw):
 def collect(source, cursor):
     c = source.config; kind = c['kind']; budget = TextBudget()
     state = json.loads(cursor) if cursor else {}
+    revision = c.get('coverage_revision', 1)
+    if state.get('coverage_revision', 1) != revision:
+        state.update(scan=None, provider_cursor=None, covered_until=c.get('continuous_since', 0))
     seen = SeenContent(state.get('content_fingerprints', []))
     continuous = c.get('continuous_since')
     now = int(time.time())
@@ -135,7 +138,7 @@ def collect(source, cursor):
             if token: args['next_page_token'] = token
             data = read('gmail.search_emails', args); rows.extend(data['emails']); provider_cursor = data.get('next_page_token')
         elif kind == 'drive':
-            args = {'link_id': c['link_id'], 'item_type': 'document', 'topn': page_size, 'best_effort_fetch': False,
+            args = {'link_id': c['link_id'], 'item_type': None if c.get('all_file_types') else 'document', 'topn': page_size, 'best_effort_fetch': False,
                     'special_filter_query_str': c.get('filter', 'trashed = false')}
             if continuous:
                 lower_date = datetime.fromtimestamp(lower, timezone.utc).isoformat().replace('+00:00', 'Z')
@@ -216,14 +219,25 @@ def collect(source, cursor):
         payload['coverage'] += ' Search pages plus up to six recent messages per hydrated thread; no attachments. Text omissions explicit.'
     elif kind == 'drive':
         payload['documents'] = []
+        unreadable = dict(state.get('unreadable_files', {}))
         unique = {row['id']: row for row in rows}
         limit = max(1, min(int(c.get('content_limit', 4)), 10))
         for index, row in enumerate(unique.values()):
             item = {k: row.get(k) for k in ('id', 'title', 'url', 'mime_type', 'updated_at')}
-            if index < limit and row.get('url'):
-                data = read('google_drive.fetch', {'link_id': c['link_id'], 'url': row['url']})
+            mime = row.get('mime_type') or ''
+            readable = not (mime.startswith(('image/', 'audio/', 'video/')) or mime == 'application/vnd.google-apps.folder')
+            if index < limit and row.get('url') and readable:
+                try:
+                    data = read('google_drive.fetch', {'link_id': c['link_id'], 'url': row['url']})
+                except SourceCoverageError:
+                    item.update(content_omitted=True, content_error='Connected provider could not read file content; metadata only.')
+                    unreadable[item['id']] = 'provider_content_unavailable'
+                    if seen.changed_item(('document_metadata', item['id']), item):
+                        payload['documents'].append(item)
+                    continue
                 content = data.get('content')
                 if not isinstance(content, str): raise SourceCoverageError('Drive fetch did not return text')
+                unreadable.pop(item['id'], None)
                 fingerprint = {k: v for k, v in item.items() if k != 'updated_at'} | {'text': redact(content)}
                 if seen.changed_item(('document', item['id']), fingerprint):
                     item.update(budget.take(content))
@@ -231,7 +245,9 @@ def collect(source, cursor):
             elif seen.changed_item(('document_metadata', item['id']), {k: v for k, v in item.items() if k != 'updated_at'}):
                 item['content_omitted'] = True
                 payload['documents'].append(item)
-        payload['coverage'] += ' Paginated document search with bounded readable content; no binary attachments or deletion feed.'
+                unreadable[item['id']] = 'metadata_only'
+        state['unreadable_files'] = unreadable
+        payload['coverage'] += ' Paginated file search with bounded readable content. Binary/folder contents and unreadable files are metadata only; no deletion feed.'
     else:
         joined = '\n\n'.join(rows)
         changed_blocks = [text for raw in rows for key, text in slack_blocks(redact(raw)) if seen.changed_item(('slack_message', key), text)]
@@ -243,13 +259,33 @@ def collect(source, cursor):
             for raw in rows:
                 match = re.search(r'Message TS:\s*(\d+\.\d+)', raw)
                 if match and match[1] not in thread_ids: thread_ids.append(match[1])
-        for ts in thread_ids[:3] if channel else []:
-            data = read('slack.slack_read_thread', {'channel_id': channel, 'message_ts': ts, 'limit': 30, 'response_format': 'detailed'})
+        pending = list(state.get('pending_threads', []))
+        roots = [(channel, ts) for ts in thread_ids] if channel else []
+        if not channel:
+            for raw in rows:
+                for key, block in slack_blocks(raw):
+                    if isinstance(key, tuple) and key[0]:
+                        roots.extend((key[0], ts) for ts in re.findall(r'(?:thread_ts=|Thread TS:\s*|Thread timestamp:\s*)(\d+\.\d+)', block))
+        queued = {(p['channel'], p['ts']) for p in pending}
+        for ch, ts in roots:
+            if (ch, ts) not in queued:
+                pending.append({'channel': ch, 'ts': ts, 'cursor': None})
+                queued.add((ch, ts))
+        for _ in range(min(3, len(pending))):
+            thread = pending.pop(0)
+            args = {'channel_id': thread['channel'], 'message_ts': thread['ts'], 'limit': 30, 'response_format': 'detailed'}
+            if thread['cursor']:
+                args['cursor'] = thread['cursor']
+            data = read('slack.slack_read_thread', args)
             text = redact(data.get('messages', ''))
-            if seen.changed_item(('slack_thread', ts), text):
-                payload['threads'].append({'thread_ts': ts, **budget.take(text, 6000), 'next_page_available': bool(next_slack(data))})
-        payload['coverage'] += ' Channel/DM pages include context. Channel thread expansion limited to three discovered roots, 30 replies each; DM search context may omit replies.'
-        payload['unexpanded_threads'] = max(0, len(thread_ids) - len(payload['threads']))
+            next_page = next_slack(data)
+            if seen.changed_item(('slack_thread', thread['channel'], thread['ts'], thread['cursor']), text):
+                payload['threads'].append({'channel_id': thread['channel'], 'thread_ts': thread['ts'], **budget.take(text, 6000), 'next_page_available': bool(next_page)})
+            if next_page:
+                pending.append({**thread, 'cursor': next_page})
+        state['pending_threads'] = pending
+        payload['coverage'] += ' Discovered channel/DM thread roots are paginated across polls. Search results without a channel/root identity retain search context only.'
+        payload['unexpanded_threads'] = len(pending)
     payload['coverage'] += ' Only changed content is emitted; fingerprints retain the last 512 items. Evicted items can be rediscovered.'
     payload['fingerprints_evicted'] = seen.evicted
     if len(json.dumps(payload).encode()) > 64 * 1024: raise SourceCoverageError('connected content exceeds bound')
@@ -258,6 +294,13 @@ def collect(source, cursor):
     else:
         batch = None
     next_state = json.loads(batch.cursor) if batch else dict(state)
+    next_state['coverage_revision'] = revision
+    if 'pending_threads' in state:
+        next_state['pending_threads'] = state['pending_threads']
+        next_state['threads_pending'] = len(state['pending_threads'])
+    if 'unreadable_files' in state:
+        next_state['unreadable_files'] = state['unreadable_files']
+        next_state['unreadable_file_count'] = len(state['unreadable_files'])
     next_state['provider_cursor'] = provider_cursor
     if continuous:
         next_state['scan'] = None if scan_complete else scan

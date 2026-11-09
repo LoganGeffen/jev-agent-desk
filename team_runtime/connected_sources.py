@@ -18,6 +18,7 @@ from .sources import SourceBatch, SourceCoverageError, snapshot_batch, read_meta
 
 
 READ_TOOLS = {'gmail.get_profile', 'gmail.search_emails', 'google_drive.recent_documents', 'slack.slack_read_channel', 'slack.slack_search_public_and_private', 'google_drive.search', 'google_drive.fetch', 'gmail.batch_read_email_threads', 'slack.slack_read_thread'}
+READ_TOOLS |= {'google_calendar.list_calendars', 'google_calendar.search_events'}
 
 
 class NativeApps:

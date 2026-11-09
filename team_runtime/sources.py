@@ -156,11 +156,15 @@ def sources_from_config(config):
         elif item['kind'] == 'native_user' and item.get('local_rollouts'):
             from .session_sources import LocalNativeUserSource
             sources.append(LocalNativeUserSource(item['id'], scope, item))
-        elif item['kind'] in {'gmail', 'drive', 'slack', 'slack_dms', 'slack_search', 'native_user'}:
+        elif item['kind'] in {'gmail', 'drive', 'slack', 'slack_dms', 'slack_search', 'native_user', 'calendar'}:
             from .connected_sources import ConnectedSource, NativeApps, NativeUserSource
             if native_client is None:
                 native_client = NativeApps()
-            source_type = NativeUserSource if item['kind'] == 'native_user' else ConnectedSource
+            if item['kind'] == 'calendar':
+                from .calendar_source import CalendarSource
+                source_type = CalendarSource
+            else:
+                source_type = NativeUserSource if item['kind'] == 'native_user' else ConnectedSource
             sources.append(source_type(item['id'], scope, item, native_client))
         elif item['kind'] == 'git':
             sources.append(GitSource(item['id'], scope, item['path']))

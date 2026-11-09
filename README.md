@@ -166,6 +166,20 @@ Automatic chat replacement is disabled. You can keep the same desktop conversati
 Codex owns its compaction and the hook restores current memory afterward. The host
 rollover controller below remains a separate optional implementation.
 
+Calendar sources discover visible calendars on every poll and pin the connected
+account by link and primary calendar identity. They rescan a rolling window
+(30 days back, 180 ahead by default), continue event pages across polls, and emit
+changed events. An event missing from a completed scan is marked absent from that
+window, not assumed cancelled. Calendar membership and access changes are explicit.
+
+Connected content sources support `coverage_revision` to restart collection from
+their configured observation date after filters are expanded while retaining
+content fingerprints. Drive's `all_file_types` option includes file and folder
+metadata; unreadable contents remain explicit coverage omissions. Discovered Slack
+thread pages continue across polls, including identifiable roots found in search.
+Source health exposes pending calendars/threads, unreadable file counts, and null
+record gaps. These indicators distinguish successful polling from complete content.
+
 The disabled `jev-rollover.service` uses the existing `manage-session-handoff`
 workflow. After 40 completed turns it waits for a completed, unchanged source turn
 and 30 seconds of quiet, builds a sealed checkpoint from primary repository/native

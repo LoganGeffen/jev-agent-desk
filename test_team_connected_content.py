@@ -18,6 +18,35 @@ def source(kind, client, **extra):
 
 
 class ContentTests(unittest.TestCase):
+    def test_expanded_coverage_rescans_previous_window(self):
+        client = Client(lambda tool, args: {'emails': [], 'next_page_token': None})
+        s = source('gmail', client, continuous_since=1000, coverage_revision=2)
+        s.poll(json.dumps({'covered_until': 2000, 'scan': None, 'coverage_revision': 1}))
+        self.assertTrue(any('after:1000 ' in args['query'] for tool, args, _ in client.calls))
+
+    def test_slack_thread_pages_continue_next_poll(self):
+        def handler(tool, args):
+            if tool == 'slack.slack_read_thread':
+                return {'messages': 'second page' if args.get('cursor') else 'first page',
+                        'pagination_info': 'End of results' if args.get('cursor') else 'cursor: `replies2`'}
+            return {'messages': 'thread_ts=123.456', 'pagination_info': 'End of results'}
+        client = Client(handler)
+        s = source('slack', client, channel_id='C1')
+        first = s.poll(None)
+        self.assertEqual(json.loads(first.cursor)['threads_pending'], 1)
+        second = s.poll(first.cursor)
+        self.assertEqual(json.loads(second.cursor)['threads_pending'], 0)
+        self.assertTrue(any(args.get('cursor') == 'replies2' for tool, args, _ in client.calls if tool == 'slack.slack_read_thread'))
+
+    def test_all_drive_types_preserve_unreadable_metadata(self):
+        def handler(tool, args):
+            if tool == 'google_drive.search':
+                self.assertIsNone(args['item_type'])
+                return {'results': [{'id': 'image', 'mime_type': 'image/png', 'url': 'https://example.test/image'}]}
+            self.fail('Binary image content must not be treated as text')
+        batch = source('drive', Client(handler), all_file_types=True).poll(None)
+        self.assertTrue(batch.events[0].payload['documents'][0]['content_omitted'])
+
     def test_gmail_pages_continue_and_bodies_are_evidence(self):
         def handler(tool, args):
             if tool == 'gmail.search_emails':
