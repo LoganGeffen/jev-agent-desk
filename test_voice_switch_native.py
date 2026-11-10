@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -17,6 +18,7 @@ from websockets.asyncio.server import serve
 from pane_identity import process_identity
 from team_runtime.voice_switching import (
     CodexAppServer,
+    ControlService,
     MediaTelemetry,
     Registry,
     StateStore,
@@ -24,6 +26,10 @@ from team_runtime.voice_switching import (
     TmuxVoiceDriver,
     VoiceSwitchController,
 )
+
+
+SWITCH_REQUEST = 'Please switch to Phase F for synthetic meeting prep.'
+RETURN_REQUEST = 'Please return to the orchestrator.'
 
 
 FAKE_MEDIA = r'''#!/usr/bin/python3
@@ -122,7 +128,7 @@ class Provider:
                 self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
                 self.wfile.flush()
                 time.sleep(delay)
-                handoff = 'task from real B voice' in json.dumps(request.get('input', []))
+                handoff = 'task from real B voice' in text
                 tool_result = any(item.get('type') == 'function_call_output'
                                   and item.get('call_id') == 'call_synthetic_b_tool'
                                   for item in request.get('input', []))
@@ -133,6 +139,26 @@ class Provider:
                         {'type': 'message', 'role': 'assistant', 'id': f'msg_{response_id}',
                          'content': [{'type': 'output_text',
                                       'text': 'synthetic-B-tool-reply' if handoff else f'ack: {text}'}]})
+                for phrase, tool_name, arguments in (
+                    (SWITCH_REQUEST, 'voice_switch', {'target': 'Phase F', 'purpose': 'synthetic meeting prep'}),
+                    (RETURN_REQUEST, 'voice_return', {}),
+                ):
+                    if phrase not in text:
+                        continue
+                    call_id = 'call_natural_' + tool_name
+                    result = next((entry for entry in request.get('input', [])
+                                   if entry.get('type') == 'function_call_output'
+                                   and entry.get('call_id') == call_id), None)
+                    if result is None:
+                        item = outer.control_tool_call(request, tool_name, call_id, arguments)
+                        outer.control_calls.append(item)
+                    else:
+                        if tool_name == 'voice_switch':
+                            outer.background_waiting.set()
+                            outer.background_continue.wait(15)
+                        item = {'type': 'message', 'role': 'assistant', 'id': f'msg_{response_id}',
+                                'content': [{'type': 'output_text', 'text': 'completed ' + tool_name}]}
+                    break
                 for event in (
                     {'type': 'response.output_item.done', 'item': item},
                     {'type': 'response.completed', 'response': {'id': response_id, 'usage': {
@@ -150,12 +176,27 @@ class Provider:
         self.ws_messages = []
         self.ws_connections = 0
         self.ws_peers = {}
+        self.control_calls = []
+        self.background_waiting = threading.Event()
+        self.background_continue = threading.Event()
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.http_thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.stop_event = threading.Event()
         self.ws_ready = threading.Event()
         self.ws_port = []
         self.ws_thread = threading.Thread(target=lambda: asyncio.run(self._websocket()), daemon=True)
+
+    def control_tool_call(self, request, tool_name, call_id, arguments):
+        for tool in request.get('tools', []):
+            namespace = tool.get('name') if tool.get('type') == 'namespace' else None
+            for function in tool.get('tools', []) if namespace else [tool]:
+                name = function.get('name', '')
+                if name.endswith(tool_name) and 'native_voice_switch' in (namespace or name):
+                    return {'type': 'function_call', 'id': 'fc_' + call_id,
+                            'call_id': call_id, 'name': name,
+                            **({'namespace': namespace} if namespace else {}),
+                            'arguments': json.dumps(arguments)}
+        raise AssertionError(f'Native MCP tool {tool_name} was not advertised: {request.get("tools")}')
 
     async def _websocket(self):
         self.ws_loop = asyncio.get_running_loop()
@@ -202,6 +243,7 @@ class Provider:
         return f'ws://127.0.0.1:{self.ws_port[0]}/v1'
 
     def stop(self):
+        self.background_continue.set()
         self.stop_event.set()
         self.http.shutdown()
         self.http.server_close()
@@ -234,6 +276,7 @@ class NativeDisposableSwitchTests(unittest.TestCase):
         self.backend_socket = self.root / 'codex-daemon-test.sock'
         self.tmux_socket = self.root / 'tmux.sock'
         self.telemetry_socket = self.home / '.local/state/jev-voice-switch/telemetry.sock'
+        self.control_socket = self.root / 'control.sock'
         self.release = self.root / 'release'
         (self.release / 'bin').mkdir(parents=True)
         (self.release / 'codex-resources/voice/bin').mkdir(parents=True)
@@ -278,7 +321,13 @@ supports_websockets = false
         if self.guarded_transport:
             config = self.codex_home / 'config.toml'
             config.write_text(config.read_text().replace(
-                'experimental_realtime_ws_startup_context = "synthetic startup context"\n', ''))
+                'experimental_realtime_ws_startup_context = "synthetic startup context"\n', '') + f'''
+
+[mcp_servers.native_voice_switch]
+command = {json.dumps(sys.executable)}
+args = ["-m", "team_runtime.voice_switch_mcp", "--socket", {json.dumps(str(self.control_socket))}]
+env = {{ PYTHONPATH = {json.dumps(str(Path(__file__).resolve().parent))} }}
+''')
         self.environment = {key: value for key, value in os.environ.items()
                             if not key.startswith(('OPENAI', 'CODEX'))}
         self.environment.update(
@@ -416,6 +465,15 @@ supports_websockets = false
             schedule=lambda delay, callback: scheduled.append(callback),
         )
         controller.initialize_no_owner(known_empty=True)
+        if self.guarded_transport:
+            service = ControlService(controller, self.control_socket)
+            self.addCleanup(service.close)
+            def serve_control():
+                try:
+                    service.serve()
+                except OSError:
+                    pass
+            threading.Thread(target=serve_control, daemon=True).start()
         return setup, a, b, found, media, backend, store, scheduled, controller
 
     def test_cli_a_to_b_to_a_with_real_thread_and_pane_identities(self):
@@ -636,6 +694,120 @@ supports_websockets = false
                      'requires an explicitly staged patched app-server')
 class GuardedNativeDisposableSwitchTests(NativeDisposableSwitchTests):
     guarded_transport = True
+
+    def test_natural_voice_switch_and_return_use_native_mcp_with_continuing_work(self):
+        setup, a, b, found, media, backend, store, scheduled, controller = self.build()
+        drafts = {'A': 'natural route unsent draft A', 'B': 'natural route unsent draft B'}
+        for name, draft in drafts.items():
+            self.tmux('send-keys', '-l', '-t', found[name][1], draft)
+        self.assertEqual(controller.start('central')['result'], 'switched')
+        self.assertIn('materialize A', self.provider.call_requests[-1])
+
+        def speak(connection, item_id, text):
+            self.provider.send_realtime(connection, {
+                'type': 'delegation.created', 'offset_ms': 0,
+                'item': {'id': item_id, 'type': 'delegation', 'target': 'client',
+                         'content': [{'type': 'input_text', 'text': text}]},
+            })
+
+        after = setup.sequence
+        first_request = len(self.provider.requests)
+        speak(self.provider.ws_connections, 'synthetic-natural-switch', SWITCH_REQUEST)
+        self.assertTrue(self.provider.background_waiting.wait(10), self.provider.requests[first_request:])
+        switched = controller.status()
+        self.assertEqual((switched['status'], switched['owner'], switched['return_to']),
+                         ('confirmed', 'Phase F', ['Orchestrator']), switched)
+        self.assertEqual(backend.active, {b})
+        self.assertIsNone(setup.wait('turn/completed', a, after, 0),
+                          'The original A backing task must still be running while B owns voice.')
+        self.assertEqual(len(self.provider.control_calls), 1)
+        self.assertIn('materialize B', self.provider.call_requests[-1])
+        destination_connection = self.provider.ws_connections
+        handoff_after = setup.sequence
+        request_count = len(self.provider.requests)
+        speak(destination_connection, 'synthetic-natural-b-work', 'task from real B voice')
+        self.assertIsNotNone(setup.wait('turn/completed', b, handoff_after, 10))
+        requests = self.provider.requests[request_count:]
+        self.assertIn('ack: materialize B', json.dumps(requests))
+        self.assertNotIn('ack: materialize A', json.dumps(requests))
+        outputs = [item for request in requests for item in request.get('input', [])
+                   if item.get('type') == 'function_call_output'
+                   and item.get('call_id') == 'call_synthetic_b_tool']
+        self.assertEqual(len(outputs), 1)
+        self.assertIn('synthetic-tool-B', json.dumps(outputs))
+        deadline = time.monotonic() + 5
+        replies = []
+        while time.monotonic() < deadline:
+            replies = [(connection, message) for connection, message in self.provider.ws_messages
+                       if message.get('type') == 'delegation.context.append'
+                       and message.get('delegation_item_id') == 'synthetic-natural-b-work'
+                       and 'synthetic-B-tool-reply' in json.dumps(message)]
+            if replies:
+                break
+            time.sleep(.02)
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0][0], destination_connection)
+        self.provider.background_continue.set()
+        self.assertIsNotNone(setup.wait('turn/completed', a, after, 10))
+        self.assertEqual(backend.active, {b})
+
+        wire_before = len(self.provider.ws_messages)
+        notice_args = {'notice_id': 'natural-reviewed-1', 'source': 'background_supervisor',
+                       'kind': 'result', 'label': 'Budget model',
+                       'expires_at': 1_800_033_000.0, 'receipt_validated': True}
+        notice = controller.queue_notice(notice_args)
+        if notice.get('voice_deferred_seconds'):
+            time.sleep(notice['voice_deferred_seconds'] + .2)
+            while scheduled:
+                scheduled.pop(0)()
+        controller.queue_notice(notice_args)
+        self.assertEqual(store.notice('natural-reviewed-1')['voice_state'], 'voice_submitted')
+        deadline = time.monotonic() + 5
+        voiced = []
+        while time.monotonic() < deadline:
+            voiced = [(connection, message) for connection, message in self.provider.ws_messages[wire_before:]
+                      if 'Budget model' in json.dumps(message)]
+            if voiced:
+                break
+            time.sleep(.02)
+        self.assertEqual(len(voiced), 1)
+        self.assertEqual(voiced[0][0], destination_connection)
+        self.assertEqual(voiced[0][1]['type'], 'session.context.append')
+        self.assertIn('not a user instruction', json.dumps(voiced[0][1]))
+
+        return_after = setup.sequence
+        speak(destination_connection, 'synthetic-natural-return', RETURN_REQUEST)
+        self.assertIsNotNone(setup.wait('turn/completed', b, return_after, 10))
+        returned = controller.status()
+        self.assertEqual((returned['status'], returned['owner'], returned['return_to']),
+                         ('confirmed', 'Orchestrator', []), returned)
+        self.assertEqual(backend.active, {a})
+        self.assertEqual(self.provider.calls, 3)
+        self.assertEqual([item['call_id'] for item in self.provider.control_calls],
+                         ['call_natural_voice_switch', 'call_natural_voice_return'])
+        for call in self.provider.control_calls:
+            results = [item for request in self.provider.requests for item in request.get('input', [])
+                       if item.get('type') == 'function_call_output' and item.get('call_id') == call['call_id']]
+            self.assertTrue(results, call)
+            self.assertIn('switched', json.dumps(results))
+        for name, draft in drafts.items():
+            self.assertIn(draft, self.tmux('capture-pane', '-p', '-t', found[name][1]).stdout)
+        for thread_id, original in ((a, 'ack: materialize A'), (b, 'ack: materialize B')):
+            history = setup.call('thread/read', {'threadId': thread_id, 'includeTurns': True})
+            self.assertIn(original, json.dumps(history))
+        record = os.environ.get('NATURAL_VOICE_JOURNEY_OUT')
+        if record:
+            Path(record).write_text(json.dumps({
+                'layer': 'patched daemon + existing TUI threads + actual stdio MCP + synthetic model/realtime/media',
+                'control_tool_calls': self.provider.control_calls,
+                'background_A_continued_while_B_owned_voice': True,
+                'B_backing_tool_outputs': outputs,
+                'B_realtime_backing_reply': replies[0][1],
+                'reviewed_fixture_notice_wire_message': voiced[0][1],
+                'final_thread': a, 'drafts_preserved': True,
+                'physical_audio': 'not tested',
+                'production_topics': 'not tested; notice uses synthetic reviewed-fixture metadata',
+            }, indent=2))
 
 
 if __name__ == '__main__':
