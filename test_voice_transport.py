@@ -115,6 +115,26 @@ class GuardedTransportTests(unittest.TestCase):
         )
         self.controller.initialize_no_owner(known_empty=True)
 
+    def test_start_failure_reports_stage_and_keeps_bounded_stderr_private(self):
+        import shutil
+        source = HELPER.replace("    response = {", "    if kind == 'startTransport':\n        sys.stderr.write('x' * 20000 + 'PRIVATE_DIAGNOSTIC_SENTINEL')\n        sys.stderr.flush()\n    response = {")
+        source = source.replace("'startTransport': {'type': 'offer', 'sdp': 'synthetic-offer'}",
+                                "'startTransport': {'type': 'error'}")
+        Path(self.config['helper']).write_text(source)
+        result = self.controller.start('a')
+        diagnostic = result['detail']['voice_diagnostic']
+        self.assertEqual(diagnostic['stage'], 'startTransport')
+        self.assertEqual(diagnostic['error_class'], 'ValueError')
+        self.assertNotIn('PRIVATE_DIAGNOSTIC_SENTINEL', json.dumps(result))
+        path = Path(diagnostic['private_diagnostic_path'])
+        self.addCleanup(shutil.rmtree, path.parent)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        record = json.loads(path.read_text())
+        self.assertLessEqual(len(record['stderr_tail'].encode()), 8192)
+        self.assertTrue(record['stderr_tail'].endswith('PRIVATE_DIAGNOSTIC_SENTINEL'))
+        self.assertEqual(self.backend.requests, [])
+
     def test_runtime_control_service_dispatch_reaches_owned_helper(self):
         from team_runtime.voice_switching import ControlService
         self.controller.start('a')

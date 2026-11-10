@@ -7,6 +7,7 @@ import select
 import re
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
@@ -19,11 +20,42 @@ class VoiceHelper:
         self.timeout = timeout
         self.lock = threading.RLock()
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, bufsize=0)
+                                        stderr=subprocess.PIPE, bufsize=0)
+        self.stderr_tail = bytearray()
+        self.stderr_lock = threading.Lock()
+        self.stderr_reader = threading.Thread(target=self._drain_stderr, daemon=True)
+        self.stderr_reader.start()
         self.started = (Path('/proc') / str(self.process.pid) / 'stat').read_text().rsplit(')', 1)[1].split()[19]
         self.identity = f'{self.process.pid}:{self.started}'
         os.set_blocking(self.process.stdin.fileno(), False)
         os.set_blocking(self.process.stdout.fileno(), False)
+
+    def _drain_stderr(self) -> None:
+        try:
+            while True:
+                chunk = self.process.stderr.read(4096)
+                if not chunk:
+                    return
+                with self.stderr_lock:
+                    self.stderr_tail.extend(chunk)
+                    del self.stderr_tail[:-8192]
+        except (OSError, ValueError):
+            return
+
+    def failure_diagnostic(self, stage: str, error: Exception) -> dict[str, str]:
+        safe = {'stage': stage, 'error_class': type(error).__name__}
+        try:
+            directory = Path(tempfile.mkdtemp(prefix='jev-voice-failure-'))
+            path = directory / 'helper-stderr.json'
+            with self.stderr_lock:
+                tail = bytes(self.stderr_tail).decode('utf-8', errors='replace')
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'w') as output:
+                json.dump({**safe, 'stderr_tail': tail}, output)
+            safe['private_diagnostic_path'] = str(path)
+        except OSError:
+            safe['diagnostic_capture'] = 'unavailable'
+        return safe
 
     def _read(self, length: int, deadline: float) -> bytes:
         result = bytearray()
@@ -78,6 +110,8 @@ class VoiceHelper:
                         self.process.wait(timeout=2)
                 self.process.stdin.close()
                 self.process.stdout.close()
+                self.stderr_reader.join(timeout=1)
+                self.process.stderr.close()
             return clean
 
 
@@ -165,16 +199,20 @@ class GuardedVoiceTransport:
         with self.condition:
             self.calls[target.key] = call
         submitted = False
+        stage = 'hello'
         try:
             helper.exchange({'type': 'hello', 'protocol': 1,
                              'buildCommit': self.config['build_commit']}, 'ready')
+            stage = 'initializeRuntime'
             helper.exchange({'type': 'initializeRuntime'}, 'runtimeReady')
+            stage = 'startTransport'
             offer = helper.exchange({'type': 'startTransport'}, 'offer')['sdp']
             if not isinstance(offer, str) or not 0 < len(offer) <= 65536:
                 raise ValueError('invalid voice offer')
             self.validate(target)
             self._check_starts(call)
             submitted = True
+            stage = 'backend_startIfIdle'
             response = self.backend.call('thread/realtime/startIfIdle', {
                 'threadId': target.thread_id, 'realtimeSessionId': session_id,
                 'startIfIdle': True, 'outputModality': 'audio', 'version': 'v3',
@@ -183,17 +221,22 @@ class GuardedVoiceTransport:
             }, timeout=self.timeout)
             if response.get('realtimeSessionId') != session_id:
                 raise RuntimeError('guarded start did not acknowledge its session identity')
+            stage = 'backend_started'
             started = self.backend.wait('thread/realtime/started', target.thread_id,
                                         call['after'], self.timeout)
             if not started or self._check_starts(call) != started:
                 raise RuntimeError('guarded voice start was not confirmed')
+            stage = 'backend_sdp'
             answer = self.backend.wait('thread/realtime/sdp', target.thread_id,
                                        started['_seq'], self.timeout)
             self._check_starts(call)
             if not answer:
                 raise TimeoutError('voice answer was not observed')
+            stage = 'applyAnswer'
             helper.exchange({'type': 'applyAnswer', 'sdp': answer['params']['sdp']}, 'transportReady')
+            stage = 'openDevices'
             helper.exchange({'type': 'openDevices', 'selection': self.config['selection']}, 'devicesOpened')
+            stage = 'startup_audio_controls'
             helper.exchange({'type': 'setAudioControls', 'controls': self.config['controls']},
                             'audioControlsApplied')
             self._check_starts(call)
@@ -201,10 +244,14 @@ class GuardedVoiceTransport:
             self._emit('ready', call)
         except Exception as error:
             self._close_media(call)
+            diagnostic = helper.failure_diagnostic(stage, error)
             if isinstance(error, SwitchRefused):
+                error.detail['voice_diagnostic'] = diagnostic
                 raise
             if not submitted:
-                raise SwitchRefused('media_start_refused', 'Voice media could not be prepared.') from error
+                raise SwitchRefused('media_start_refused', 'Voice media could not be prepared.',
+                                    voice_diagnostic=diagnostic) from error
+            error.voice_diagnostic = diagnostic
             raise
 
     def ready_is_current(self, target: Target, ready: dict[str, Any]) -> bool:

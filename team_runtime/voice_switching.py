@@ -1139,7 +1139,9 @@ class VoiceSwitchController:
                 state.update(
                     ownership='no_owner', owner_key=None, pending=None, media_process=None,
                     detail={'reason': ('start_refused_before_effect' if pending.get('session_id')
-                                          else 'start_refused_before_key'), 'code': refused.code},
+                                          else 'start_refused_before_key'), 'code': refused.code,
+                            **({'voice_diagnostic': refused.detail['voice_diagnostic']}
+                               if 'voice_diagnostic' in refused.detail else {})},
                 )
                 self.store.transition(state, 'failed_no_owner', state['detail'])
                 return {**self._public(state), 'result': 'failed'}
@@ -1150,7 +1152,9 @@ class VoiceSwitchController:
                     return conflict
                 state.update(
                     ownership='start_requested', owner_key=None, media_process=None,
-                    detail={'reason': 'start_submission_uncertain', 'error': type(error).__name__},
+                    detail={'reason': 'start_submission_uncertain', 'error': type(error).__name__,
+                            **({'voice_diagnostic': error.voice_diagnostic}
+                               if hasattr(error, 'voice_diagnostic') else {})},
                 )
                 self.store.transition(state, 'start_requested', state['detail'])
                 return {**self._public(state), 'result': 'start_requested'}
