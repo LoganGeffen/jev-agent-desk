@@ -96,6 +96,7 @@ class Provider:
                 raw = self.rfile.read(int(self.headers.get('content-length') or 0))
                 if self.path.rstrip('/').endswith(('/realtime/calls', '/live')):
                     outer.calls += 1
+                    outer.call_requests.append(raw.decode())
                     body = b'v=synthetic-answer\r\n'
                     self.send_response(200)
                     self.send_header('content-type', 'application/sdp')
@@ -145,6 +146,7 @@ class Provider:
         self.responses = []
         self.requests = []
         self.calls = 0
+        self.call_requests = []
         self.ws_messages = []
         self.ws_connections = 0
         self.ws_peers = {}
@@ -287,8 +289,13 @@ supports_websockets = false
         )
         self.server_log = open(self.root / 'app-server.log', 'w')
         self.addCleanup(self.server_log.close)
-        server_command = ([os.environ['JEV_GUARDED_NATIVE_APP_SERVER']] if self.guarded_transport else
-                          [str(self.release / 'bin/codex'), 'app-server'])
+        server_command = [str(self.release / 'bin/codex'), 'app-server']
+        if self.guarded_transport:
+            daemon = self.root / 'daemon' / 'codex'
+            daemon.parent.mkdir()
+            # The native pane identity contract recognizes the daemon's executable name.
+            shutil.copy2(os.environ['JEV_GUARDED_NATIVE_APP_SERVER'], daemon)
+            server_command = [str(daemon)]
         self.server = subprocess.Popen(
             [*server_command, '--listen', f'unix://{self.backend_socket}'],
             cwd=self.work, env=self.environment, stdout=self.server_log, stderr=subprocess.STDOUT,
@@ -451,9 +458,7 @@ supports_websockets = false
 
         if self.guarded_transport:
             destination_connection = self.provider.ws_connections
-            startup = [message for connection, message in self.provider.ws_messages
-                       if connection == destination_connection and message.get('type') == 'session.update']
-            self.assertIn('materialize B', json.dumps(startup))
+            self.assertIn('materialize B', self.provider.call_requests[-1])
             handoff_after = setup.sequence
             request_count = len(self.provider.requests)
             self.provider.send_realtime(destination_connection, {
