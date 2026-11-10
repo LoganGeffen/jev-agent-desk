@@ -109,6 +109,12 @@ Selection applies to the next voice start and never moves an active call.
 
 ## Activation after review
 
+An explicit user request to resume an existing goal can be applied through the native `/goal resume`
+command, including while a turn is running. First verify the exact thread and that its composer is empty;
+preserve any draft instead of overwriting it. Submit the command separately from task text, then verify
+the stored goal status and footer. The model's `update_goal` tool has no resume action, but that does not
+require asking the user to repeat an already authorized request. Do not infer success from submitted keys.
+
 Do this only when the two conversations are idle and native voice is stopped. The current Phase F process
 must not be migrated while it is in use.
 
