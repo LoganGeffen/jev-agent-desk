@@ -52,6 +52,7 @@ function createVoiceRuntime(env, media) {
   const {RTCPeerConnection, MediaStream, audio} = env;
   let peer = null, channel = null, input = null, incoming = null, context = null;
   let answered = false, closed = false, muted = true, suppressed = true, failure = null;
+  let held = false, playbackMuted = false;
   let inputMeter = null, outputMeter = null, readyResolve, readyReject;
   const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
   ready.catch(() => {});
@@ -71,8 +72,20 @@ function createVoiceRuntime(env, media) {
     for (const sample of value.samples) result = Math.max(result, Math.abs(sample));
     return Math.round(Math.min(1, result) * 65535);
   }
+  function applyControls() {
+    if (input) input.getAudioTracks().forEach(track => { track.enabled = !closed && !muted && held; });
+    audio.muted = closed || suppressed || playbackMuted;
+  }
+  function setTalking(value) {
+    if (closed) return false;
+    held = value === true && !closed && !!input && !muted;
+    applyControls();
+    return held;
+  }
+  function setPlaybackMuted(value) { if (closed) return; playbackMuted = value === true; applyControls(); }
   async function close() {
     if (closed) return;
+    held = false;
     closed = true; muted = suppressed = true;
     audio.muted = true;
     media.mute();
@@ -104,7 +117,7 @@ function createVoiceRuntime(env, media) {
         if (event.track.kind !== 'audio' || closed) return;
         incoming = new MediaStream([event.track]);
         audio.srcObject = incoming;
-        audio.muted = suppressed;
+        audio.muted = suppressed || playbackMuted;
         audio.play().catch(() => { if (!closed) failure = 'speaker playback unavailable'; });
         if (context) { clearMeter(outputMeter); outputMeter = meter(incoming); }
       };
@@ -159,23 +172,28 @@ function createVoiceRuntime(env, media) {
       const c = message.controls || {};
       if (typeof c.microphoneMuted !== 'boolean' || typeof c.speakerSuppressed !== 'boolean') throw new Error('invalid controls');
       muted = c.microphoneMuted; suppressed = c.speakerSuppressed;
-      input.getAudioTracks().forEach(track => { track.enabled = !muted; });
-      audio.muted = suppressed;
+      if (muted) held = false;
+      applyControls();
       return {type: 'audioControlsApplied'};
     }
     if (kind === 'inspectAudio') {
       if (input) media.acquire();
-      return {type: 'audioState', state: {microphonePeak: peak(inputMeter, !muted), speakerPeak: peak(outputMeter, !suppressed)}};
+      return {type: 'audioState', state: {microphonePeak: peak(inputMeter, !muted && held), speakerPeak: peak(outputMeter, !suppressed && !playbackMuted)}};
     }
     if (kind === 'close') { await close(); return {type: 'closed'}; }
     throw new Error('unknown request');
   }
-  return {handle, close, get closed() { return closed; }};
+  return {handle, close, setTalking, setPlaybackMuted, get closed() { return closed; }};
 }
 
 function connectPhoneVoice(env, url, token, onStatus, media) {
   const socket = new env.WebSocket(url);
-  let session = 0, requestId = 0, runtime = null, disconnected = false;
+  let session = 0, requestId = 0, runtime = null, disconnected = false, playbackMuted = false;
+  socket.setTalking = held => !disconnected && !!runtime && runtime.setTalking(held);
+  socket.setPlaybackMuted = muted => {
+    playbackMuted = muted === true;
+    if (runtime) runtime.setPlaybackMuted(playbackMuted);
+  };
   socket.onopen = () => { socket.send(JSON.stringify({type: 'auth', token})); onStatus('pairing'); };
   socket.onclose = () => {
     disconnected = true;
@@ -193,6 +211,8 @@ function connectPhoneVoice(env, url, token, onStatus, media) {
       if (runtime) runtime.close();
       session = message.session; requestId = 0;
       runtime = createVoiceRuntime(env, media);
+      runtime.setPlaybackMuted(playbackMuted);
+      onStatus('session changed; hold again to talk');
     }
     if (!runtime || message.requestId <= requestId) return;
     requestId = message.requestId;
@@ -211,4 +231,46 @@ function connectPhoneVoice(env, url, token, onStatus, media) {
   return socket;
 }
 
-if (typeof module !== 'undefined') module.exports = {createPhoneMedia, createVoiceRuntime, connectPhoneVoice};
+function bindPhoneControls(talk, playback, page, window, connection) {
+  let pointer = null, keyboard = false, playbackMuted = false;
+  function release() {
+    pointer = null; keyboard = false;
+    connection()?.setTalking(false);
+    talk.setAttribute('aria-pressed', 'false');
+  }
+  function press() {
+    talk.setAttribute('aria-pressed', String(connection()?.setTalking(true) === true));
+  }
+  talk.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || pointer !== null || keyboard) return;
+    event.preventDefault();
+    pointer = event.pointerId;
+    talk.setPointerCapture(pointer);
+    press();
+  });
+  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    talk.addEventListener(name, event => { if (event.pointerId === pointer) release(); });
+  }
+  talk.addEventListener('keydown', event => {
+    if (event.code !== 'Space' && event.code !== 'Enter') return;
+    event.preventDefault();
+    if (event.repeat || keyboard || pointer !== null) return;
+    keyboard = true; press();
+  });
+  talk.addEventListener('keyup', event => {
+    if (event.code === 'Space' || event.code === 'Enter') { event.preventDefault(); release(); }
+  });
+  talk.addEventListener('blur', release);
+  window.addEventListener('blur', release);
+  window.addEventListener('pagehide', release);
+  page.addEventListener('visibilitychange', () => { if (page.hidden) release(); });
+  playback.addEventListener('click', () => {
+    playbackMuted = !playbackMuted;
+    connection()?.setPlaybackMuted(playbackMuted);
+    playback.textContent = playbackMuted ? 'Resume sound' : 'Mute sound';
+    playback.setAttribute('aria-pressed', String(playbackMuted));
+  });
+  return {release, sync: () => connection()?.setPlaybackMuted(playbackMuted)};
+}
+
+if (typeof module !== 'undefined') module.exports = {createPhoneMedia, createVoiceRuntime, connectPhoneVoice, bindPhoneControls};

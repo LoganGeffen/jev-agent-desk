@@ -53,6 +53,8 @@ test('phone runtime answers the native voice-host protocol with default devices 
   assert.equal(track.enabled, false);
   assert.deepEqual(plain(await runtime.handle({type: 'setAudioControls', controls: {microphoneMuted: false, speakerSuppressed: false}})),
     {type: 'audioControlsApplied'});
+  assert.equal(track.enabled, false);
+  runtime.setTalking(true);
   assert.equal(track.enabled, true);
   assert.equal(audio.muted, false);
   assert.deepEqual(plain(await runtime.handle({type: 'close'})), {type: 'closed'});
@@ -236,4 +238,95 @@ test('device loss is surfaced on native inspectAudio poll', async () => {
   await track.onended();
   await assert.rejects(runtime.handle({type: 'inspectAudio'}), /activation required/);
   await runtime.close();
+});
+
+test('phone hold gate respects host mute and requires fresh hold after replacement', async () => {
+  const api = load(), {env, track} = environment();
+  const media = api.createPhoneMedia(env); await media.activate();
+  const first = await opened(env, media, api);
+  assert.equal(first.setTalking(true), false);
+  const host = microphoneMuted => first.handle({type: 'setAudioControls', controls: {microphoneMuted, speakerSuppressed: false}});
+  await host(false);
+  assert.equal(track.enabled, false);
+  first.setTalking(true); assert.equal(track.enabled, true);
+  first.setTalking(false); assert.equal(track.enabled, false);
+  first.setTalking(true); await host(true); assert.equal(track.enabled, false);
+  await host(false); assert.equal(track.enabled, false);
+  first.setTalking(true); await first.close();
+  const second = await opened(env, media, api);
+  await second.handle({type: 'setAudioControls', controls: {microphoneMuted: false, speakerSuppressed: false}});
+  assert.equal(first.setTalking(true), false);
+  assert.equal(track.enabled, false);
+  second.setTalking(true); assert.equal(track.enabled, true);
+  first.setTalking(false); first.setPlaybackMuted(true);
+  assert.equal(track.enabled, true);
+  await second.close(); await media.release();
+});
+
+test('local sound mute survives host updates and late audio without closing peer or microphone', async () => {
+  const api = load(), {env, track, audio, Peer} = environment();
+  const media = api.createPhoneMedia(env); await media.activate();
+  const runtime = await opened(env, media, api);
+  const host = speakerSuppressed => runtime.handle({type: 'setAudioControls', controls: {microphoneMuted: false, speakerSuppressed}});
+  await host(false); runtime.setTalking(true);
+  runtime.setPlaybackMuted(true);
+  assert.equal(audio.muted, true); assert.equal(track.enabled, true); assert.equal(Peer.last.closed, false);
+  await host(false); Peer.last.ontrack({track: {kind: 'audio'}});
+  assert.equal(audio.muted, true); assert.equal(track.enabled, true);
+  await host(true); runtime.setPlaybackMuted(false); assert.equal(audio.muted, true);
+  await host(false); assert.equal(audio.muted, false);
+  await runtime.close(); await media.release();
+});
+
+class Events {
+  handlers = {}; attrs = {};
+  addEventListener(name, fn) { (this.handlers[name] ||= []).push(fn); }
+  setAttribute(key, value) { this.attrs[key] = value; }
+  setPointerCapture(id) { this.captured = id; }
+  fire(name, values = {}) { for (const fn of this.handlers[name] || []) fn({preventDefault() {}, ...values}); }
+}
+
+test('actual phone control bindings release on every cancellation and ignore held key repeats', () => {
+  const {bindPhoneControls} = load();
+  for (const cancel of ['pointerup', 'pointercancel', 'lostpointercapture', 'blur', 'window-blur', 'pagehide', 'hidden']) {
+    const talk = new Events(), playback = new Events(), page = new Events(), window = new Events();
+    const calls = [], socket = {setTalking(value) { calls.push(value); return value; }, setPlaybackMuted() {}};
+    bindPhoneControls(talk, playback, page, window, () => socket);
+    talk.fire('pointerdown', {button: 0, pointerId: 2});
+    assert.equal(calls.at(-1), true);
+    if (cancel === 'hidden') { page.hidden = true; page.fire('visibilitychange'); }
+    else if (cancel === 'window-blur') window.fire('blur');
+    else if (cancel === 'pagehide') window.fire('pagehide');
+    else talk.fire(cancel, {pointerId: 2});
+    assert.equal(calls.at(-1), false, cancel);
+    assert.equal(talk.attrs['aria-pressed'], 'false');
+  }
+  const talk = new Events(), playback = new Events(), page = new Events(), window = new Events();
+  const calls = [], sound = [];
+  bindPhoneControls(talk, playback, page, window, () => ({setTalking(value) { calls.push(value); return value; }, setPlaybackMuted(value) { sound.push(value); }}));
+  talk.fire('keydown', {code: 'Space'}); talk.fire('keydown', {code: 'Space', repeat: true});
+  assert.deepEqual(calls, [true]);
+  talk.fire('keyup', {code: 'Space'}); assert.deepEqual(calls, [true, false]);
+  playback.fire('click'); playback.fire('click'); assert.deepEqual(sound, [true, false]);
+});
+
+test('socket controls reset hold on switching and disconnect, retain playback mute across switches', async () => {
+  const api = load(), {env, track, audio} = environment();
+  class Socket { static OPEN = 1; readyState = 1; send() {} }
+  env.WebSocket = Socket;
+  const media = api.createPhoneMedia(env); await media.activate();
+  const socket = api.connectPhoneVoice(env, 'ws://synthetic', 'synthetic', () => {}, media);
+  let id = 0;
+  const send = (session, request) => socket.onmessage({data: JSON.stringify({session, requestId: ++id, request})});
+  async function start(session) {
+    await send(session, {type: 'startTransport'}); await send(session, {type: 'applyAnswer', sdp: 'answer'});
+    await send(session, {type: 'openDevices', selection: {}});
+    await send(session, {type: 'setAudioControls', controls: {microphoneMuted: false, speakerSuppressed: false}});
+  }
+  await start(1); socket.setTalking(true); socket.setPlaybackMuted(true);
+  assert.equal(track.enabled, true);
+  await start(2); assert.equal(track.enabled, false); assert.equal(audio.muted, true);
+  socket.setTalking(true); assert.equal(track.enabled, true);
+  socket.onclose(); assert.equal(track.enabled, false); assert.equal(socket.setTalking(true), false);
+  assert.equal(track.stopped, true);
 });

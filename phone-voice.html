@@ -7,6 +7,7 @@
 <style>
   body { font: 18px system-ui, sans-serif; margin: 2rem; text-align: center; }
   button { font-size: 1.2rem; padding: 1rem 2rem; }
+  #talk { touch-action: none; user-select: none; -webkit-user-select: none; }
   #status { margin-top: 1.5rem; color: #555; }
 </style>
 </head>
@@ -14,6 +15,9 @@
 <p>Audio for the conversation that currently owns voice on the laptop.</p>
 <button id="enable">Use this phone for voice</button>
 <button id="stop" disabled>Stop phone audio</button>
+<button id="talk" aria-pressed="false" disabled>Hold to talk</button>
+<button id="playback" aria-pressed="false" disabled>Mute sound</button>
+<p>Release to mute your microphone. Muting sound keeps the agent working.</p>
 <div id="status">not connected</div>
 <script src="phone-voice.js"></script>
 <script>
@@ -31,6 +35,8 @@
   const media = createPhoneMedia(env);
   let socket = null, activation = 0;
   const enable = document.getElementById('enable'), stop = document.getElementById('stop');
+  const talk = document.getElementById('talk'), playback = document.getElementById('playback');
+  const controls = bindPhoneControls(talk, playback, document, window, () => socket);
   enable.onclick = async () => {
     if (socket || !window.isSecureContext) { status.textContent = 'A secure paired connection is required'; return; }
     const attempt = ++activation;
@@ -42,8 +48,11 @@
       socket = connectPhoneVoice(env, url, token, text => {
         if (attempt !== activation) return;
         status.textContent = text;
-        if (text.startsWith('disconnected')) { socket = null; enable.disabled = false; stop.disabled = true; }
+        if (text.startsWith('session changed')) controls.release();
+        if (text.startsWith('disconnected')) { controls.release(); socket = null; enable.disabled = false; stop.disabled = true; talk.disabled = playback.disabled = true; }
       }, media);
+      controls.sync();
+      talk.disabled = playback.disabled = false;
     } catch {
       if (attempt !== activation) return;
       await media.release();
@@ -51,6 +60,8 @@
     }
   };
   stop.onclick = async () => {
+    controls.release();
+    talk.disabled = playback.disabled = true;
     if (socket) {
       enable.disabled = true; stop.disabled = true;
       socket.close();
