@@ -103,6 +103,7 @@ class VoicePushToTalk {
         bool pressed = buttonHeld || (GetAsyncKeyState(0x78) & 0x8000) != 0;
         return pressGate.Held(pressed);
     }
+    static void ReleaseHold(object sender, EventArgs e) { buttonHeld = false; }
     static void StartPanel() {
         panelThread = new Thread(delegate() {
             using (var form = new Form()) {
@@ -118,7 +119,8 @@ class VoicePushToTalk {
                 var button = new Button { Text = "Hold to talk", Location = new Point(12, 10), Size = new Size(286, 52), Font = new Font("Segoe UI", 12) };
                 var label = new Label { Text = "Microphone off · Hold F9 or the button", Location = new Point(12, 74), AutoSize = true };
                 button.MouseDown += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) buttonHeld = true; };
-                button.MouseUp += delegate { buttonHeld = false; };
+                button.MouseUp += ReleaseHold;
+                button.LostFocus += ReleaseHold;
                 button.MouseCaptureChanged += delegate { buttonHeld = false; };
                 button.MouseLeave += delegate { buttonHeld = false; };
                 button.KeyDown += delegate(object sender, KeyEventArgs e) { if (e.KeyCode == Keys.Space) { buttonHeld = true; e.SuppressKeyPress = true; } };
@@ -140,6 +142,13 @@ class VoicePushToTalk {
         panelThread.Start();
     }
     static int SelfTest() {
+        using (var button = new Button()) {
+            button.LostFocus += ReleaseHold;
+            buttonHeld = true;
+            typeof(Control).GetMethod("OnLostFocus", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                .Invoke(button, new object[] { EventArgs.Empty });
+            if (buttonHeld) return 13;
+        }
         var press = new FreshPressGate();
         if (press.Held(true) || press.Held(true)) return 10;
         if (press.Held(false) || !press.Held(true) || press.Held(false)) return 11;
