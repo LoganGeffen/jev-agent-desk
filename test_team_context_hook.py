@@ -195,7 +195,8 @@ class ContextHookTests(unittest.TestCase):
                 {'scope':'personal','availability':'available','mandate_revision':0,'records':{'commitments':[{'text':'Personal commitment'}]}}]
         first,receipt=build(self.profile,self.payload,{},fetch=lambda _:copy.deepcopy(scopes))
         specific=first['hookSpecificOutput']
-        self.assertEqual(specific['additionalContext'],'Desk presentation guidance')
+        self.assertTrue(specific['additionalContext'].startswith('Desk presentation guidance'))
+        self.assertIn('not a new user request',specific['additionalContext'])
         self.assertEqual(len(specific['contextProjections']),2)
         self.assertNotIn('Desk presentation',json.dumps(specific['contextProjections']))
         scopes[0]['oldest_success_at']=20
@@ -250,8 +251,8 @@ class ContextHookTests(unittest.TestCase):
             self.assertIn('session:'+scope,text)
             self.assertIn('turn:correction',text)
             self.assertIn('authenticated_user',text)
-            self.assertIn('Current user corrections override synthesis',text)
             self.assertIn('old-time',text)
+        self.assertIn('Current user corrections override synthesis',output['hookSpecificOutput']['additionalContext'])
 
     def test_native_missing_memory_never_emits_empty_replacement(self):
         memory=self.root/'memory';memory.mkdir()
@@ -329,6 +330,72 @@ class ContextHookTests(unittest.TestCase):
         self.assertEqual(brief['authority'],'fallible_analyst_brief')
         self.assertEqual(brief['facts'][1]['owner_id'],'kevelin')
         self.assertIn('use the current decision',data['working_memory_note'])
+
+    def test_native_current_shape_fits_and_keeps_broad_overview(self):
+        memory=self.root/('synthetic-working-memory-'+'x'*70);memory.mkdir()
+        self.profile.update(working_memory=str(memory),native_context_projections_v1=True,
+                            memory_sockets={scope:'/private/'+scope+'-monitor/control.sock' for scope in ('jev','work','personal')})
+        counts={'jev':(0,7),'work':(19,6),'personal':(1,10)}
+        for scope,(seed_count,brief_count) in counts.items():
+            for kind,count in (('seed',seed_count),('brief',brief_count)):
+                facts=[{'text':f'{scope} project {i}, owner {i}, current dependency. '+('Source-backed detail. '*24),
+                        'evidence_refs':[f'source:{scope}:{i}:{ref}:'+('r'*70) for ref in range(3)]} for i in range(count)]
+                (memory/(scope+'-'+kind+'.json')).write_text(json.dumps({'scope':scope,'updated_at':100,
+                    'mandate_revision':2,'facts':facts,'gaps':[{'text':'Analysis incomplete'}]}))
+        scopes=[]
+        for scope in self.profile['memory_sockets']:
+            records={'decisions':[{'record_id':1,'value':'Current corrected appointment 12:47',
+                                  'authority':'authenticated_user','evidence_ref':'turn:correction','revision':2}],
+                     'user_intents':[{'record_id':2,'text_preview':'Preserve the exact existing thread. '*4,
+                                     'content_omitted':True,'source_ref':'native:exact-thread:turn:item:'+('a'*100),
+                                     'principal_id':'logan','mandate_revision':2}],
+                     'commitments':[{'record_id':3,'text':scope+' cross-project commitment','source_ref':'turn:commitment','status':'open'}]}
+            pending=[{'record_id':10+i,'source_id':'synthetic-source-'+('s'*25),'accepted_at':100.123,
+                      'content_omitted':True} for i in range(8)]
+            pending[-1]['messages']=[{'id':'changed-message','subject':'New appointment evidence'}]
+            scopes.append({'scope':scope,'availability':'available','mandate_revision':2,'source_errors':1,
+                'source_health_complete':True,'oldest_success_at':100,'records':records,
+                'totals':{name:259 if name=='user_intents' else len(records.get(name,[])) for name in
+                          ('decisions','user_intents','commitments','result_inbox','supervised_runs')},
+                'omitted':{'decisions':0,'user_intents':258,'commitments':0,'result_inbox':0,'supervised_runs':0},
+                'analysis':{'pending_by_role':{'awareness':259,'task_coordination':259},
+                            'latest_finding_at':100,'latest_provider_failure':{'at':200,'error':'synthetic analyzer failure '+('e'*100)}},
+                'unanalysed_evidence':{'collection':'pending_events','records':pending,'total':259,'omitted':251}})
+        original=copy.deepcopy(scopes)
+        output,receipt=build(self.profile,self.payload,{},fetch=lambda _:scopes)
+        specific=output['hookSpecificOutput']
+        self.assertLessEqual(receipt['bytes'],12000)
+        self.assertEqual(specific['additionalContext'].count('Persistent memory snapshot'),1)
+        self.assertEqual(len(specific['contextProjections']),3)
+        included={}
+        for fragment in specific['contextProjections']:
+            data=json.loads(fragment['content']);scope=data['scopes'][0];name=scope['scope']
+            self.assertNotIn('Persistent memory snapshot',fragment['content'])
+            self.assertEqual(scope['records']['decisions'][0]['value'],'Current corrected appointment 12:47')
+            self.assertEqual(scope['records']['user_intents'][0]['principal_id'],'logan')
+            self.assertIn(name+' cross-project commitment',fragment['content'])
+            self.assertEqual(len(scope['unanalysed_evidence']['records']),2)
+            self.assertIn('New appointment evidence',json.dumps(scope['unanalysed_evidence']))
+            self.assertEqual(scope['unanalysed_evidence']['omitted'],257)
+            brief=next(entry for entry in data['working_memory'] if entry['kind']=='brief')
+            included[name]=len(brief['facts'])
+            self.assertTrue(all(fact.get('content_omitted') for fact in brief['facts']))
+            self.assertTrue(all('record_index' in fact for fact in brief['facts']))
+            self.assertEqual(len(brief['source_revision']),64)
+        self.assertGreaterEqual(included['work'],2)
+        self.assertGreaterEqual(included['personal'],2)
+        self.assertGreaterEqual(included['jev'],1)
+        self.assertEqual(scopes,original)
+        self.assertNotIn('Current corrected appointment',json.dumps(receipt))
+        repeat,_=build(self.profile,self.payload,{},fetch=lambda _:scopes,previous=receipt)
+        self.assertEqual(repeat['hookSpecificOutput']['contextProjections'],[])
+        self.assertEqual(repeat['hookSpecificOutput']['additionalContext'],'Desk presentation guidance')
+        path=memory/'work-brief.json';document=json.loads(path.read_text())
+        document['facts'][-1]['text']+=' A new source revision outside the shown preview.'
+        path.write_text(json.dumps(document))
+        changed,_=build(self.profile,self.payload,{},fetch=lambda _:scopes,previous=receipt)
+        self.assertEqual([fragment['sourceKey'] for fragment in changed['hookSpecificOutput']['contextProjections']],
+                         ['jev.persistent-context.work.v1'])
 
 
 if __name__=='__main__':unittest.main()

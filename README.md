@@ -174,7 +174,12 @@ not provider consumption.
 For the staged native build, a profile may explicitly set
 `native_context_projections_v1: true`. It emits separate
 `hookSpecificOutput.contextProjections` entries with `sourceKey`, `generation` and
-`content`; Desk and command guidance stay in `additionalContext`. Native trusted-hook
+`content`; Desk, command and shared memory guidance stay in `additionalContext`.
+Shared guidance is emitted once when projections change or rehydrate. Derived facts
+use labelled previews with source-document revisions and record indexes when needed;
+unanalysed evidence keeps two bounded references, preferring message subjects.
+Omission counts and original locators remain available, and historical seed facts
+yield space before the rolling overview. Native trusted-hook
 provenance is required to replace prior generations for inference while preserving
 the archive. Do not enable this flag on a server without that capability: legacy
 servers ignore the field. An unavailable scope emits a visible warning and no empty

@@ -222,7 +222,11 @@ text. They are persisted after stdout flush and do not prove provider consumptio
 The explicit `native_context_projections_v1` profile flag emits one trusted native
 projection fragment per available scope. Its source key and semantic generation are
 separate from its content; Desk and command guidance stay outside the replaceable
-fragment. Missing or failed scope data cannot emit an empty replacement. Legacy
+fragment. Shared reference guidance is emitted once alongside changed projections.
+The native budget uses explicit derived-fact previews, document revision hashes and
+bounded pending-source references; it preserves current authority records and drops
+historical seed detail before the rolling overview. Missing or failed scope data
+cannot emit an empty replacement. Legacy
 hook mode only suppresses identical future packets; inference replacement requires
 the native parser and history projection patch, with provider-request verification.
 Automatic chat replacement remains disabled; this path renews context in the same

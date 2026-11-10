@@ -199,6 +199,7 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
             not re.fullmatch(r'[0-9a-fA-F-]{36}', payload.get('session_id', ''))):
         return None
     nonce = uuid.uuid4().hex
+    native = profile.get('native_context_projections_v1') is True
     scopes = [dict(scope) for scope in fetch(profile['memory_sockets'])]
     now = datetime.now(timezone.utc)
     for scope in scopes:
@@ -237,6 +238,8 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
                          'gaps_count': len(document.get('gaps', [])),
                          'full_record': str(Path(profile['working_memory']) / (scope + '-' + kind + '.json')),
                          'facts': [], 'omitted': len(document.get('facts', []))}
+                if native:
+                    entry['source_revision'] = semantic_hash(document)
                 current = next((s for s in scopes if s['scope'] == scope), {})
                 entry['freshness'] = ('historical_seed' if kind == 'seed' else
                     'unknown' if current.get('availability') != 'available' else
@@ -255,6 +258,17 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
                     identity = semantic_hash({key: value for key, value in fact.items() if key != 'record_index'})
                     if identity in seen_facts:
                         continue
+                    if native and len(encode(fact)) > 280:
+                        fact['text_preview'] = fact.pop('text')[:120]
+                        fact['content_omitted'] = True
+                        total_refs = len(fact['evidence_refs'])
+                        fact['evidence_refs'] = fact['evidence_refs'][:1]
+                        fact['evidence_refs_omitted'] = total_refs - len(fact['evidence_refs'])
+                        while len(encode(fact)) > 320 and len(fact['text_preview']) > 40:
+                            fact['text_preview'] = fact['text_preview'][:-20]
+                        if len(encode(fact)) > 320:
+                            fact['evidence_refs'] = []
+                            fact['evidence_refs_omitted'] = total_refs
                     if scope_used + len(encode(fact)) > scope_budget:
                         break
                     seen_facts.add(identity)
@@ -265,10 +279,9 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
         data['working_memory_note'] = 'Broad overview across all configured scopes, not a task list. Historical seed and fallible rolling analyst brief. Read full_record and relevant current sessions before planning. Timestamps and source references matter. Notifications are not priorities. Current user corrections override synthesis. If a brief or seed conflicts with a current decision, use the current decision and retrieve its original evidence. Current decisions and commitments remain separate from analyst claims; historical captured user_intents are not fresh execution authority.'
     presentation = visual_context(profile, payload, integration)
     commands = command_guidance(profile, payload)
-    native = profile.get('native_context_projections_v1') is True
     guidance = '\n'.join(text for text in (presentation, commands) if text)
 
-    def render():
+    def render(include_memory_guidance=True):
         if not native:
             return {'hookEventName': event, 'additionalContext': guidance + '\n' + GUIDANCE + encode(data)}
         fragments, unavailable = [], []
@@ -278,14 +291,23 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
                     or memory and all(entry['availability'] == 'missing' for entry in memory)):
                 unavailable.append(scope['scope'])
                 continue
-            part = {key: value for key, value in data.items() if key not in {'scopes', 'working_memory', 'read_only_retrieval_sockets'}}
-            part['scopes'] = [scope]
+            current = {**scope,
+                       'totals': {key: value for key, value in scope.get('totals', {}).items() if value},
+                       'omitted': {key: value for key, value in scope.get('omitted', {}).items() if value}}
+            if pending := scope.get('unanalysed_evidence'):
+                records = sorted(pending['records'], key=lambda item: not bool(item.get('messages')))[:2]
+                current['unanalysed_evidence'] = {**pending, 'records': records,
+                                                'omitted': max(0, pending['total'] - len(records))}
+            part = {'scopes': [current], 'zero_counts_omitted': True}
             part['read_only_retrieval_sockets'] = {scope['scope']: profile['memory_sockets'][scope['scope']]}
             if memory:
-                part['working_memory'] = memory
+                part['working_memory'] = [entry for entry in memory if entry['facts'] or entry['omitted'] or entry['availability'] != 'available']
             fragments.append({'sourceKey': 'jev.persistent-context.' + scope['scope'] + '.v1',
-                              'generation': semantic_hash({'guidance': GUIDANCE, 'projection': part}), 'content': GUIDANCE + encode(part)})
+                              'generation': semantic_hash({'guidance': GUIDANCE, 'working_memory_note': data.get('working_memory_note'),
+                                                           'projection': part}), 'content': encode(part)})
         ordinary = guidance
+        if fragments and include_memory_guidance:
+            ordinary += '\n' + GUIDANCE + data.get('working_memory_note', '')
         if unavailable:
             ordinary += '\nPersistent context unavailable for scopes ' + ', '.join(unavailable) + '; any previous projection for those scopes is stale. Retrieve current sources before relying on it.'
         recovered = [scope['scope'] for scope in data['scopes'] if scope['scope'] not in unavailable
@@ -300,7 +322,9 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
         entries = [entry for entry in data.get('working_memory', []) if entry['facts']]
         if not entries:
             raise ValueError('hook context exceeds bound')
-        entry = max(entries, key=lambda item: len(encode(item['facts'])))
+        seeds = [entry for entry in entries if entry['kind'] == 'seed' and any(
+            other['scope'] == entry['scope'] and other['kind'] == 'brief' for other in entries)]
+        entry = max(seeds or entries, key=lambda item: len(encode(item['facts'])))
         entry['facts'].pop()
         entry['omitted'] += 1
         specific = render()
@@ -314,6 +338,8 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
         specific['contextProjections'] = [item for item in available if force or generations.get(item['sourceKey']) != item['generation']]
         generations = {item['sourceKey']: item['generation'] for item in available}
         emitted = [item['sourceKey'] for item in specific['contextProjections']]
+        if not emitted:
+            specific['additionalContext'] = render(False)['additionalContext']
     else:
         emitted = ['legacy'] if force or previous.get('semantic_sha256') != digest else []
         if not emitted:
