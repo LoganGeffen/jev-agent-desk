@@ -167,5 +167,168 @@ class ContextHookTests(unittest.TestCase):
         receipt=json.loads((self.root/'receipts'/f'{SESSION}.json').read_text())
         self.assertEqual(receipt['scope_availability'],{'work':'unavailable'})
 
+    def test_cli_deduplicates_unchanged_projection_and_rehydrates_after_failure(self):
+        profile=self.root/'profile.json';profile.write_text(json.dumps(self.profile))
+        def read(path,scope,tool,**kwargs):
+            return {'scope':scope,'mandate_revision':1,'commitments':[
+                {'record_id':1,'commitment_id':'c1','text':'Complete source review','status':'open','source_ref':'turn:1'}]} if tool=='team_context' else {'scope':scope,'sources':[]}
+        def invoke():
+            output=io.StringIO()
+            with patch('sys.stdin',io.StringIO(json.dumps(self.payload))),patch('sys.stdout',output):
+                self.assertEqual(main(profile),0)
+            return json.loads(output.getvalue())
+        with patch('team_runtime.context_hook.request',side_effect=read):
+            first=invoke();second=invoke()
+            self.assertIn('Complete source review',first['hookSpecificOutput']['additionalContext'])
+            self.assertEqual(second['hookSpecificOutput']['additionalContext'],'Desk presentation guidance')
+            with patch('team_runtime.context_hook.visual_context',side_effect=ValueError('broken hook')):
+                self.assertIn('unavailable',invoke()['systemMessage'])
+            receipt=json.loads((self.root/'receipts'/f'{SESSION}.json').read_text())
+            self.assertEqual(receipt['status'],'failed')
+            self.assertIn('Complete source review',invoke()['hookSpecificOutput']['additionalContext'])
+
+    def test_native_fragments_are_separate_and_revision_changes_only_own_scope(self):
+        self.profile.update(native_context_projections_v1=True,memory_sockets={'work':'/work','personal':'/personal'})
+        scopes=[{'scope':'work','availability':'available','mandate_revision':1,'oldest_success_at':10,
+                 'analysis':{'latest_provider_failure':{'at':10,'error':'provider timeout'}},
+                 'records':{'decisions':[{'value':'Appointment 12:47','authority':'authenticated_user','evidence_ref':'turn:2'}]}},
+                {'scope':'personal','availability':'available','mandate_revision':0,'records':{'commitments':[{'text':'Personal commitment'}]}}]
+        first,receipt=build(self.profile,self.payload,{},fetch=lambda _:copy.deepcopy(scopes))
+        specific=first['hookSpecificOutput']
+        self.assertEqual(specific['additionalContext'],'Desk presentation guidance')
+        self.assertEqual(len(specific['contextProjections']),2)
+        self.assertNotIn('Desk presentation',json.dumps(specific['contextProjections']))
+        scopes[0]['oldest_success_at']=20
+        scopes[0]['analysis']['latest_provider_failure']['at']=20
+        duplicate,other=build(self.profile,self.payload,{},fetch=lambda _:copy.deepcopy(scopes),previous=receipt)
+        self.assertEqual(duplicate['hookSpecificOutput']['contextProjections'],[])
+        self.assertEqual(other['semantic_sha256'],receipt['semantic_sha256'])
+        scopes[0]['records']['decisions'][0]['value']='Appointment cancelled'
+        changed,latest=build(self.profile,self.payload,{},fetch=lambda _:copy.deepcopy(scopes),previous=other)
+        fragment=changed['hookSpecificOutput']['contextProjections']
+        self.assertEqual(len(fragment),1)
+        self.assertEqual(fragment[0]['sourceKey'],'jev.persistent-context.work.v1')
+        self.assertIn('Appointment cancelled',fragment[0]['content'])
+        self.assertNotEqual(fragment[0]['generation'],specific['contextProjections'][0]['generation'])
+        self.assertNotIn('Appointment cancelled',json.dumps(latest))
+
+    def test_native_compact_resume_and_source_recovery_force_rehydration(self):
+        self.profile['native_context_projections_v1']=True
+        scope={'scope':'work','availability':'available','records':{'commitments':[{'text':'Still open'}]}}
+        _,receipt=build(self.profile,self.payload,{},fetch=lambda _:[copy.deepcopy(scope)])
+        for source in ('startup','resume','compact'):
+            output,_=build(self.profile,{**self.payload,'hook_event_name':'SessionStart','source':source},{},
+                           fetch=lambda _:[copy.deepcopy(scope)],previous=receipt)
+            self.assertEqual(len(output['hookSpecificOutput']['contextProjections']),1)
+        failure,failed=build(self.profile,{**self.payload,'hook_event_name':'SessionStart','source':'compact'},{},
+                            fetch=lambda _:[{'scope':'work','availability':'unavailable'}],previous=receipt)
+        self.assertEqual(failure['hookSpecificOutput']['contextProjections'],[])
+        self.assertIn('previous projection',failure['hookSpecificOutput']['additionalContext'])
+        self.assertEqual(failed['projection_generations'],{})
+        recovery,_=build(self.profile,self.payload,{},fetch=lambda _:[copy.deepcopy(scope)],previous=failed)
+        self.assertEqual(len(recovery['hookSpecificOutput']['contextProjections']),1)
+        self.assertIn('refreshed',recovery['hookSpecificOutput']['additionalContext'])
+
+    def test_working_overview_keeps_current_authority_and_evidence_across_scopes(self):
+        memory=self.root/'memory';memory.mkdir()
+        self.profile.update(working_memory=str(memory),native_context_projections_v1=True,
+                            memory_sockets={scope:'/'+scope for scope in ('work','personal','jev')})
+        for scope in self.profile['memory_sockets']:
+            (memory/(scope+'-brief.json')).write_text(json.dumps({'scope':scope,'mandate_revision':1,
+                'facts':[{'text':scope+' owner continues existing work','evidence_refs':['session:'+scope]}]}))
+        scopes=[{'scope':scope,'availability':'available','mandate_revision':1,'records':{
+                    'decisions':[{'record_id':1,'key':'clinic_time','value':'12:47 PM','authority':'authenticated_user',
+                                  'evidence_ref':'turn:correction','revision':2,'supersedes':'old-time'}],
+                    'commitments':[{'record_id':2,'text':scope+' current commitment','source_ref':'turn:commitment','status':'open'}]},
+                 'totals':{'decisions':1,'commitments':1},'omitted':{}} for scope in self.profile['memory_sockets']]
+        output,_=build(self.profile,self.payload,{},fetch=lambda _:copy.deepcopy(scopes))
+        fragments=output['hookSpecificOutput']['contextProjections']
+        self.assertEqual(len(fragments),3)
+        for scope,fragment in zip(self.profile['memory_sockets'],fragments):
+            text=fragment['content']
+            self.assertIn(scope+' current commitment',text)
+            self.assertIn('session:'+scope,text)
+            self.assertIn('turn:correction',text)
+            self.assertIn('authenticated_user',text)
+            self.assertIn('Current user corrections override synthesis',text)
+            self.assertIn('old-time',text)
+
+    def test_native_missing_memory_never_emits_empty_replacement(self):
+        memory=self.root/'memory';memory.mkdir()
+        self.profile.update(working_memory=str(memory),native_context_projections_v1=True)
+        output,receipt=build(self.profile,self.payload,{},fetch=lambda _:[{'scope':'work','availability':'available'}])
+        self.assertEqual(output['hookSpecificOutput']['contextProjections'],[])
+        self.assertIn('unavailable for scopes work',output['hookSpecificOutput']['additionalContext'])
+        self.assertEqual(receipt['projection_generations'],{})
+
+    def test_stdout_failure_does_not_commit_delivery_dedup(self):
+        profile=self.root/'profile.json';profile.write_text(json.dumps(self.profile))
+        class BrokenOutput(io.StringIO):
+            def flush(self):
+                raise BrokenPipeError('closed')
+        with patch('sys.stdin',io.StringIO(json.dumps(self.payload))),patch('sys.stdout',BrokenOutput()),patch('team_runtime.context_hook.request',side_effect=OSError):
+            self.assertEqual(main(profile),1)
+        receipt=json.loads((self.root/'receipts'/f'{SESSION}.json').read_text())
+        self.assertEqual(receipt,{'session_id':SESSION,'status':'failed'})
+
+    def test_source_expiry_changes_projection_without_poll_timestamp_noise(self):
+        self.profile.update(native_context_projections_v1=True,source_freshness_seconds=600)
+        scope={'scope':'work','availability':'available','source_health_complete':True,
+               'oldest_success_at':time.time()-10,'records':{}}
+        first,receipt=build(self.profile,self.payload,{},fetch=lambda _:[scope])
+        self.assertIn('"source_freshness":"recent"',first['hookSpecificOutput']['contextProjections'][0]['content'])
+        scope['oldest_success_at']=time.time()-5
+        output,receipt=build(self.profile,self.payload,{},fetch=lambda _:[scope],previous=receipt)
+        self.assertEqual(output['hookSpecificOutput']['contextProjections'],[])
+        scope['oldest_success_at']=time.time()-700
+        output,_=build(self.profile,self.payload,{},fetch=lambda _:[scope],previous=receipt)
+        self.assertIn('"source_freshness":"stale"',output['hookSpecificOutput']['contextProjections'][0]['content'])
+
+    def test_identical_brief_and_seed_facts_do_not_repeat(self):
+        memory=self.root/'memory';memory.mkdir();self.profile['working_memory']=str(memory)
+        for kind in ('brief','seed'):
+            (memory/('work-'+kind+'.json')).write_text(json.dumps({'scope':'work',
+                'facts':[{'text':'Unique broad overview fact','evidence_refs':['source:original']}]}))
+        output,_=build(self.profile,self.payload,{},fetch=lambda _:[{'scope':'work','availability':'available'}])
+        self.assertEqual(output['hookSpecificOutput']['additionalContext'].count('Unique broad overview fact'),1)
+
+    def test_authority_and_notice_survive_worker_diagnostic_pressure(self):
+        context={'scope':'work','mandate_revision':2,
+            'decisions':[{'record_id':1,'decision_id':'new-time','key':'appointment','value':'12:47 PM',
+                          'authority':'authenticated_user','revision':2,'evidence_ref':'turn:correction','supersedes':'old-time'}],
+            'user_intents':[{'record_id':2,'intent_id':'user-intent','text':'Keep the current session. '*100,
+                             'source_ref':'native:exact-thread:exact-turn:exact-item','principal_id':'logan','mandate_revision':2}],
+            'commitments':[{'record_id':3,'commitment_id':'c1','text':'Other project still matters','source_ref':'turn:3','status':'open'}],
+            'result_inbox':[{'record_id':4,'notice_id':'notice-reviewed','supervision_id':'run1','kind':'result','status':'pending','summary':'Reviewed result ready'}],
+            'supervised_runs':[{'record_id':5+i,'supervision_id':'run'+str(i),'status':'running','attention':'quiet'} for i in range(8)],
+            'findings':[{'record_id':20+i,'finding_id':'f'+str(i),'text':'Routine diagnostic '*1000} for i in range(8)]}
+        with patch('team_runtime.context_hook.request',side_effect=lambda path,scope,tool,**kw: context if tool=='team_context' else {'scope':scope,'sources':[]}):
+            projected=snapshot({'work':'/work'})[0]
+        records=projected['records']
+        self.assertEqual(records['decisions'][0]['value'],'12:47 PM')
+        self.assertEqual(records['user_intents'][0]['source_ref'],'native:exact-thread:exact-turn:exact-item')
+        self.assertEqual(records['user_intents'][0]['principal_id'],'logan')
+        self.assertTrue(records['user_intents'][0]['content_omitted'])
+        self.assertEqual(records['commitments'][0]['text'],'Other project still matters')
+        self.assertEqual(records['result_inbox'][0]['notice_id'],'notice-reviewed')
+        self.assertLessEqual(len(json.dumps(records,separators=(',',':'))),2500)
+
+    def test_current_correction_is_separate_from_stale_brief(self):
+        memory=self.root/'memory';memory.mkdir();self.profile['working_memory']=str(memory)
+        (memory/'work-brief.json').write_text(json.dumps({'scope':'work','mandate_revision':1,
+            'facts':[{'text':'Historical appointment 10 AM','evidence_refs':['mail:old']},
+                     {'text':'Separate project owner Kevelin','owner_id':'kevelin','evidence_refs':['session:other-project']}]}))
+        scope={'scope':'work','availability':'available','mandate_revision':2,
+               'records':{'decisions':[{'value':'12:47 PM','authority':'authenticated_user','evidence_ref':'turn:correction'}]}}
+        output,_=build(self.profile,self.payload,{},fetch=lambda _:[scope])
+        text=output['hookSpecificOutput']['additionalContext']
+        data=json.loads(text[text.index('{"snapshot_id"'):])
+        self.assertEqual(data['scopes'][0]['records']['decisions'][0]['value'],'12:47 PM')
+        brief=next(entry for entry in data['working_memory'] if entry['kind']=='brief')
+        self.assertEqual(brief['freshness'],'older_mandate')
+        self.assertEqual(brief['authority'],'fallible_analyst_brief')
+        self.assertEqual(brief['facts'][1]['owner_id'],'kevelin')
+        self.assertIn('use the current decision',data['working_memory_note'])
+
 
 if __name__=='__main__':unittest.main()

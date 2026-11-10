@@ -210,11 +210,21 @@ already trusted native Desk hook's configurable status callback. It delegates th
 old status callback, preserves Desk presentation context, and independently selects
 the configured main project session for memory injection. It does not depend on a
 Desk registry entry, so the same backend hooks can serve desktop conversations.
-`UserPromptSubmit` and `SessionStart` (including post-compaction `compact`) deliver
-bounded read-only snapshots as labelled developer-context reference data. Exact
+`UserPromptSubmit` delivers a bounded read-only projection when its semantic content
+changes. `SessionStart` (including resume and post-compaction `compact`) always
+rehydrates it. Current decisions, intent references and commitments are budgeted
+ahead of routine findings; the broad overview retains all configured scopes and
+source references rather than selecting only the latest conversation topic. Exact
 host-captured user intake remains separate. Three scopes are queried concurrently;
 short deadlines produce explicit unavailability rather than false fresh state.
-Receipts contain hashes/IDs and availability, never a second copy of private text.
+Receipts contain hashes/IDs, availability and counts, never a second copy of private
+text. They are persisted after stdout flush and do not prove provider consumption.
+The explicit `native_context_projections_v1` profile flag emits one trusted native
+projection fragment per available scope. Its source key and semantic generation are
+separate from its content; Desk and command guidance stay outside the replaceable
+fragment. Missing or failed scope data cannot emit an empty replacement. Legacy
+hook mode only suppresses identical future packets; inference replacement requires
+the native parser and history projection patch, with provider-request verification.
 Automatic chat replacement remains disabled; this path renews context in the same
 conversation. Native task-context delivery is distinct from physical voice output.
 

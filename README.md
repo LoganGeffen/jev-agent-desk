@@ -149,7 +149,9 @@ native compaction (`SessionStart` with `source=compact`). It combines this with 
 existing Desk guidance. It also works when the session has no Desk connection.
 
 Snapshots carry timestamps, source freshness/errors, mandate revisions, compact
-current records and explicit omission counts. Source text is quoted reference data;
+current records and explicit omission counts. Current decisions, captured intent
+references and commitments remain separate from fallible analyst briefs; all configured
+scopes contribute to the broad overview. Source text is quoted reference data;
 it never becomes a new user instruction or an automatic task to replay. Full
 originals remain accessible through the read tools. A scope that times out is
 labelled unavailable. Queries run concurrently with short socket deadlines, and
@@ -161,7 +163,23 @@ configured project’s main conversations receive memory. Subagents and other
 projects retain their prior hook behavior. The existing trusted hook definition is
 unchanged: its status callback delegates the prior status adapter, then supplies
 context. Metadata receipts record the snapshot ID/hash, scope availability and
-event, without copying private memory contents into another log.
+event, without copying private memory contents into another log. Unchanged ordinary
+prompts suppress the memory packet by semantic hash while preserving Desk and command
+guidance. Startup, resume and compaction always rebuild it. Poll/fetch timestamps alone
+do not change the hash; source errors and the transition past
+`source_freshness_seconds` (default 600) do. A failed build or output prevents dedup
+from suppressing the next successful packet. Receipts prove only flushed hook output,
+not provider consumption.
+
+For the staged native build, a profile may explicitly set
+`native_context_projections_v1: true`. It emits separate
+`hookSpecificOutput.contextProjections` entries with `sourceKey`, `generation` and
+`content`; Desk and command guidance stay in `additionalContext`. Native trusted-hook
+provenance is required to replace prior generations for inference while preserving
+the archive. Do not enable this flag on a server without that capability: legacy
+servers ignore the field. An unavailable scope emits a visible warning and no empty
+replacement; recovery forces that scope's full projection. The default legacy mode
+deduplicates unchanged snapshots but cannot remove changed older snapshots from inference.
 
 This refreshes the task model's context on native prompt/compaction events; it does
 not push audio or inject text continuously during an ongoing model request. The

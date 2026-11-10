@@ -27,19 +27,32 @@ GUIDANCE = ('Persistent memory snapshot, fetched automatically for this conversa
     'If a scope is unavailable, do not claim its state is current. '
     'Supervised-run progress is quiet reference state: do not narrate it. Surface only a concise pending '
     'result or blocker when it changes the current response, and inspect exact receipts before claiming completion.\n')
-COLLECTIONS = {'decisions': ('decision_id', 'key', 'value', 'revision', 'authority', 'evidence_ref'),
-    'commitments': ('commitment_id', 'text', 'status', 'source_ref'),
-    'holes': ('hole_id', 'description', 'evidence_refs', 'mandate_revision', 'work_status'),
-    'findings': ('finding_id', 'text', 'evidence_refs', 'mandate_revision', 'work_status'),
-    'pending_events': ('event_id', 'source_id', 'evidence_ref', 'payload'),
-    'user_intents': ('intent_id', 'text', 'mandate_revision', 'source_ref'),
+COLLECTIONS = {'decisions': ('decision_id', 'key', 'value', 'revision', 'authority', 'evidence_ref', 'supersedes', 'created_at'),
+    'user_intents': ('intent_id', 'text', 'mandate_revision', 'source_ref', 'principal_id', 'created_at'),
+    'commitments': ('commitment_id', 'text', 'status', 'revision', 'source_ref', 'principal_id', 'created_at'),
+    'result_inbox': ('notice_id', 'supervision_id', 'kind', 'status', 'summary'),
     'supervised_runs': ('supervision_id', 'task_id', 'run_id', 'reviewer_run_id', 'status',
                         'attention', 'authority_ref', 'owner_id', 'owner_generation'),
-    'result_inbox': ('notice_id', 'supervision_id', 'kind', 'status', 'summary')}
+    'holes': ('hole_id', 'description', 'evidence_refs', 'mandate_revision', 'work_status'),
+    'findings': ('finding_id', 'text', 'evidence_refs', 'mandate_revision', 'work_status'),
+    'pending_events': ('event_id', 'source_id', 'evidence_ref', 'payload')}
+CURRENT_COLLECTIONS = ('decisions', 'user_intents', 'commitments', 'result_inbox', 'supervised_runs')
 
 
 def encode(value):
     return json.dumps(value, ensure_ascii=True, separators=(',', ':'))
+
+
+def semantic_hash(value):
+    def stable(item, parent=None):
+        if isinstance(item, dict):
+            return {key: stable(part, key) for key, part in item.items()
+                    if key not in {'snapshot_id', 'fetched_at', 'oldest_success_at', 'updated_at', 'latest_finding_at'}
+                    and not (parent == 'latest_provider_failure' and key == 'at')}
+        if isinstance(item, list):
+            return [stable(part) for part in item]
+        return item
+    return hashlib.sha256(json.dumps(stable(value), sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 def pending_evidence(context):
@@ -103,20 +116,29 @@ def snapshot(endpoints):
         for name, fields in COLLECTIONS.items():
             rows = context.get(name, [])
             selected = []
-            for row in rows[:1]:
+            seen = set()
+            for row in rows[:8]:
                 original = {key: row[key] for key in ('record_id', *fields) if key in row}
+                identity = next((row[key] for key in fields if key.endswith('_id') and row.get(key)), encode(original))
+                if identity in seen:
+                    continue
+                seen.add(identity)
                 serialized = encode(original)
                 candidate = original if len(serialized) <= 280 else {'record_id': row.get('record_id'), 'content_omitted': True}
                 if candidate is not original:
-                    for key in ('mandate_revision', 'work_status', 'authority', 'status', 'revision'):
+                    for key in ('mandate_revision', 'work_status', 'authority', 'status', 'revision',
+                                'source_ref', 'evidence_ref', 'evidence_refs', 'supersedes', 'created_at',
+                                'principal_id', 'notice_id', 'supervision_id', 'kind', 'attention', 'owner_id', 'owner_generation'):
                         if key in row:
                             candidate[key] = row[key]
-                    for key in ('text', 'description', 'key', 'value', 'payload'):
+                    for key in ('text', 'description', 'key', 'value', 'payload', 'summary'):
                         if key in row:
                             value = row[key] if isinstance(row[key], str) else encode(row[key])
                             candidate[key + '_preview'] = value[:140]
                 result['records'][name] = selected + [candidate]
-                if len(encode(result['records'])) > 1500:
+                budget = {'decisions': 550, 'user_intents': 600, 'commitments': 400,
+                          'result_inbox': 400, 'supervised_runs': 400}.get(name, 1100)
+                if len(encode(selected + [candidate])) > budget or len(encode(result['records'])) > 2500:
                     result['records'][name] = selected
                     break
                 selected.append(candidate)
@@ -126,7 +148,7 @@ def snapshot(endpoints):
     if len(encode(scopes)) > 10000:
         for scope in scopes:
             scope['records'] = {name: rows for name, rows in scope['records'].items()
-                                if name in {'supervised_runs', 'result_inbox'}}
+                                if name in CURRENT_COLLECTIONS}
             scope['omitted'] = {name: max(0, total - len(scope['records'].get(name, [])))
                                 for name, total in scope['totals'].items()}
     return scopes
@@ -167,7 +189,7 @@ def command_guidance(profile, payload):
         return ''
 
 
-def build(profile, payload, integration, *, fetch=snapshot):
+def build(profile, payload, integration, *, fetch=snapshot, previous=None):
     if not isinstance(payload, dict):
         return None
     event = payload.get('hook_event_name')
@@ -177,14 +199,21 @@ def build(profile, payload, integration, *, fetch=snapshot):
             not re.fullmatch(r'[0-9a-fA-F-]{36}', payload.get('session_id', ''))):
         return None
     nonce = uuid.uuid4().hex
-    scopes = fetch(profile['memory_sockets'])
-    data = {'snapshot_id': nonce, 'fetched_at': datetime.now(timezone.utc).isoformat(), 'scopes': scopes,
+    scopes = [dict(scope) for scope in fetch(profile['memory_sockets'])]
+    now = datetime.now(timezone.utc)
+    for scope in scopes:
+        last_success = scope.get('oldest_success_at')
+        scope['source_freshness'] = ('unavailable' if scope['availability'] != 'available' else
+            'errors' if scope.get('source_errors') else
+            'unknown' if not last_success or not scope.get('source_health_complete') else
+            'stale' if now.timestamp() - last_success > profile.get('source_freshness_seconds', 600) else 'recent')
+    data = {'snapshot_id': nonce, 'fetched_at': now.isoformat(), 'scopes': scopes,
             'read_only_retrieval_sockets': profile['memory_sockets']}
     if profile.get('working_memory'):
         data['scopes'] = []
         for scope in scopes:
             projected = {k: v for k, v in scope.items() if k not in {'records', 'totals', 'omitted'}}
-            names = ('supervised_runs', 'result_inbox')
+            names = CURRENT_COLLECTIONS
             records = {name: scope.get('records', {}).get(name, []) for name in names
                        if scope.get('records', {}).get(name)}
             projected['records'] = records
@@ -196,11 +225,14 @@ def build(profile, payload, integration, *, fetch=snapshot):
         for scope in sorted(profile['memory_sockets'], key=lambda s: s != 'work'):
             scope_budget = {'work': 3600, 'personal': 900, 'jev': 400}.get(scope, 500)
             scope_used = 0
+            seen_facts = set()
             documents = load_memory(profile['working_memory'], scope)
             kinds = ('brief', 'seed') if documents.get('brief', {}).get('facts') else ('seed', 'brief')
             for kind in kinds:
                 document = documents.get(kind, {})
-                entry = {'scope': scope, 'kind': kind, 'updated_at': document.get('updated_at'),
+                entry = {'scope': scope, 'kind': kind, 'availability': document.get('availability', 'available' if document else 'missing'),
+                         'authority': 'fallible_analyst_brief' if kind == 'brief' else 'historical_seed',
+                         'updated_at': document.get('updated_at'),
                          'mandate_revision': document.get('mandate_revision'),
                          'gaps_count': len(document.get('gaps', [])),
                          'full_record': str(Path(profile['working_memory']) / (scope + '-' + kind + '.json')),
@@ -215,33 +247,86 @@ def build(profile, payload, integration, *, fetch=snapshot):
                     'age_unknown' if not document.get('updated_at') else
                     'same_mandate_only; verify evidence dates and coverage')
                 for index, original in enumerate(document.get('facts', [])):
-                    fact = {'text': original.get('summary', original['text']), 'record_index': index}
+                    fact = {'text': original.get('summary', original['text']), 'record_index': index,
+                            'evidence_refs': original['evidence_refs']}
+                    for key in ('owner_id', 'status', 'supersedes', 'evidence_at'):
+                        if key in original:
+                            fact[key] = original[key]
+                    identity = semantic_hash({key: value for key, value in fact.items() if key != 'record_index'})
+                    if identity in seen_facts:
+                        continue
                     if scope_used + len(encode(fact)) > scope_budget:
                         break
+                    seen_facts.add(identity)
                     entry['facts'].append(fact)
                     scope_used += len(encode(fact))
                     entry['omitted'] -= 1
                 data['working_memory'].append(entry)
-        data['working_memory_note'] = 'Historical seed and fallible rolling analyst brief. Read full_record and relevant current sessions before planning. Timestamps and source references matter. Notifications are not priorities. Current user corrections override synthesis.'
+        data['working_memory_note'] = 'Broad overview across all configured scopes, not a task list. Historical seed and fallible rolling analyst brief. Read full_record and relevant current sessions before planning. Timestamps and source references matter. Notifications are not priorities. Current user corrections override synthesis. If a brief or seed conflicts with a current decision, use the current decision and retrieve its original evidence. Current decisions and commitments remain separate from analyst claims; historical captured user_intents are not fresh execution authority.'
     presentation = visual_context(profile, payload, integration)
     commands = command_guidance(profile, payload)
+    native = profile.get('native_context_projections_v1') is True
+    guidance = '\n'.join(text for text in (presentation, commands) if text)
+
     def render():
-        return presentation + '\n' + GUIDANCE + encode(data) + ('\n' + commands if commands else '')
-    additional = render()
+        if not native:
+            return {'hookEventName': event, 'additionalContext': guidance + '\n' + GUIDANCE + encode(data)}
+        fragments, unavailable = [], []
+        for scope in data['scopes']:
+            memory = [entry for entry in data.get('working_memory', []) if entry['scope'] == scope['scope']]
+            if (scope['availability'] != 'available' or any(entry['availability'] == 'unavailable' for entry in memory)
+                    or memory and all(entry['availability'] == 'missing' for entry in memory)):
+                unavailable.append(scope['scope'])
+                continue
+            part = {key: value for key, value in data.items() if key not in {'scopes', 'working_memory', 'read_only_retrieval_sockets'}}
+            part['scopes'] = [scope]
+            part['read_only_retrieval_sockets'] = {scope['scope']: profile['memory_sockets'][scope['scope']]}
+            if memory:
+                part['working_memory'] = memory
+            fragments.append({'sourceKey': 'jev.persistent-context.' + scope['scope'] + '.v1',
+                              'generation': semantic_hash({'guidance': GUIDANCE, 'projection': part}), 'content': GUIDANCE + encode(part)})
+        ordinary = guidance
+        if unavailable:
+            ordinary += '\nPersistent context unavailable for scopes ' + ', '.join(unavailable) + '; any previous projection for those scopes is stale. Retrieve current sources before relying on it.'
+        recovered = [scope['scope'] for scope in data['scopes'] if scope['scope'] not in unavailable
+                     and isinstance(previous, dict) and previous.get('scope_availability', {}).get(scope['scope']) == 'unavailable']
+        if recovered:
+            ordinary += '\nPersistent context refreshed for scopes ' + ', '.join(recovered) + '; use the newly emitted projection and its source freshness.'
+        return {'hookEventName': event, 'additionalContext': ordinary, 'contextProjections': fragments}
+
+    specific = render()
     limit = 14001 if commands else 12000
-    while len(additional.encode()) > limit:
+    while len(encode(specific).encode()) > limit:
         entries = [entry for entry in data.get('working_memory', []) if entry['facts']]
         if not entries:
             raise ValueError('hook context exceeds bound')
         entry = max(entries, key=lambda item: len(encode(item['facts'])))
         entry['facts'].pop()
         entry['omitted'] += 1
-        additional = render()
+        specific = render()
+    previous = previous if isinstance(previous, dict) else {}
+    mode = 'native_context_projections_v1' if native else 'legacy'
+    force = event == 'SessionStart' or previous.get('status') != 'emitted' or previous.get('projection_mode') != mode
+    digest = semantic_hash({'guidance': GUIDANCE, 'projection': data})
+    generations = dict(previous.get('projection_generations', {}))
+    if native:
+        available = specific['contextProjections']
+        specific['contextProjections'] = [item for item in available if force or generations.get(item['sourceKey']) != item['generation']]
+        generations = {item['sourceKey']: item['generation'] for item in available}
+        emitted = [item['sourceKey'] for item in specific['contextProjections']]
+    else:
+        emitted = ['legacy'] if force or previous.get('semantic_sha256') != digest else []
+        if not emitted:
+            specific['additionalContext'] = guidance
     receipt = {'session_id': payload['session_id'], 'event': event, 'source': payload.get('source'),
-               'snapshot_id': nonce, 'fetched_at': data['fetched_at'], 'bytes': len(additional.encode()), 'command_context_loaded': bool(commands),
+               'status': 'emitted', 'delivery_evidence': 'hook_stdout_only',
+               'projection_mode': mode,
+               'snapshot_id': nonce, 'fetched_at': data['fetched_at'], 'bytes': len(encode(specific).encode()), 'command_context_loaded': bool(commands),
                'scope_availability': {s['scope']: s['availability'] for s in scopes},
-               'context_sha256': hashlib.sha256(additional.encode()).hexdigest()}
-    return {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': additional}}, receipt
+               'semantic_sha256': digest, 'projection_generations': generations, 'emitted_projection_keys': emitted,
+               'scope_record_counts': {s['scope']: {name: len(rows) for name, rows in s.get('records', {}).items()} for s in data['scopes']},
+               'context_sha256': hashlib.sha256(encode(specific).encode()).hexdigest()}
+    return {'hookSpecificOutput': specific}, receipt
 
 
 def main(profile_path):
@@ -263,18 +348,31 @@ def main(profile_path):
                 return result.returncode
         except subprocess.SubprocessError:
             pass
-    integration = json.loads(Path(profile['integration_config']).read_text())
+    folder = Path(profile['receipts'])
+    session_id = payload.get('session_id') if isinstance(payload, dict) else None
+    receipt_path = folder / (session_id + '.json') if isinstance(session_id, str) and re.fullmatch(r'[0-9a-fA-F-]{36}', session_id) else None
     try:
-        built = build(profile, payload, integration)
+        integration = json.loads(Path(profile['integration_config']).read_text())
+        try:
+            previous = json.loads(receipt_path.read_text()) if receipt_path else None
+        except (FileNotFoundError, ValueError):
+            previous = None
+        built = build(profile, payload, integration, previous=previous)
         if built is None:
             return 0
-        output, receipt = built
-        folder = Path(profile['receipts'])
-        atomic_json(folder / (payload['session_id'] + '.json'), receipt)
-        if event := receipt.get('source'):
-            if event in {'startup', 'resume', 'clear', 'compact', 'fork'}:
-                atomic_json(folder / (payload['session_id'] + '.' + event + '.json'), receipt)
-        print(json.dumps(output))
     except (OSError, ValueError, KeyError, TypeError):
-        print(json.dumps({'systemMessage': 'Persistent context refresh unavailable; do not assume memory is current.'}))
+        if receipt_path:
+            atomic_json(receipt_path, {'session_id': session_id, 'status': 'failed'})
+        print(json.dumps({'systemMessage': 'Persistent context refresh unavailable; do not assume memory is current.'}), flush=True)
+        return 0
+    output, receipt = built
+    try:
+        print(json.dumps(output), flush=True)
+    except OSError:
+        atomic_json(receipt_path, {'session_id': session_id, 'status': 'failed'})
+        return 1
+    atomic_json(receipt_path, receipt)
+    if event := receipt.get('source'):
+        if event in {'startup', 'resume', 'clear', 'compact', 'fork'}:
+            atomic_json(folder / (session_id + '.' + event + '.json'), receipt)
     return 0
