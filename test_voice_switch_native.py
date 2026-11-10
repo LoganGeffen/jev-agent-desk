@@ -109,6 +109,7 @@ class Provider:
                     self.end_headers()
                     return
                 request = json.loads(raw or b'{}')
+                outer.requests.append(request)
                 text = response_text(request)
                 outer.responses.append(text)
                 delay = 1.2 if 'SLOW' in text else 0
@@ -134,6 +135,7 @@ class Provider:
                 self.wfile.flush()
 
         self.responses = []
+        self.requests = []
         self.calls = 0
         self.ws_messages = []
         self.ws_connections = 0
@@ -193,6 +195,8 @@ def user_text(text):
 @unittest.skipUnless(shutil.which('codex') and shutil.which('tmux') and shutil.which('ss'),
                      'Codex, tmux and ss are required')
 class NativeDisposableSwitchTests(unittest.TestCase):
+    guarded_transport = False
+
     def setUp(self):
         if subprocess.run(['codex', '--version'], capture_output=True, text=True).stdout.strip() != 'codex-cli 0.167.0':
             self.skipTest('native switch proof is pinned to Codex 0.167.0')
@@ -262,8 +266,10 @@ supports_websockets = false
         )
         self.server_log = open(self.root / 'app-server.log', 'w')
         self.addCleanup(self.server_log.close)
+        server_command = ([os.environ['JEV_GUARDED_NATIVE_APP_SERVER']] if self.guarded_transport else
+                          [str(self.release / 'bin/codex'), 'app-server'])
         self.server = subprocess.Popen(
-            [str(self.release / 'bin/codex'), 'app-server', '--listen', f'unix://{self.backend_socket}'],
+            [*server_command, '--listen', f'unix://{self.backend_socket}'],
             cwd=self.work, env=self.environment, stdout=self.server_log, stderr=subprocess.STDOUT,
         )
         self.addCleanup(self.stop_server)
@@ -358,6 +364,21 @@ supports_websockets = false
                    str(self.tmux_socket), 'main', found['B'][0], found['B'][1],
                    identity_b['process'], str(self.codex_home)),
         ]
+        if self.guarded_transport:
+            from team_runtime.voice_transport import GuardedVoiceTransport
+            helper = self.root / 'isolated-media-helper'
+            helper_environment = {key: self.environment[key] for key in ('HOME', 'CODEX_HOME', 'PATH')}
+            helper.write_text('#!/usr/bin/python3\nimport os\n' +
+                              f'os.execve({str(self.release / "codex-resources/voice/bin/codex-voice-host")!r}, '
+                              f'["codex-voice-host"], {helper_environment!r})\n')
+            helper.chmod(0o700)
+            driver = GuardedVoiceTransport(backend, driver, {
+                'helper': str(helper), 'build_commit': '086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a',
+                'selection': {'microphone': None, 'speaker': None, 'channel': None},
+                'controls': {'microphoneMuted': False, 'speakerSuppressed': False},
+            }, timeout=10)
+            self.addCleanup(driver.close)
+            media = driver
         store = StateStore(self.root / 'voice-state.sqlite3')
         self.addCleanup(store.close)
         scheduled = []
@@ -371,6 +392,9 @@ supports_websockets = false
 
     def test_cli_a_to_b_to_a_with_real_thread_and_pane_identities(self):
         setup, a, b, found, media, backend, store, scheduled, controller = self.build()
+        drafts = {'A': 'unsent draft A must survive', 'B': 'unsent draft B must survive'}
+        for name, draft in drafts.items():
+            self.tmux('send-keys', '-l', '-t', found[name][1], draft)
         from dataclasses import asdict
         destination = controller.registry.targets['b']
         controller.registry = Registry([controller.registry.targets['a']])
@@ -456,6 +480,14 @@ supports_websockets = false
             self.assertEqual((back['result'], back['owner']), ('switched', 'Orchestrator'), back)
             timings += [('switch', out['timing_ms']), ('return', back['timing_ms'])]
         self.assertEqual(backend.active, {a})
+        for name, draft in drafts.items():
+            self.assertIn(draft, self.tmux('capture-pane', '-p', '-t', found[name][1]).stdout)
+        self.assertIn('materialize A', self.provider.responses)
+        self.assertIn('materialize B', self.provider.responses)
+        self.assertIn('background task SLOW', self.provider.responses)
+        for thread_id, original in ((a, 'ack: materialize A'), (b, 'ack: materialize B')):
+            history = setup.call('thread/read', {'threadId': thread_id, 'includeTurns': True})
+            self.assertIn(original, json.dumps(history))
         record = os.environ.get('VOICE_SWITCH_TIMINGS_OUT')
         if record:
             Path(record).write_text(json.dumps({
@@ -537,6 +569,12 @@ supports_websockets = false
             self.assertIn((session, 'close'), seen)
         self.assertEqual(backend.active, {a})
         self.assertEqual(self.provider.calls >= 3, True)
+
+
+@unittest.skipUnless(os.environ.get('JEV_GUARDED_NATIVE_APP_SERVER'),
+                     'requires an explicitly staged patched app-server')
+class GuardedNativeDisposableSwitchTests(NativeDisposableSwitchTests):
+    guarded_transport = True
 
 
 if __name__ == '__main__':
