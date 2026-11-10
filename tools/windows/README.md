@@ -13,9 +13,11 @@ csc.exe /nologo /target:exe /out:VoicePushToTalk.exe /reference:System.Windows.F
 VoicePushToTalk.exe --self-test
 ```
 
-Stage the executable beside the existing `voice_browser.py` only during a
-coordinated stop; preserve the original binary for rollback. It uses the existing
-browser-runtime Python environment. Do not run the staged executable without
+Stage a new versioned executable name beside the existing `voice_browser.py`;
+select it only for the guarded launcher through `CODEX_VOICE_WINDOWS_HELPER` at
+a coordinated stop. Keep the existing executable for other live chats and rollback.
+The basename is unrestricted; browser assets resolve from the executable directory.
+It uses the existing browser-runtime Python environment. Do not run the staged executable without
 `--self-test` merely to inspect it: normal startup launches its media child.
 
 For scripted host controls, first read controller status. Then use its exact

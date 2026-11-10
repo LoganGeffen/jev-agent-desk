@@ -866,5 +866,6 @@ new replies and host mic changes cannot clear it. The browser's existing mute ke
 stream advancing rather than pausing it. F9/button PTT remains local, with a fresh release then
 press required by each new helper. The host microphone gate must be false to permit local PTT;
 this is not authorization to unmute an endpoint without its own hold gate. Deployment requires
-building/replacing the Windows helper at a coordinated voice stop; this source change alone
+building a new versioned Windows helper beside the existing browser script and selecting it
+for the guarded launcher at a coordinated voice stop; this source change alone
 neither deploys the binary nor changes the current call.
