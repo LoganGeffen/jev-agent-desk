@@ -233,10 +233,11 @@ class NativeDisposableSwitchTests(unittest.TestCase):
         helper.write_text(launcher.replace(bridge_line, f'WINDOWS_HELPER = {str(fake_bridge)!r}', 1))
         helper.chmod(0o700)
         (self.release / 'codex-resources/voice/lib/libgstreamer-1.0.so.0').touch()
+        # Only synthetic assistant replies run here; sandbox behavior is outside this media test.
         (self.codex_home / 'config.toml').write_text(f'''
 model = "mock-model"
 approval_policy = "never"
-sandbox_mode = "read-only"
+sandbox_mode = "danger-full-access"
 model_provider = "mock"
 experimental_realtime_ws_base_url = "{self.provider.ws_url}"
 experimental_realtime_webrtc_call_base_url = "{self.provider.http_url}"
@@ -266,12 +267,18 @@ supports_websockets = false
             cwd=self.work, env=self.environment, stdout=self.server_log, stderr=subprocess.STDOUT,
         )
         self.addCleanup(self.stop_server)
+        started = time.monotonic()
         for _ in range(200):
+            if self.server.poll() is not None:
+                break
             if self.backend_socket.exists():
                 break
             time.sleep(.025)
-        else:
-            self.fail('disposable app-server did not create its socket')
+        self.startup_seconds = time.monotonic() - started
+        if not self.backend_socket.exists():
+            log = (self.root / 'app-server.log').read_text()[-4000:]
+            self.fail(f'disposable app-server startup failed after {self.startup_seconds:.3f}s; '
+                      f'exit={self.server.poll()}; log={log}')
 
     def stop_server(self):
         subprocess.run(['tmux', '-S', str(self.tmux_socket), 'kill-server'],
@@ -313,7 +320,7 @@ supports_websockets = false
     def build(self):
         setup = CodexAppServer(self.backend_socket, 10)
         self.addCleanup(setup.close)
-        start = {'cwd': str(self.work), 'approvalPolicy': 'never', 'sandbox': 'read-only'}
+        start = {'cwd': str(self.work), 'approvalPolicy': 'never', 'sandbox': 'danger-full-access'}
         a = setup.call('thread/start', dict(start))['thread']['id']
         b = setup.call('thread/start', dict(start))['thread']['id']
         setup.call('thread/name/set', {'threadId': a, 'name': 'synthetic-central'})
