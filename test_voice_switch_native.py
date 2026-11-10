@@ -156,6 +156,9 @@ class Provider:
                         if tool_name == 'voice_switch':
                             outer.background_waiting.set()
                             outer.background_continue.wait(15)
+                        else:
+                            outer.return_waiting.set()
+                            outer.return_continue.wait(15)
                         item = {'type': 'message', 'role': 'assistant', 'id': f'msg_{response_id}',
                                 'content': [{'type': 'output_text', 'text': 'completed ' + tool_name}]}
                     break
@@ -179,6 +182,8 @@ class Provider:
         self.control_calls = []
         self.background_waiting = threading.Event()
         self.background_continue = threading.Event()
+        self.return_waiting = threading.Event()
+        self.return_continue = threading.Event()
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.http_thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.stop_event = threading.Event()
@@ -244,6 +249,7 @@ class Provider:
 
     def stop(self):
         self.background_continue.set()
+        self.return_continue.set()
         self.stop_event.set()
         self.http.shutdown()
         self.http.server_close()
@@ -777,10 +783,15 @@ class GuardedNativeDisposableSwitchTests(NativeDisposableSwitchTests):
 
         return_after = setup.sequence
         speak(destination_connection, 'synthetic-natural-return', RETURN_REQUEST)
-        self.assertIsNotNone(setup.wait('turn/completed', b, return_after, 10))
+        self.assertTrue(self.provider.return_waiting.wait(10))
         returned = controller.status()
         self.assertEqual((returned['status'], returned['owner'], returned['return_to']),
                          ('confirmed', 'Orchestrator', []), returned)
+        self.assertEqual(backend.active, {a})
+        self.assertIsNone(setup.wait('turn/completed', b, return_after, 0),
+                          'The B backing task must still be running after voice returns to A.')
+        self.provider.return_continue.set()
+        self.assertIsNotNone(setup.wait('turn/completed', b, return_after, 10))
         self.assertEqual(backend.active, {a})
         self.assertEqual(self.provider.calls, 3)
         self.assertEqual([item['call_id'] for item in self.provider.control_calls],
@@ -801,6 +812,7 @@ class GuardedNativeDisposableSwitchTests(NativeDisposableSwitchTests):
                 'layer': 'patched daemon + existing TUI threads + actual stdio MCP + synthetic model/realtime/media',
                 'control_tool_calls': self.provider.control_calls,
                 'background_A_continued_while_B_owned_voice': True,
+                'background_B_continued_after_return_to_A_without_voice_reclaim': True,
                 'B_backing_tool_outputs': outputs,
                 'B_realtime_backing_reply': replies[0][1],
                 'reviewed_fixture_notice_wire_message': voiced[0][1],
