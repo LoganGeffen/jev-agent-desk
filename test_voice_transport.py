@@ -115,6 +115,77 @@ class GuardedTransportTests(unittest.TestCase):
         )
         self.controller.initialize_no_owner(known_empty=True)
 
+    def test_runtime_control_service_dispatch_reaches_owned_helper(self):
+        from team_runtime.voice_switching import ControlService
+        self.controller.start('a')
+        state = self.controller.status()
+        service = object.__new__(ControlService)
+        service.controller = self.controller
+        result = service.dispatch('audio_controls', {
+            'generation': state['generation'], 'session_id': state['audio']['session_id'],
+            'helper_identity': state['audio']['helper_identity'],
+            'controls': {'speakerSuppressed': True},
+        })
+        self.assertEqual(result['result'], 'audio_controls_applied')
+        self.assertTrue(self.transport.calls['a']['controls']['speakerSuppressed'])
+        self.assertFalse(self.transport.calls['a']['controls']['microphoneMuted'])
+
+    def test_runtime_controls_cli_requires_and_forwards_exact_fence(self):
+        from unittest.mock import patch
+        from team_runtime.voice_switching import main
+        with patch('team_runtime.voice_switching.request_control', return_value={'ok': True}) as request:
+            with patch('builtins.print'):
+                self.assertEqual(main(['audio-controls', '--socket', '/tmp/disposable',
+                    '--generation', '7', '--session-id', 'attempt', '--helper-identity', '123:456',
+                    '--speaker-suppressed', 'on']), 0)
+            self.assertEqual(request.call_args.args[2], {
+                'generation': 7, 'session_id': 'attempt', 'helper_identity': '123:456',
+                'controls': {'speakerSuppressed': True}})
+
+    def test_runtime_speaker_control_is_fenced_and_does_not_stop_agent_or_microphone(self):
+        self.controller.start('a')
+        state = self.controller.status()
+        audio = state['audio']
+        before = len(self.backend.requests)
+        result = self.controller.audio_controls(state['generation'], audio['session_id'],
+            audio['helper_identity'], {'speakerSuppressed': True})
+        self.assertEqual(result['audio']['controls'], {'microphoneMuted': False, 'speakerSuppressed': True})
+        self.assertEqual(len(self.backend.requests), before)
+        self.assertEqual(self.controller.status()['status'], 'confirmed')
+        self.controller.switch('b')
+        with self.assertRaises(SwitchRefused):
+            self.controller.audio_controls(state['generation'], audio['session_id'],
+                audio['helper_identity'], {'speakerSuppressed': False})
+        self.assertFalse(self.controller.status()['audio']['controls']['speakerSuppressed'])
+
+    def test_runtime_control_ambiguous_ack_is_not_retried(self):
+        self.controller.start('a')
+        state = self.controller.status()
+        audio = state['audio']
+        helper = self.transport.calls['a']['helper']
+        original = helper.exchange
+        attempts = []
+        def ambiguous(message, expected):
+            if message['type'] == 'setAudioControls':
+                attempts.append(message)
+                raise TimeoutError('lost acknowledgement')
+            return original(message, expected)
+        helper.exchange = ambiguous
+        for _ in range(2):
+            with self.assertRaises(SwitchRefused):
+                self.controller.audio_controls(state['generation'], audio['session_id'],
+                    audio['helper_identity'], {'speakerSuppressed': True})
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(self.controller.status()['audio']['uncertain'])
+
+    def test_runtime_control_rejects_wrong_helper_even_in_current_generation(self):
+        self.controller.start('a')
+        state = self.controller.status()
+        with self.assertRaises(SwitchRefused):
+            self.controller.audio_controls(state['generation'], state['audio']['session_id'],
+                'old-helper', {'speakerSuppressed': True})
+        self.assertFalse(self.controller.status()['audio']['controls']['speakerSuppressed'])
+
     def test_roundtrip_preserves_background_work_and_routes_notice_once(self):
         self.assertEqual(self.controller.start('a')['result'], 'switched')
         source_id = self.backend.owners[self.targets[0].thread_id]

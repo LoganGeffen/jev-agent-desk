@@ -852,3 +852,19 @@ call intact. The Windows/phone media selection, notice policy and background sup
 
 This path is staged until the separately patched native backend is built and the complete conversation
 journey is verified. Version 2 continues to use the earlier TUI-owned media path.
+
+Guarded media runtime controls use `audio_controls` with the current controller generation,
+realtime session ID and helper identity from status. A controller lock serializes them against
+switch/return; the transport rechecks the exact call under its helper lock before writing.
+Only explicitly provided boolean controls change. A lost acknowledgement latches uncertainty
+for that call and is not retried. Status reports acknowledged **host gates**, not the endpoint's
+independent local hold/speaker state. No backing-agent stop or interrupt is sent.
+
+The staged Windows helper source is `tools/windows/VoicePushToTalk.cs`. Its existing overlay
+adds Stop replies/Resume replies. Local speaker suppression is ORed with host suppression;
+new replies and host mic changes cannot clear it. The browser's existing mute keeps the live
+stream advancing rather than pausing it. F9/button PTT remains local, with a fresh release then
+press required by each new helper. The host microphone gate must be false to permit local PTT;
+this is not authorization to unmute an endpoint without its own hold gate. Deployment requires
+building/replacing the Windows helper at a coordinated voice stop; this source change alone
+neither deploys the binary nor changes the current call.

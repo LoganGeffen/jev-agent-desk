@@ -855,7 +855,27 @@ class VoiceSwitchController:
             state = self._reconcile_out_of_band()
             result = self._public(state)
             result['active_realtime_threads'] = sorted(self.backend.active)
+            if state.get('owner_key') and hasattr(self.driver, 'audio_controls_status'):
+                result['audio'] = self.driver.audio_controls_status(self.registry.targets[state['owner_key']])
             return result
+
+    def audio_controls(self, generation: int, session_id: str, helper_identity: str,
+                       controls: dict[str, bool]) -> dict[str, Any]:
+        if (type(generation) is not int or not isinstance(session_id, str)
+                or not isinstance(helper_identity, str) or not isinstance(controls, dict)
+                or not controls or set(controls) - {'microphoneMuted', 'speakerSuppressed'}
+                or any(type(value) is not bool for value in controls.values())):
+            raise SwitchRefused('invalid_request', 'Invalid audio controls or owner fence.')
+        with self.lock:
+            self._require_backend()
+            state = self._reconcile_out_of_band()
+            if state['ownership'] != 'confirmed' or state['generation'] != generation:
+                raise SwitchRefused('stale_audio_control', 'The requested call is no longer confirmed.')
+            if not hasattr(self.driver, 'set_audio_controls'):
+                raise SwitchRefused('unsupported_audio_control', 'Runtime controls require guarded media.')
+            target = self.registry.targets[state['owner_key']]
+            audio = self.driver.set_audio_controls(target, session_id, helper_identity, controls)
+            return {**self._public(state), 'audio': audio, 'result': 'audio_controls_applied'}
 
     def start(self, requested: str) -> dict[str, Any]:
         return self._move('start', None, self.registry.resolve(requested))
@@ -1498,6 +1518,8 @@ class ControlService:
             return self.controller.switch(arguments['target'], arguments.get('purpose', ''))
         if action == 'return' and arguments == {}:
             return self.controller.return_()
+        if action == 'audio_controls' and set(arguments) == {'generation', 'session_id', 'helper_identity', 'controls'}:
+            return self.controller.audio_controls(**arguments)
         if action == 'notice':
             return self.controller.queue_notice(arguments)
         if action == 'hold_notices' and set(arguments) == {'hold'}:
@@ -1627,6 +1649,13 @@ def main(argv: list[str] | None = None) -> int:
     hold = subparsers.add_parser('hold-notices')
     hold.add_argument('--socket', type=Path, required=True)
     hold.add_argument('--hold', choices=('on', 'off'), required=True)
+    audio = subparsers.add_parser('audio-controls')
+    audio.add_argument('--socket', type=Path, required=True)
+    audio.add_argument('--generation', type=int, required=True)
+    audio.add_argument('--session-id', required=True)
+    audio.add_argument('--helper-identity', required=True)
+    audio.add_argument('--speaker-suppressed', choices=('on', 'off'))
+    audio.add_argument('--microphone-muted', choices=('on', 'off'))
     arguments = parser.parse_args(argv)
     if arguments.command == 'serve':
         service, resources = build_service(arguments.config)
@@ -1654,6 +1683,14 @@ def main(argv: list[str] | None = None) -> int:
             payload = {'target': json.loads(arguments.json.read_text())}
         if arguments.command == 'hold-notices':
             payload = {'hold': arguments.hold == 'on'}
+        if arguments.command == 'audio-controls':
+            changes = {}
+            for option, key in [('speaker_suppressed', 'speakerSuppressed'), ('microphone_muted', 'microphoneMuted')]:
+                value = getattr(arguments, option)
+                if value is not None:
+                    changes[key] = value == 'on'
+            payload = {'generation': arguments.generation, 'session_id': arguments.session_id,
+                       'helper_identity': arguments.helper_identity, 'controls': changes}
         result = request_control(arguments.socket, action, payload)
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if result.get('ok', True) else 2

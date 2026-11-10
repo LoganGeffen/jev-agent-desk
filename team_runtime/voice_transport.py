@@ -160,7 +160,8 @@ class GuardedVoiceTransport:
         except OSError as error:
             raise SwitchRefused('media_start_refused', 'Voice media could not be launched.') from error
         call = {'target': target, 'helper': helper, 'session_id': session_id,
-                'after': self.backend.sequence, 'ready': False}
+                'after': self.backend.sequence, 'ready': False,
+                'controls': dict(self.config['controls']), 'controls_uncertain': False}
         with self.condition:
             self.calls[target.key] = call
         submitted = False
@@ -214,6 +215,38 @@ class GuardedVoiceTransport:
                         and call['helper'].process.pid == ready.get('pid')
                         and call['helper'].started == ready.get('started')
                         and call['helper'].process.poll() is None)
+
+    def audio_controls_status(self, target: Target) -> dict[str, Any] | None:
+        with self.condition:
+            call = self.calls.get(target.key)
+            if not call or not call['ready']:
+                return None
+            return {'session_id': call['session_id'], 'helper_identity': call['helper'].identity,
+                    'controls': dict(call['controls']), 'uncertain': call['controls_uncertain'],
+                    'scope': 'host_gate_local_endpoint_controls_remain_independent'}
+
+    def set_audio_controls(self, target: Target, session_id: str, identity: str,
+                           changes: dict[str, bool]) -> dict[str, Any]:
+        with self.condition:
+            call = self.calls.get(target.key)
+        if not call or call['session_id'] != session_id or call['helper'].identity != identity:
+            raise SwitchRefused('stale_audio_control', 'Audio control belongs to a previous call.')
+        with call['helper'].lock:
+            if not self._owns(call) or not call['ready'] or call['helper'].process.poll() is not None:
+                raise SwitchRefused('stale_audio_control', 'The media owner is no longer available.')
+            self._check_starts(call)
+            if call['controls_uncertain']:
+                raise SwitchRefused('audio_control_uncertain', 'A previous control was not acknowledged; it will not be retried.')
+            controls = {**call['controls'], **changes}
+            call['controls_uncertain'] = True
+            try:
+                call['helper'].exchange({'type': 'setAudioControls', 'controls': controls},
+                                        'audioControlsApplied')
+            except (OSError, ValueError, EOFError, TimeoutError) as error:
+                raise SwitchRefused('audio_control_uncertain', 'Audio control acknowledgement was lost; no retry was made.') from error
+            call['controls'] = controls
+            call['controls_uncertain'] = False
+            return self.audio_controls_status(target)
 
     def discard_media(self, target: Target, session_id: str | None = None,
                       *, identity: str | None = None) -> None:
