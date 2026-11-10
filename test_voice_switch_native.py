@@ -130,7 +130,8 @@ class Provider:
                          'arguments': json.dumps({'cmd': 'printf synthetic-tool-B'})}
                         if handoff and not tool_result else
                         {'type': 'message', 'role': 'assistant', 'id': f'msg_{response_id}',
-                         'content': [{'type': 'output_text', 'text': f'ack: {text}'}]})
+                         'content': [{'type': 'output_text',
+                                      'text': 'synthetic-B-tool-reply' if handoff else f'ack: {text}'}]})
                 for event in (
                     {'type': 'response.output_item.done', 'item': item},
                     {'type': 'response.completed', 'response': {'id': response_id, 'usage': {
@@ -470,6 +471,18 @@ supports_websockets = false
                             and item.get('call_id') == 'call_synthetic_b_tool']
             self.assertEqual(len(tool_outputs), 1)
             self.assertIn('synthetic-tool-B', json.dumps(tool_outputs))
+            deadline = time.monotonic() + 5
+            replies = []
+            while time.monotonic() < deadline:
+                replies = [(connection, message) for connection, message in self.provider.ws_messages
+                           if message.get('type') == 'delegation.context.append'
+                           and message.get('delegation_item_id') == 'synthetic-backed-b'
+                           and 'synthetic-B-tool-reply' in json.dumps(message)]
+                if replies:
+                    break
+                time.sleep(.02)
+            self.assertEqual(len(replies), 1)
+            self.assertEqual(replies[0][0], destination_connection)
 
         # A validated orchestrator result while the user talks to Phase F.
         wire_before = len(self.provider.ws_messages)
