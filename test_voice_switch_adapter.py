@@ -120,13 +120,18 @@ class AdapterTelemetryTests(unittest.TestCase):
         ready = json.loads(self.receiver.recv(4096))
         observed.append(exchange({'type': 'close'})['type'])
         closed = json.loads(self.receiver.recv(4096))
+        worker.join(2)
+        exited_before_stdin_eof = not worker.is_alive()
         outgoing.close()
         worker.join(5)
         incoming.close()
         responses.close()
         proxy_output.close()
 
+        self.assertTrue(exited_before_stdin_eof, 'native close waits for exit without closing stdin')
         self.assertFalse(worker.is_alive())
+        with self.assertRaises(TimeoutError):
+            self.receiver.recv(4096)
         self.assertEqual(result['code'], 0)
         self.assertEqual(observed, [
             'ready', 'runtimeReady', 'offer', 'devicesOpened', 'transportReady',

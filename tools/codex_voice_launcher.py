@@ -130,6 +130,7 @@ def proxy(helper, arguments, input_stream=None, output_stream=None, telemetry_so
                 controls_applied = True
             elif response.get('type') == 'closed':
                 emit('closed', telemetry_socket)
+                break
             if transport_ready and devices_opened and controls_applied and not ready_emitted:
                 emit('ready', telemetry_socket)
                 ready_emitted = True
