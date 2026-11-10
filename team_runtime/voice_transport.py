@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import select
+import re
+import struct
+import subprocess
+import threading
+import time
+from typing import Any
+
+from .voice_switch_types import SwitchRefused, Target
+
+
+class VoiceHelper:
+    def __init__(self, command: list[str], timeout: float):
+        self.timeout = timeout
+        self.lock = threading.RLock()
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, bufsize=0)
+        self.started = (Path('/proc') / str(self.process.pid) / 'stat').read_text().rsplit(')', 1)[1].split()[19]
+        self.identity = f'{self.process.pid}:{self.started}'
+        os.set_blocking(self.process.stdin.fileno(), False)
+        os.set_blocking(self.process.stdout.fileno(), False)
+
+    def _read(self, length: int, deadline: float) -> bytes:
+        result = bytearray()
+        fd = self.process.stdout.fileno()
+        while len(result) < length:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise TimeoutError('voice helper response timed out')
+            chunk = os.read(fd, length - len(result))
+            if not chunk:
+                raise EOFError('voice helper closed')
+            result.extend(chunk)
+        return bytes(result)
+
+    def exchange(self, message: dict[str, Any], expected: str) -> dict[str, Any]:
+        with self.lock:
+            payload = json.dumps(message, separators=(',', ':')).encode()
+            if len(payload) > 131072:
+                raise ValueError('voice helper frame too large')
+            frame = memoryview(struct.pack('>I', len(payload)) + payload)
+            deadline = time.monotonic() + self.timeout
+            fd = self.process.stdin.fileno()
+            while frame:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                    raise TimeoutError('voice helper write timed out')
+                frame = frame[os.write(fd, frame):]
+            length, = struct.unpack('>I', self._read(4, deadline))
+            if not 0 < length <= 131072:
+                raise ValueError('invalid voice helper frame size')
+            response = json.loads(self._read(length, deadline))
+            if not isinstance(response, dict) or response.get('type') != expected:
+                raise ValueError('unexpected voice helper response')
+            return response
+
+    def close(self) -> bool:
+        with self.lock:
+            clean = False
+            try:
+                if self.process.poll() is None:
+                    self.exchange({'type': 'close'}, 'closed')
+                    clean = self.process.wait(timeout=self.timeout) == 0
+            except (OSError, ValueError, EOFError, TimeoutError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                if self.process.poll() is None:
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait(timeout=2)
+                self.process.stdin.close()
+                self.process.stdout.close()
+            return clean
+
+
+class GuardedVoiceTransport:
+    guarded_transport = True
+
+    def __init__(self, backend: Any, panes: Any, config: dict[str, Any], timeout: float = 30):
+        self.backend = backend
+        self.panes = panes
+        self.config = config
+        self.timeout = timeout
+        self.condition = threading.Condition()
+        self.events: list[dict[str, Any]] = []
+        self.calls: dict[str, dict[str, Any]] = {}
+        self.stopped = threading.Event()
+        self.poller = threading.Thread(target=self._poll, daemon=True)
+        self.poller.start()
+
+    @property
+    def sequence(self) -> int:
+        with self.condition:
+            return len(self.events)
+
+    def validate(self, target: Target) -> dict[str, Any]:
+        return self.panes.validate(target)
+
+    def focus(self, target: Target) -> None:
+        self.panes.focus(target)
+
+    def active_media_processes(self, target: Target) -> set[str]:
+        native = self.panes.active_media_processes(target)
+        with self.condition:
+            call = self.calls.get(target.key)
+            if call and call['helper'].process.poll() is None:
+                return {*native, call['helper'].identity}
+        return native
+
+    def _emit(self, kind: str, call: dict[str, Any]) -> None:
+        helper = call['helper']
+        with self.condition:
+            self.events.append({'event': kind, 'target': call['target'].key,
+                                'session_id': call['session_id'], 'pid': helper.process.pid,
+                                'started': helper.started, '_seq': len(self.events) + 1})
+            self.condition.notify_all()
+
+    def _owns(self, call: dict[str, Any]) -> bool:
+        with self.condition:
+            return self.calls.get(call['target'].key) is call
+
+    def _close_media(self, call: dict[str, Any]) -> None:
+        with self.condition:
+            if self.calls.get(call['target'].key) is not call:
+                return
+            del self.calls[call['target'].key]
+        call['helper'].close()
+        self._emit('closed', call)
+
+    def _check_starts(self, call: dict[str, Any]) -> dict[str, Any] | None:
+        with self.backend.condition:
+            starts = [e for e in self.backend.events if e['_seq'] > call['after']
+                      and e['method'] == 'thread/realtime/started']
+        if any(e['params'].get('threadId') != call['target'].thread_id
+               or e['params'].get('realtimeSessionId') != call['session_id'] for e in starts):
+            raise RuntimeError('voice ownership changed during media startup')
+        if len(starts) > 1:
+            raise RuntimeError('voice session started more than once')
+        if starts:
+            closed = self.backend.wait('thread/realtime/closed', call['target'].thread_id,
+                                       starts[0]['_seq'], 0)
+            if closed or call['target'].thread_id not in self.backend.active:
+                raise RuntimeError('voice session closed during media startup')
+        return starts[0] if starts else None
+
+    def start(self, target: Target, session_id: str) -> None:
+        self.validate(target)
+        if self.active_media_processes(target):
+            raise SwitchRefused('destination_has_media', 'The destination already owns media.')
+        try:
+            helper = VoiceHelper([self.config['helper']], self.timeout)
+        except OSError as error:
+            raise SwitchRefused('media_start_refused', 'Voice media could not be launched.') from error
+        call = {'target': target, 'helper': helper, 'session_id': session_id,
+                'after': self.backend.sequence, 'ready': False}
+        with self.condition:
+            self.calls[target.key] = call
+        submitted = False
+        try:
+            helper.exchange({'type': 'hello', 'protocol': 1,
+                             'buildCommit': self.config['build_commit']}, 'ready')
+            helper.exchange({'type': 'initializeRuntime'}, 'runtimeReady')
+            offer = helper.exchange({'type': 'startTransport'}, 'offer')['sdp']
+            if not isinstance(offer, str) or not 0 < len(offer) <= 65536:
+                raise ValueError('invalid voice offer')
+            self.validate(target)
+            self._check_starts(call)
+            submitted = True
+            response = self.backend.call('thread/realtime/startIfIdle', {
+                'threadId': target.thread_id, 'realtimeSessionId': session_id,
+                'startIfIdle': True, 'outputModality': 'audio', 'version': 'v3',
+                'clientManagedHandoffs': False, 'includeStartupContext': True,
+                'transport': {'type': 'webrtc', 'sdp': offer},
+            }, timeout=self.timeout)
+            if response.get('realtimeSessionId') != session_id:
+                raise RuntimeError('guarded start did not acknowledge its session identity')
+            started = self.backend.wait('thread/realtime/started', target.thread_id,
+                                        call['after'], self.timeout)
+            if not started or self._check_starts(call) != started:
+                raise RuntimeError('guarded voice start was not confirmed')
+            answer = self.backend.wait('thread/realtime/sdp', target.thread_id,
+                                       started['_seq'], self.timeout)
+            self._check_starts(call)
+            if not answer:
+                raise TimeoutError('voice answer was not observed')
+            helper.exchange({'type': 'applyAnswer', 'sdp': answer['params']['sdp']}, 'transportReady')
+            helper.exchange({'type': 'openDevices', 'selection': self.config['selection']}, 'devicesOpened')
+            helper.exchange({'type': 'setAudioControls', 'controls': self.config['controls']},
+                            'audioControlsApplied')
+            self._check_starts(call)
+            call['ready'] = True
+            self._emit('ready', call)
+        except Exception as error:
+            self._close_media(call)
+            if isinstance(error, SwitchRefused):
+                raise
+            if not submitted:
+                raise SwitchRefused('media_start_refused', 'Voice media could not be prepared.') from error
+            raise
+
+    def discard_media(self, target: Target, session_id: str | None = None,
+                      *, identity: str | None = None) -> None:
+        with self.condition:
+            call = self.calls.get(target.key)
+        if call and (call['session_id'] == session_id or call['helper'].identity == identity):
+            self._close_media(call)
+
+    def release(self, target: Target, identity: str) -> None:
+        with self.condition:
+            call = self.calls.get(target.key)
+        if not call or call['helper'].identity != identity:
+            raise SwitchRefused('source_media_changed', 'The confirmed media owner is no longer available.')
+        try:
+            response = self.backend.call('thread/realtime/stopIfSession', {
+                'threadId': target.thread_id, 'expectedRealtimeSessionId': call['session_id'],
+            }, timeout=self.timeout)
+            if response.get('stopped') is not True:
+                raise SwitchRefused('source_session_changed', 'The backend voice owner changed; it was not stopped.')
+        finally:
+            self._close_media(call)
+
+    def wait(self, kind: str, target: Target, after: int, timeout: float,
+             driver: Any) -> dict[str, Any] | None:
+        deadline = time.monotonic() + timeout
+        with self.condition:
+            while True:
+                event = next((e for e in self.events if e['_seq'] > after
+                              and e['event'] == kind and e['target'] == target.key), None)
+                if event:
+                    return event
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.condition.wait(remaining)
+
+    def _poll(self) -> None:
+        while not self.stopped.wait(.2):
+            with self.condition:
+                calls = [c for c in self.calls.values() if c['ready']]
+            for call in calls:
+                try:
+                    with call['helper'].lock:
+                        if self._owns(call):
+                            call['helper'].exchange({'type': 'inspectAudio'}, 'audioState')
+                except (OSError, ValueError, EOFError, TimeoutError):
+                    self._close_media(call)
+
+    def close(self) -> None:
+        self.stopped.set()
+        with self.condition:
+            calls = list(self.calls.values())
+        for call in calls:
+            try:
+                self.release(call['target'], call['helper'].identity)
+            except Exception:
+                self._close_media(call)
+        self.poller.join(timeout=self.timeout + 2)
+
+
+def validate_transport_config(value: Any, base: Path) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {'helper', 'build_commit', 'selection', 'controls'}:
+        raise ValueError('guarded transport requires helper, build_commit, selection and controls')
+    if not isinstance(value['build_commit'], str) or not re.fullmatch(r'[0-9a-f]{40}', value['build_commit']):
+        raise ValueError('guarded transport requires the exact native build commit')
+    helper = Path(value['helper'])
+    helper = (base / helper).resolve() if not helper.is_absolute() else helper.resolve()
+    if not helper.is_file() or not os.access(helper, os.X_OK):
+        raise ValueError('guarded transport helper must be an executable file')
+    selection = value['selection']
+    if not isinstance(selection, dict) or set(selection) != {'microphone', 'speaker', 'channel'}:
+        raise ValueError('invalid guarded transport device selection')
+    if any(selection[key] is not None and not isinstance(selection[key], str)
+           for key in ('microphone', 'speaker')):
+        raise ValueError('invalid guarded transport device name')
+    channels = selection['channel']
+    if channels is not None and (not isinstance(channels, list) or not channels
+            or any(type(channel) is not int or not 1 <= channel <= 65535 for channel in channels)):
+        raise ValueError('invalid guarded transport microphone channels')
+    controls = value['controls']
+    if (not isinstance(controls, dict) or set(controls) != {'microphoneMuted', 'speakerSuppressed'}
+            or any(type(control) is not bool for control in controls.values())):
+        raise ValueError('invalid guarded transport audio controls')
+    return {**value, 'helper': str(helper)}

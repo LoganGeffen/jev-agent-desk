@@ -205,3 +205,46 @@ background-turn continuity, live-voice notice arrival on the destination's realt
 microphone, sustained playback, human listening quality, whether the voice model mentions a notice, iPhone
 Safari capture/background/route behavior, native iPhone task switching, or behavior after a future Codex
 update. Those remain physical activation checks.
+
+## Guarded transport mode (staged; native patch required)
+
+Config version 3 replaces the F8/helper-release driver with a media adapter. The adapter opens the same
+Windows or phone helper and talks to the exact existing thread through the shared app-server. The thread
+keeps its context, tools and background work. Native TUI panes remain available for text and observation.
+Version 2 retains the existing TUI-owned media behavior.
+
+Version 3 requires the separately built native `thread/realtime/startIfIdle` and
+`thread/realtime/stopIfSession` methods. Unsupported servers refuse these method names; the adapter never
+falls back to ordinary start/stop or terminal keys. Guarded start refuses an occupied thread. Every
+attempt receives a fresh UUID persisted before submission; guarded stop supplies that exact ID and requires
+`stopped: true`. Never adopt a legacy thread-default realtime ID as an ownership generation.
+
+Use the existing configuration shape with `version: 3` and this additional object, filled from the
+reviewed installed helper/build and the user's existing device choices:
+
+```json
+"transport": {
+  "helper": "/absolute/path/to/codex-voice-host",
+  "build_commit": "086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a",
+  "selection": {"microphone": "existing input", "speaker": "existing output", "channel": [1]},
+  "controls": {"microphoneMuted": false, "speakerSuppressed": false}
+}
+```
+
+The launcher still selects laptop or phone media through its existing endpoint selection. The adapter
+uses backend-managed replies and native thread startup context. It never invents a replacement persona,
+replays user prompts, overwrites a composer, or stops agent work. A switch commits only after the exact
+started session, SDP, transport, devices and restored controls are observed. Readiness from another
+attempt is rejected. Helper loss removes confirmed ownership. Ambiguous submission is retained without
+retry; startup failure may leave backend ownership uncertain even after this adapter closes its own media.
+
+Stage the patched daemon and adapter on disposable sockets first. Live migration requires the existing
+call and active work to reach a safe idle boundary, preservation of exact threads/drafts/goals, and
+verification after resuming those same threads on the staged daemon. This source change does not install
+a binary, edit live configuration, migrate sessions or activate a call.
+
+`test_voice_transport` exercises the actual framed helper subprocess with a synthetic guarded backend:
+A→B→A, independent background work, notice routing/deduplication, unsupported servers, replacement-call
+protection, uncertain startup, lost media and stale readiness. Existing TUI adapter tests remain separate.
+A build of the native patch and an integration run against that patched daemon are still required; these
+Python tests do not establish native compilation, physical handoff latency or iPhone behavior.

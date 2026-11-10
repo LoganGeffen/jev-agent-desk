@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import datetime
 import fcntl
 import json
@@ -16,10 +16,13 @@ import stat
 import subprocess
 import threading
 import time
+import uuid
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from pane_identity import process_identity
+
+from .voice_switch_types import SwitchRefused, Target
 
 
 UUID = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
@@ -86,33 +89,6 @@ def _descendant_processes(pid: int | str) -> list[Path]:
         descendants = children.get(current, [])
         pending.extend(child.name for child in descendants)
     return found
-
-
-class SwitchRefused(RuntimeError):
-    def __init__(self, code: str, message: str, **detail: Any):
-        super().__init__(message)
-        self.code = code
-        self.detail = detail
-
-    def result(self) -> dict[str, Any]:
-        return {'status': 'refused', 'code': self.code, 'message': str(self), **self.detail}
-
-
-@dataclass(frozen=True)
-class Target:
-    key: str
-    label: str
-    aliases: tuple[str, ...]
-    thread_id: str
-    cwd: str
-    backend_mode: str
-    tmux_socket: str
-    tmux_session: str
-    window_id: str
-    pane_id: str
-    process: str
-    codex_home: str
-    voice_key: str = 'F8'
 
 
 class Registry:
@@ -917,6 +893,13 @@ class VoiceSwitchController:
         if state['pending']:
             return state
         newer = [event for event in self.backend.events if event['_seq'] > state['last_backend_seq']]
+        if (getattr(self.driver, 'guarded_transport', False)
+                and state['ownership'] == 'confirmed' and state.get('owner_key')
+                and state.get('media_process') not in self.driver.active_media_processes(
+                    self.registry.targets[state['owner_key']])):
+            state.update(ownership='unknown', owner_key=None, media_process=None,
+                         detail={'reason': 'owned_media_closed'})
+            self.store.save(state)
         if not newer:
             return state
         state['last_backend_seq'] = max(event['_seq'] for event in newer)
@@ -924,6 +907,8 @@ class VoiceSwitchController:
         closed = [event for event in newer if event['method'] == 'thread/realtime/closed']
         owner = self.registry.targets.get(state.get('owner_key'))
         if started:
+            if owner and getattr(self.driver, 'guarded_transport', False):
+                self.driver.discard_media(owner, identity=state.get('media_process'))
             state.update(
                 ownership='conflict', owner_key=None, media_process=None,
                 detail={'reason': 'out_of_band_start',
@@ -959,10 +944,33 @@ class VoiceSwitchController:
             self.store.transition(state, 'uncertain', state['detail'])
             return {**self._public(state), 'result': 'failed'}
         started = self._started_events(pending['backend_after'])
-        conflicts = [event for event in started if event['_seq'] != expected_started]
+        session_id = pending.get('session_id')
+        if session_id:
+            expected = [event for event in started
+                        if event['params'].get('realtimeSessionId') == session_id
+                        and event['params'].get('threadId') == self.registry.targets[pending['target_key']].thread_id]
+            conflicts = [event for event in started if event not in expected] + expected[1:]
+        else:
+            conflicts = [event for event in started if event['_seq'] != expected_started]
         if not conflicts:
+            if session_id and expected:
+                target = self.registry.targets[pending['target_key']]
+                closed = self.backend.wait('thread/realtime/closed', target.thread_id,
+                                           expected[0]['_seq'], 0)
+                if closed or target.thread_id not in self.backend.active:
+                    self.driver.discard_media(target, session_id)
+                    state.update(
+                        ownership='no_owner' if closed else 'unknown', owner_key=None,
+                        pending=None, media_process=None, last_backend_seq=self.backend.sequence,
+                        last_media_seq=self.media.sequence,
+                        detail={'reason': 'target_closed_before_commit'},
+                    )
+                    self.store.transition(state, 'failed_destination_closed', state['detail'])
+                    return {**self._public(state), 'result': 'failed'}
             return None
         threads = sorted({event['params']['threadId'] for event in conflicts})
+        if session_id:
+            self.driver.discard_media(self.registry.targets[pending['target_key']], session_id)
         state.update(
             ownership='conflict', owner_key=None, pending=None, media_process=None,
             last_backend_seq=self.backend.sequence, last_media_seq=self.media.sequence,
@@ -982,7 +990,7 @@ class VoiceSwitchController:
             target_media = inspect(target)
             if target_media:
                 raise SwitchRefused(
-                    'out_of_band_voice', 'The destination pane already owns media; F8 was not sent.',
+                    'out_of_band_voice', 'The destination already owns media; voice was not started.',
                     active_targets=[target.key],
                 )
             expected_source = state.get('media_process')
@@ -1020,6 +1028,9 @@ class VoiceSwitchController:
             state = self.store.begin(kind, source.key if source else None, target.key,
                                      backend_before, media_before)
             pending = state['pending']
+            if getattr(self.driver, 'guarded_transport', False):
+                pending['session_id'] = str(uuid.uuid4())
+                self.store.transition(state, 'admitted')
             conflict = self._transition_conflict(state)
             if conflict:
                 return conflict
@@ -1039,7 +1050,9 @@ class VoiceSwitchController:
                         last_backend_seq=self.backend.sequence, last_media_seq=self.media.sequence,
                         detail={'reason': 'source_release_refused', 'code': refused.code},
                     )
-                    self.store.transition(state, 'failed_no_effect', state['detail'])
+                    self.store.transition(state, ('guarded_stop_not_confirmed'
+                                                  if pending.get('session_id') else 'failed_no_effect'),
+                                          state['detail'])
                     return {**self._public(state), 'result': 'failed'}
                 except Exception:
                     conflict = self._transition_conflict(state)
@@ -1095,19 +1108,23 @@ class VoiceSwitchController:
             if conflict:
                 return conflict
             try:
-                self.driver.start(target)
+                if pending.get('session_id'):
+                    self.driver.start(target, pending['session_id'])
+                else:
+                    self.driver.start(target)
             except SwitchRefused as refused:
                 conflict = self._transition_conflict(state)
                 if conflict:
                     return conflict
                 state.update(
                     ownership='no_owner', owner_key=None, pending=None, media_process=None,
-                    detail={'reason': 'start_refused_before_key', 'code': refused.code},
+                    detail={'reason': ('start_refused_before_effect' if pending.get('session_id')
+                                          else 'start_refused_before_key'), 'code': refused.code},
                 )
                 self.store.transition(state, 'failed_no_owner', state['detail'])
                 return {**self._public(state), 'result': 'failed'}
             except Exception as error:
-                # The key may have been accepted: keep the pending generation and never resend it.
+                # Submission may have been accepted; never repeat an uncertain start.
                 conflict = self._transition_conflict(state)
                 if conflict:
                     return conflict
@@ -1168,6 +1185,8 @@ class VoiceSwitchController:
         conflict = self._transition_conflict(state, pending.get('started_seq'))
         if conflict:
             return conflict
+        if pending.get('session_id') and ready.get('session_id') != pending['session_id']:
+            raise SwitchRefused('stale_media_session', 'Readiness belongs to a different voice session.')
         stack = list(state['return_stack'])
         if pending['kind'] == 'switch' and pending.get('source_key'):
             stack.append(pending['source_key'])
@@ -1411,8 +1430,15 @@ def load_config(path: Path) -> dict[str, Any]:
         'version', 'state_db', 'lock_file', 'control_socket', 'backend_socket', 'telemetry_socket',
         'expected_codex_version', 'transition_timeout', 'targets', 'home', 'notice_policy',
     }
-    if not isinstance(value, dict) or set(value) != required or value['version'] != 2:
+    if not isinstance(value, dict):
+        raise ValueError('invalid voice switch config')
+    if value.get('version') == 3:
+        required.add('transport')
+    if set(value) != required or value['version'] not in {2, 3}:
         raise ValueError('invalid voice switch config fields or version')
+    if value['version'] == 3:
+        from .voice_transport import validate_transport_config
+        value['transport'] = validate_transport_config(value['transport'], path.resolve().parent)
     policy = value['notice_policy']
     if not isinstance(policy, dict) or set(policy) != set(DEFAULT_NOTICE_POLICY):
         raise ValueError('notice_policy must define exactly ' + ', '.join(sorted(DEFAULT_NOTICE_POLICY)))
@@ -1536,7 +1562,13 @@ def build_service(config_path: Path) -> tuple[ControlService, list[Any]]:
         backend = CodexAppServer(Path(config['backend_socket']), config['transition_timeout'])
         resources.append(backend)
         driver = TmuxVoiceDriver(config['expected_codex_version'])
-        media = MediaTelemetry(Path(config['telemetry_socket']))
+        if config['version'] == 3:
+            from .voice_transport import GuardedVoiceTransport
+            driver = GuardedVoiceTransport(backend, driver, config['transport'],
+                                           config['transition_timeout'])
+            media = driver
+        else:
+            media = MediaTelemetry(Path(config['telemetry_socket']))
         resources.append(media)
         controller = VoiceSwitchController(
             registry, store, backend, driver, media, timeout=config['transition_timeout'],

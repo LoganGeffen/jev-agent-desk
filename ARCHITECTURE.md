@@ -821,3 +821,20 @@ brief. The prompt hook allocates separate scope budgets, exposes omissions and
 original locators, and prioritizes project understanding over notification lists.
 Synthesis remains fallible: retained seed/history, source health and original
 records are required for consequential planning and current-state claims.
+
+## Guarded native media adapter (config version 3)
+
+`team_runtime.voice_transport` owns one framed helper subprocess per admitted voice attempt. The existing
+controller persists its fresh realtime session UUID before effects, and uses the patched app-server's
+explicit `thread/realtime/startIfIdle` and `thread/realtime/stopIfSession` methods. No legacy RPC or F8
+fallback exists in this mode. The backend owns the real thread context and reply handoffs; the adapter
+owns only signaling/media. The TUI continues to display and control the same backing agent work.
+
+The native start guard checks idle state in the serialized core operation; expected-session stop compares
+the concrete current realtime ID before removing it. The controller still rejects foreign starts across
+the transition, retains ambiguous starts without retry, and commits its return stack after exact-session
+media readiness. A stale stop closes only the adapter's own local child and leaves a replacement backend
+call intact. The Windows/phone media selection, notice policy and background supervisor stay independent.
+
+This path is staged until the separately patched native backend is built and the complete conversation
+journey is verified. Version 2 continues to use the earlier TUI-owned media path.
