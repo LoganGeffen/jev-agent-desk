@@ -121,11 +121,18 @@ class Provider:
                 self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
                 self.wfile.flush()
                 time.sleep(delay)
+                handoff = 'task from real B voice' in json.dumps(request.get('input', []))
+                tool_result = any(item.get('type') == 'function_call_output'
+                                  and item.get('call_id') == 'call_synthetic_b_tool'
+                                  for item in request.get('input', []))
+                item = ({'type': 'function_call', 'id': 'fc_synthetic_b_tool',
+                         'call_id': 'call_synthetic_b_tool', 'name': 'exec_command',
+                         'arguments': json.dumps({'cmd': 'printf synthetic-tool-B'})}
+                        if handoff and not tool_result else
+                        {'type': 'message', 'role': 'assistant', 'id': f'msg_{response_id}',
+                         'content': [{'type': 'output_text', 'text': f'ack: {text}'}]})
                 for event in (
-                    {'type': 'response.output_item.done', 'item': {
-                        'type': 'message', 'role': 'assistant', 'id': f'msg_{response_id}',
-                        'content': [{'type': 'output_text', 'text': f'ack: {text}'}],
-                    }},
+                    {'type': 'response.output_item.done', 'item': item},
                     {'type': 'response.completed', 'response': {'id': response_id, 'usage': {
                         'input_tokens': 0, 'input_tokens_details': None, 'output_tokens': 0,
                         'output_tokens_details': None, 'total_tokens': 0,
@@ -139,6 +146,7 @@ class Provider:
         self.calls = 0
         self.ws_messages = []
         self.ws_connections = 0
+        self.ws_peers = {}
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.http_thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.stop_event = threading.Event()
@@ -147,9 +155,12 @@ class Provider:
         self.ws_thread = threading.Thread(target=lambda: asyncio.run(self._websocket()), daemon=True)
 
     async def _websocket(self):
+        self.ws_loop = asyncio.get_running_loop()
+
         async def handler(websocket):
             self.ws_connections += 1
             connection = self.ws_connections
+            self.ws_peers[connection] = websocket
             try:
                 async for raw in websocket:
                     message = json.loads(raw)
@@ -167,6 +178,11 @@ class Provider:
             self.ws_ready.set()
             while not self.stop_event.is_set():
                 await asyncio.sleep(.02)
+
+    def send_realtime(self, connection, message):
+        asyncio.run_coroutine_threadsafe(
+            self.ws_peers[connection].send(json.dumps(message)), self.ws_loop,
+        ).result(timeout=5)
 
     def start(self):
         self.http_thread.start()
@@ -256,6 +272,10 @@ request_max_retries = 0
 stream_max_retries = 0
 supports_websockets = false
 ''')
+        if self.guarded_transport:
+            config = self.codex_home / 'config.toml'
+            config.write_text(config.read_text().replace(
+                'experimental_realtime_ws_startup_context = "synthetic startup context"\n', ''))
         self.environment = {key: value for key, value in os.environ.items()
                             if not key.startswith(('OPENAI', 'CODEX'))}
         self.environment.update(
@@ -427,6 +447,29 @@ supports_websockets = false
         completed = setup.wait('turn/completed', a, after, 10)
         self.assertIsNotNone(completed)
         self.assertEqual(completed['params']['turn']['id'], running)
+
+        if self.guarded_transport:
+            destination_connection = self.provider.ws_connections
+            startup = [message for connection, message in self.provider.ws_messages
+                       if connection == destination_connection and message.get('type') == 'session.update']
+            self.assertIn('materialize B', json.dumps(startup))
+            handoff_after = setup.sequence
+            request_count = len(self.provider.requests)
+            self.provider.send_realtime(destination_connection, {
+                'type': 'delegation.created', 'offset_ms': 0,
+                'item': {'id': 'synthetic-backed-b', 'type': 'delegation', 'target': 'client',
+                         'content': [{'type': 'input_text', 'text': 'task from real B voice'}]},
+            })
+            self.assertIsNotNone(setup.wait('turn/completed', b, handoff_after, 10))
+            handoff_requests = self.provider.requests[request_count:]
+            self.assertTrue(handoff_requests)
+            self.assertIn('ack: materialize B', json.dumps(handoff_requests))
+            self.assertNotIn('ack: materialize A', json.dumps(handoff_requests))
+            tool_outputs = [item for request in handoff_requests for item in request.get('input', [])
+                            if item.get('type') == 'function_call_output'
+                            and item.get('call_id') == 'call_synthetic_b_tool']
+            self.assertEqual(len(tool_outputs), 1)
+            self.assertIn('synthetic-tool-B', json.dumps(tool_outputs))
 
         # A validated orchestrator result while the user talks to Phase F.
         wire_before = len(self.provider.ws_messages)
