@@ -205,6 +205,31 @@ class GuardedTransportTests(unittest.TestCase):
         self.assertEqual(result['return_to'], [])
         self.assertEqual(self.transport.calls, {})
 
+    def _switch_with_dead_destination_media(self, focus_raises):
+        self.assertEqual(self.controller.start('a')['result'], 'switched')
+        original_stack = self.store.load()['return_stack']
+        def focus(item):
+            helper = self.transport.calls[item.key]['helper']
+            helper.process.terminate()
+            helper.process.wait(timeout=2)
+            if focus_raises:
+                raise RuntimeError('focus failed after helper exit')
+        self.panes.focus = focus
+        result = self.controller.switch('b')
+        self.assertEqual((result['result'], result['status']), ('failed', 'unknown'))
+        self.assertEqual(result['detail']['reason'], 'target_media_lost_before_commit')
+        self.assertEqual(self.store.load()['return_stack'], original_stack)
+        self.assertEqual(self.transport.active_media_processes(self.targets[1]), set())
+        self.assertIn(self.targets[1].thread_id, self.backend.active)
+        self.assertNotIn('focus', result)
+        self.assertEqual(self.controller.status()['status'], 'unknown')
+
+    def test_dead_destination_media_during_focus_never_commits(self):
+        self._switch_with_dead_destination_media(False)
+
+    def test_dead_destination_media_during_failed_focus_never_commits(self):
+        self._switch_with_dead_destination_media(True)
+
     def test_foreign_start_during_focus_closes_only_owned_media(self):
         def focus(item):
             self.backend.owners[item.thread_id] = 'foreign'

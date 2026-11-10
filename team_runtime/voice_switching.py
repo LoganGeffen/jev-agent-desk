@@ -1194,30 +1194,31 @@ class VoiceSwitchController:
             if not stack or stack[-1] != target.key:
                 raise SwitchRefused('stale_return', 'The return target changed before commit.')
             stack.pop()
+        focus_error = None
         try:
             self.driver.focus(target)
         except Exception as error:
-            conflict = self._transition_conflict(state, pending.get('started_seq'))
-            if conflict:
-                return conflict
-            state.update(
-                ownership='confirmed', owner_key=target.key, return_stack=stack, pending=None,
-                last_backend_seq=pending['started_seq'],
-                last_media_seq=ready['_seq'], media_process=self._media_process(ready),
-                detail={'reason': 'voice_switched_focus_failed', 'error': type(error).__name__},
-            )
-            self.store.transition(state, 'committed_focus_failed', state['detail'])
-            return {**self._public(state), 'result': 'switched', 'focus': 'failed'}
+            focus_error = type(error).__name__
         conflict = self._transition_conflict(state, pending.get('started_seq'))
         if conflict:
             return conflict
+        if pending.get('session_id') and not self.driver.ready_is_current(target, ready):
+            self.driver.discard_media(target, pending['session_id'])
+            state.update(
+                ownership='unknown', owner_key=None, pending=None, media_process=None,
+                last_backend_seq=self.backend.sequence, last_media_seq=self.media.sequence,
+                detail={'reason': 'target_media_lost_before_commit'},
+            )
+            self.store.transition(state, 'failed_destination_media', state['detail'])
+            return {**self._public(state), 'result': 'failed'}
         state.update(
             ownership='confirmed', owner_key=target.key, return_stack=stack, pending=None,
             last_backend_seq=pending['started_seq'], last_media_seq=ready['_seq'],
-            media_process=self._media_process(ready), detail=None,
+            media_process=self._media_process(ready),
+            detail=({'reason': 'voice_switched_focus_failed', 'error': focus_error} if focus_error else None),
         )
-        self.store.transition(state, 'committed')
-        return {**self._public(state), 'result': 'switched'}
+        self.store.transition(state, 'committed_focus_failed' if focus_error else 'committed', state['detail'])
+        return {**self._public(state), 'result': 'switched', **({'focus': 'failed'} if focus_error else {})}
 
     def _reconcile_late_start(self) -> None:
         state = self.store.load()

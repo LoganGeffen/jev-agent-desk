@@ -206,6 +206,15 @@ class GuardedVoiceTransport:
                 raise SwitchRefused('media_start_refused', 'Voice media could not be prepared.') from error
             raise
 
+    def ready_is_current(self, target: Target, ready: dict[str, Any]) -> bool:
+        with self.condition:
+            call = self.calls.get(target.key)
+            return bool(call and call['target'] == target and call['ready']
+                        and call['session_id'] == ready.get('session_id')
+                        and call['helper'].process.pid == ready.get('pid')
+                        and call['helper'].started == ready.get('started')
+                        and call['helper'].process.poll() is None)
+
     def discard_media(self, target: Target, session_id: str | None = None,
                       *, identity: str | None = None) -> None:
         with self.condition:
