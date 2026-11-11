@@ -89,6 +89,42 @@ class LiveConnectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'native MCP host'):
             live_connection.resolve(self.root, {'threadId': self.thread})
 
+    def test_dead_host_reconnects_only_from_current_same_thread_native_parent(self):
+        receipt = self.register()
+        self.stamps['900'] = '900:changed'
+        self.stamps['901'] = '901:1001'
+        self.native = '501:601'
+        self.stamps['501'] = self.native
+        with patch('live_connection.native_host', return_value='901:1001'), patch(
+                'live_connection.parent_processes', side_effect=lambda: iter(['901:1001'])):
+            bridge = live_connection.resolve(self.root, {'threadId': self.thread})
+        self.assertNotEqual(bridge.session_id, receipt['session_id'])
+        self.assertTrue(record_path(self.root, receipt['session_id']).exists())
+        record = read_record(self.root, bridge.session_id)
+        self.assertEqual(record['resume'], self.thread)
+        self.assertEqual(record['live_native_process'], '501:601')
+        self.assertEqual(record['live_host_process'], '901:1001')
+        self.assertEqual(record['profile_id'], 'desk')
+        self.assertEqual(bridge.call('desk_context', {})['references'], [])
+
+    def test_dead_host_does_not_allow_foreign_caller_to_claim_conversation(self):
+        receipt = self.register()
+        self.stamps['900'] = '900:changed'
+        with patch('live_connection.native_host', return_value='901:1001'), patch(
+                'live_connection.parent_processes', return_value=iter(['902:1002'])):
+            with self.assertRaisesRegex(ValueError, 'native MCP host'):
+                live_connection.resolve(self.root, {'threadId': self.thread})
+        registry = live_connection.private_json(self.root / 'live-connections.json')
+        self.assertEqual(registry[self.thread], receipt['session_id'])
+
+    def test_live_old_host_cannot_be_stolen_by_second_resumed_process(self):
+        receipt = self.register()
+        with patch('live_connection.native_host', return_value='901:1001'), patch(
+                'live_connection.parent_processes', return_value=iter(['901:1001'])):
+            with self.assertRaisesRegex(ValueError, 'native MCP host'):
+                live_connection.resolve(self.root, {'threadId': self.thread})
+        self.assertEqual(live_connection.private_json(self.root / 'live-connections.json')[self.thread], receipt['session_id'])
+
     def test_mcp_dispatch_uses_native_metadata_and_keeps_session_mode(self):
         message = {'id': 1, 'method': 'tools/call', 'params': {'name': 'desk_context', 'arguments': {}, '_meta': {'threadId': self.thread}}}
         output = io.StringIO()

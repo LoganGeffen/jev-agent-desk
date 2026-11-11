@@ -122,6 +122,33 @@ def parent_processes():
         pid = int(stat[1])
 
 
+def reconnect_stale_host(run_dir, thread, record, ancestors):
+    previous = record.get('live_host_process')
+    if not isinstance(previous, str):
+        raise ValueError('Desk connection does not belong to this native MCP host')
+    try:
+        still_live = process_stamp(previous.split(':')[0]) == previous
+    except (OSError, KeyError):
+        still_live = False
+    if still_live:
+        raise ValueError('Desk connection does not belong to this native MCP host')
+    origin = (Path(run_dir) / 'url').read_text().strip()
+    if not re.fullmatch(r'http://127\.0\.0\.1:\d+', origin):
+        raise ValueError('A loopback Desk service is required')
+    with urlopen(origin + '/api/state', timeout=5) as response:
+        state = json.load(response)
+    candidates = [(tab, pane) for tab in state['tabs'] for pane in tab['panes']
+                  if pane.get('thread_id') == thread and pane.get('provider') == 'codex']
+    if len(candidates) != 1:
+        raise ValueError('Native conversation ownership is unresolved; reconnect explicitly')
+    tab, pane = candidates[0]
+    if (Path(pane['workspace']).resolve() != Path(record['workspace']).resolve()
+            or native_host(agent_process(pane)) not in ancestors):
+        raise ValueError('Desk connection does not belong to this native MCP host')
+    target = {'tab': tab['id'], 'pane': pane['id'], 'identity': pane['identity']}
+    return register(run_dir, target, thread, pane['workspace'], record.get('profile_id', 'desk'))['session_id']
+
+
 def resolve(run_dir, metadata):
     from desk_mcp import Bridge
 
@@ -136,9 +163,15 @@ def resolve(run_dir, metadata):
         raise ValueError('This native conversation is not connected to Desk')
     bridge = Bridge(run_dir, identifier)
     record = bridge.record
-    if (record.get('resume') != thread or not record.get('live_owner')
-            or record.get('live_host_process') not in set(parent_processes())):
+    if record.get('resume') != thread or not record.get('live_owner'):
         raise ValueError('Desk connection does not belong to this native MCP host')
+    ancestors = set(parent_processes())
+    if record.get('live_host_process') not in ancestors:
+        identifier = reconnect_stale_host(run_dir, thread, record, ancestors)
+        bridge = Bridge(run_dir, identifier)
+        record = bridge.record
+        if record.get('live_host_process') not in set(parent_processes()):
+            raise ValueError('Desk connection does not belong to this native MCP host')
     for key in ('process', 'live_native_process', 'live_host_process'):
         stamp = record[key]
         if process_stamp(stamp.split(':')[0]) != stamp:
