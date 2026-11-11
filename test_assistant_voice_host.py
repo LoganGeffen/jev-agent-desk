@@ -4,6 +4,7 @@ import unittest
 import test_assistant_voice_integration as integration
 from team_runtime.assistant_voice import NativeVoiceControls, VoiceCoordinationError
 from team_runtime.assistant_voice_host import NativeVoiceObservationHost
+from team_runtime.assistant_native_workers import NativeWorkerGateway
 
 
 class NativeVoiceHostTests(unittest.TestCase):
@@ -14,7 +15,12 @@ class NativeVoiceHostTests(unittest.TestCase):
         self.service = self.fixture.service
         self.backend = self.fixture.hardware.backend
         self.thread = self.fixture.hardware.targets[0].thread_id
-        binding = {'target_id': 'worker-a', 'thread_id': self.thread, 'process': 'fixture:1'}
+        self.backend.socket_identity = (1, 2, 3)
+        self.gateway = NativeWorkerGateway(self.fixture.runtime, self.backend, self.fixture.controller.driver)
+        binding = self.gateway.bind(self.fixture.hardware.targets[0])
+        self.assertNotIn('thread_id', binding)
+        self.assertEqual(binding['target']['thread_id'], self.thread)
+        self.service.gateway = self.gateway
         self.service.select_worker(self.fixture.principal, 'conversation', binding, 'select')
         self.recipient = self.service.conversation('conversation')['recipient']
         self.calls = []
@@ -45,7 +51,7 @@ class NativeVoiceHostTests(unittest.TestCase):
         self.assertEqual(result['status'], 'observing')
         self.assertEqual(result['playback_delivery'], 'unknown')
         self.assertEqual(result['backing_linkage'], 'unknown')
-        self.assertEqual(self.fixture.worker.submissions, [])
+        self.assertFalse(any(method == 'thread/queue/add' for method, _ in self.backend.requests))
         self.assertEqual(self.fixture.provider.turns, [])
         self.assertIs(host.service.runtime, self.fixture.runtime)
         self.assertEqual(host.tick()['observations'], [])

@@ -39,7 +39,8 @@ class NativeVoiceObservationHost:
         conversation = self.service.conversation(self.conversation_id)
         recipient = conversation['recipient']
         if (not isinstance(recipient, dict) or recipient != self.expected_recipient
-                or (recipient.get('binding') or {}).get('thread_id') != self.thread_id):
+                or (recipient.get('binding') or {}).get('provider') != 'codex-live'
+                or ((recipient.get('binding') or {}).get('target') or {}).get('thread_id') != self.thread_id):
             raise VoiceCoordinationError('Configured exact native worker is not the current recipient')
         return {'recipient': recipient, 'recipient_generation': conversation['recipient_generation'],
                 'mandate_revision': self.service.runtime.mandate_revision(conversation['scope'])}
