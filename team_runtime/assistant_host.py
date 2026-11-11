@@ -227,6 +227,8 @@ class AssistantHost:
     def worker_status(self):
         result = {key: self.service._inspect(binding) | {'binding': binding}
                 for key, binding in self.workers.items()}
+        if not self.native_state:
+            return result
         for row in result.values():
             target = row['binding'].get('target', {})
             row['parked'] = target.get('tmux_session') == 'parked'
