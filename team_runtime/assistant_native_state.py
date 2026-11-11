@@ -105,12 +105,12 @@ class NativeConversationState:
         findings = team.get('findings', [])
         recent = [row for row in findings if row.get('created_at', 0) >= time.time()-6*3600]
         packet['records']['findings'] = [{key: row.get(key) for key in ('text', 'evidence_refs')}
-            for row in recent[:3]]
+            for row in recent[:8]]
         for row in packet['records']['findings']:
-            row['text'] = (row['text'] or '')[:600]
-            row['evidence_refs'] = (row['evidence_refs'] or [])[:3]
-        packet['analysis'] = 'recent findings available; retrieve details' if recent else 'no recent synthesis; consult current source evidence'
-        packet['omitted']['findings'] = len(findings) > len(recent[:3])
+            row['text'] = (row['text'] or '')[:250]
+            row['evidence_refs'] = (row['evidence_refs'] or [])[:1]
+        packet['analysis'] = 'recent finding excerpts, not attention ranking; retrieve details' if recent else 'no recent synthesis; consult current source evidence'
+        packet['omitted']['findings'] = len(findings) > len(recent[:8])
         packet['worker_events'] = self.service._rows("SELECT event_id,kind,text,recipient_target_id FROM assistant_events "
             "WHERE conversation_id=? AND kind IN ('worker_reply','worker_blocked','worker_question') "
             "ORDER BY seq DESC LIMIT 3", (self.cid,))
@@ -118,7 +118,8 @@ class NativeConversationState:
             row['text'] = (row['text'] or '')[:500]
         inventory = getattr(self, 'inventory', None)
         if inventory:
-            packet['sessions'] = inventory.summary()
+            packet['sessions'] = [{key: row[key] for key in ('label', 'pane', 'parked', 'access')}
+                for row in inventory.summary()]
         while len(json.dumps(packet, ensure_ascii=False).encode()) > 6000:
             biggest = max(packet['records'], key=lambda key: len(json.dumps(packet['records'][key])))
             if not packet['records'][biggest]:
