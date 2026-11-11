@@ -1,6 +1,7 @@
 import hashlib
 import json
 import time
+import uuid
 
 
 class NativeContextSupport:
@@ -65,8 +66,9 @@ class NativeContextSupport:
 
 
 class NativeSupportHost:
-    def __init__(self, support, controls, *, owns_backend=False, enable_realtime=False):
+    def __init__(self, support, controls, *, owns_backend=False, enable_realtime=False, transcript_callback=None):
         self.support, self.controls, self.owns_backend = support, controls, owns_backend
+        self.observer = NativeHomeTranscriptObserver(support, controls, transcript_callback) if transcript_callback else None
         self.enable_realtime = enable_realtime
         initial = controls._call('status', {}) if enable_realtime else {}
         self.excluded_session = (initial.get('audio') or {}).get('session_id')
@@ -74,7 +76,7 @@ class NativeSupportHost:
                       else 'disabled_requires_physical_acceptance'}
 
     @classmethod
-    def from_config(cls, runtime, config_path, *, scope, context, expected_home_thread, enable_realtime=False):
+    def from_config(cls, runtime, config_path, *, scope, context, expected_home_thread, enable_realtime=False, transcript_callback=None):
         from pathlib import Path
         from .assistant_native_workers import NativeWorkerGateway
         from .assistant_voice import NativeVoiceControls
@@ -88,12 +90,14 @@ class NativeSupportHost:
             gateway = NativeWorkerGateway(runtime, backend, TmuxVoiceDriver(config['expected_codex_version']))
             support = NativeContextSupport(runtime, gateway, gateway.bind(target), scope=scope, context=context)
             return cls(support, NativeVoiceControls(config['control_socket']), owns_backend=True,
-                       enable_realtime=enable_realtime)
+                       enable_realtime=enable_realtime, transcript_callback=transcript_callback)
         except Exception:
             backend.close()
             raise
 
     def tick(self):
+        if self.observer:
+            self.observer.poll()
         self.support.tick()
         if not self.enable_realtime:
             return self.status()
@@ -121,8 +125,84 @@ class NativeSupportHost:
         return self.status()
 
     def status(self):
-        return {'backing': self.support.status(), 'realtime': dict(self.voice)}
+        return {'backing': self.support.status(), 'realtime': dict(self.voice),
+                'transcript': self.observer.status() if self.observer else {'status': 'not_configured'}}
 
     def close(self):
         if self.owns_backend:
             self.support.gateway.backend.close()
+
+
+class NativeHomeTranscriptObserver:
+    def __init__(self, support, controls, callback):
+        self.support, self.controls, self.callback = support, controls, callback
+        self.backend = support.gateway.backend
+        self.epoch = str(uuid.uuid4())
+        with self.backend.condition:
+            self.cursor = self.backend.sequence
+        self.fence = None
+        self.gaps = ['No coverage before this subscription boundary']
+        self.failed = False
+
+    def status(self):
+        return {'status': 'coverage_gap' if self.failed else 'observing' if self.fence else 'awaiting_home_start',
+                'backend_epoch': self.epoch, 'cursor': self.cursor, 'gaps': list(self.gaps),
+                'playback_delivery': 'unknown', 'backing_linkage': 'unknown'}
+
+    def _gap(self, reason, *, terminal=False):
+        self.fence = None
+        self.failed = terminal
+        self.gaps = [*self.gaps[-7:], reason]
+
+    def _confirmed(self, session):
+        self.support.gateway.inspect(self.support.binding)
+        state = self.controls._call('status', {})
+        audio = state.get('audio') or {}
+        if (state.get('status') != 'confirmed' or state.get('owner') != self.support.binding['target']['label']
+                or audio.get('session_id') != session or not audio.get('helper_identity') or audio.get('uncertain')):
+            raise ValueError('Exact home media owner unavailable')
+        return {'generation': state['generation'], 'session_id': session,
+                'helper_identity': audio['helper_identity']}
+
+    def poll(self):
+        if self.failed:
+            return self.status()
+        try:
+            self.support.gateway.inspect(self.support.binding)
+            with self.backend.condition:
+                events = [dict(e) for e in self.backend.events if e['_seq'] > self.cursor][:256]
+            for event in events:
+                if event['_seq'] != self.cursor + 1:
+                    self._gap('Subscription sequence gap', terminal=True)
+                    break
+                self.cursor = event['_seq']
+                method, params = event.get('method'), event.get('params', {})
+                home = params.get('threadId') == self.support.thread_id
+                if method == 'thread/realtime/started':
+                    if self.fence:
+                        self._gap('Conflicting start ended previous attribution')
+                    if home and params.get('realtimeSessionId'):
+                        self.fence = self._confirmed(params['realtimeSessionId'])
+                    else:
+                        self._gap('Non-home or unidentified realtime start')
+                elif home and method in ('thread/realtime/closed', 'thread/realtime/error'):
+                    self._gap('Home realtime ended; coverage resumes only after a fresh observed start')
+                elif home and method == 'thread/realtime/transcript/done':
+                    if not self.fence:
+                        self._gap('Transcript without verified observed home start')
+                        continue
+                    if params.get('role') not in ('user', 'assistant') or not isinstance(params.get('text'), str):
+                        self._gap('Missing or invalid transcript role/text', terminal=True)
+                        break
+                    if self._confirmed(self.fence['session_id']) != self.fence:
+                        raise ValueError('Home media fence changed')
+                    self.callback({'source_ref': f'native-realtime:{self.epoch}:{self.cursor}',
+                                   'backend_epoch': self.epoch, 'sequence': self.cursor,
+                                   'binding': json.loads(json.dumps(self.support.binding)),
+                                   'thread_id': self.support.thread_id,
+                                   'realtime_session_id': self.fence['session_id'],
+                                   'media_fence': dict(self.fence),
+                                   'role': params['role'], 'text': params['text']})
+        except Exception as error:
+            self._gap(f'Observation uncertain: {type(error).__name__}', terminal=True)
+        return self.status()

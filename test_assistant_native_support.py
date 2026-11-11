@@ -88,6 +88,60 @@ class NativeContextSupportTests(unittest.TestCase):
         self.assertEqual(late_host.tick()['realtime']['status'], 'awaiting_explicit_new_home_start')
         self.assertEqual(len(self.calls), 2)
 
+    def transcript_host(self, observed):
+        def request(path, action, arguments):
+            self.assertEqual(action, 'status')
+            return {'ok': True, 'result': self.fixture.controller.status()}
+
+        return NativeSupportHost(self.adapter(), NativeVoiceControls('/fixture', request=request),
+                                 transcript_callback=observed.append)
+
+    def test_original_role_transcripts_only_after_observed_start_without_redispatch(self):
+        observed = []
+        host = self.transcript_host(observed)
+        self.fixture.controller.start('a')
+        thread = self.binding['target']['thread_id']
+        self.backend.event('thread/realtime/transcript/done', thread, role='user', text='Keep sample 17 excluded.')
+        self.backend.event('thread/realtime/transcript/done', thread, role='assistant', text='The rerun is pending.')
+        self.backend.event('item/completed', thread, item={'type': 'userMessage',
+                           'text': '<realtime_delegation><input>invented summary</input></realtime_delegation>'})
+        self.assertEqual(host.tick()['transcript']['status'], 'observing')
+        self.assertEqual([event['role'] for event in observed], ['user', 'assistant'])
+        self.assertEqual(observed[0]['text'], 'Keep sample 17 excluded.')
+        self.assertEqual(observed[0]['binding'], self.binding)
+        self.assertNotEqual(observed[0]['source_ref'], observed[1]['source_ref'])
+        host.tick()
+        self.assertEqual(len(observed), 2)
+        self.assertEqual([method for method, _ in self.calls], ['thread/inject_items'])
+
+    def test_existing_session_and_missing_role_never_gain_authority(self):
+        self.fixture.controller.start('a')
+        observed = []
+        host = self.transcript_host(observed)
+        thread = self.binding['target']['thread_id']
+        self.backend.event('thread/realtime/transcript/done', thread, role='user', text='Missing start coverage')
+        host.tick()
+        self.assertEqual(observed, [])
+        self.fixture.controller.switch('b')
+        self.fixture.controller.switch('a')
+        host.tick()
+        self.backend.event('thread/realtime/transcript/done', thread, text='Missing role')
+        self.assertEqual(host.tick()['transcript']['status'], 'coverage_gap')
+        self.assertEqual(observed, [])
+
+    def test_observer_disconnect_is_terminal(self):
+        observed = []
+        host = self.transcript_host(observed)
+        self.fixture.controller.start('a')
+        host.tick()
+        self.backend.connected = False
+        host.observer.poll()
+        self.backend.connected = True
+        self.backend.event('thread/realtime/transcript/done', self.binding['target']['thread_id'],
+                           role='user', text='After disconnected gap')
+        self.assertEqual(host.observer.poll()['status'], 'coverage_gap')
+        self.assertEqual(observed, [])
+
     def test_realtime_disabled_by_default_without_any_controller_requests(self):
         def forbidden(*args, **kwargs):
             self.fail('Disabled realtime contacted the controller')
