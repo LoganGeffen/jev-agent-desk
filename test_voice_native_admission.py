@@ -4,7 +4,7 @@ import unittest
 
 import test_voice_transport as guarded
 from test_voice_switching import FakeMedia
-from team_runtime.voice_switching import Registry, SwitchRefused
+from team_runtime.voice_switching import Registry, SwitchRefused, TmuxVoiceDriver
 
 
 class NativeAdmissionTests(unittest.TestCase):
@@ -24,6 +24,10 @@ class NativeAdmissionTests(unittest.TestCase):
         def start(target):
             self.fixture.panes.validate(target)
             self.started.append(target)
+            if target.backend_mode == 'shared':
+                session = 'native-return-session'
+                self.fixture.backend.owners[target.thread_id] = session
+                self.fixture.backend.event('thread/realtime/started', target.thread_id, realtimeSessionId=session)
             self.fixture.panes.active_media.add(target.key)
             self.native.emit('ready', target)
 
@@ -36,6 +40,7 @@ class NativeAdmissionTests(unittest.TestCase):
 
         self.fixture.panes.start = start
         self.native.release = release
+        self.fixture.panes.stop_native = release
 
     def native_home_start(self, ready=True):
         session = 'native-home-session'
@@ -62,6 +67,9 @@ class NativeAdmissionTests(unittest.TestCase):
                              for _, params in self.fixture.backend.requests))
         result = self.controller.return_()
         self.assertEqual(result['owner'], self.home.label)
+        self.assertEqual(self.started, [self.worker, self.home])
+        self.assertFalse(self.controller.status()['audio']['controls_supported'])
+        self.assertFalse(any(method == 'thread/realtime/startIfIdle' for method, _ in self.fixture.backend.requests))
         self.assertEqual(result['return_context'], 'queued_for_backing')
         self.assertIn(self.worker.thread_id, self.fixture.backend.injected[-1][1])
         self.assertIn('native_read_session', self.fixture.backend.injected[-1][1])
@@ -106,6 +114,20 @@ class NativeAdmissionTests(unittest.TestCase):
         self.native.emit('ready', self.worker)
         self.assertEqual(self.controller.status()['status'], 'confirmed')
         self.assertEqual(self.started, [self.worker])
+
+    def test_native_stop_refuses_already_closed_helper_without_toggling_f8(self):
+        driver = TmuxVoiceDriver.__new__(TmuxVoiceDriver)
+        driver.validate = lambda target: {'thread_id': target.thread_id}
+        driver.active_media_processes = lambda target: set()
+        keys = []
+        driver._tmux = lambda *arguments: keys.append(arguments)
+        with self.assertRaises(SwitchRefused):
+            driver.stop_native(self.worker, '98:1')
+        self.assertEqual(keys, [])
+        driver.active_media_processes = lambda target: {'98:1'}
+        driver.stop_native(self.worker, '98:1')
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(keys[0][-1], 'F8')
 
     def test_native_controls_are_explicitly_unavailable(self):
         session = self.native_home_start()

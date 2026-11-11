@@ -189,17 +189,20 @@ class GuardedVoiceTransport:
         return starts[0] if starts else None
 
     def start(self, target: Target, session_id: str | None = None) -> None:
-        if target.backend_mode == 'standalone':
+        if target.backend_mode == 'standalone' or session_id is None:
             if not self.native_telemetry:
                 raise SwitchRefused('native_telemetry_unavailable', 'Native media readiness listener is unavailable.')
             self.panes.validate(target)
             if self.active_media_processes(target):
                 raise SwitchRefused('destination_has_media', 'The destination already owns media.')
             after, began = self.native_telemetry.sequence, time.monotonic()
-            self.native_pending[target.key] = {'after': after, 'began': began}
+            backend_after = self.backend.sequence
+            self.native_pending[target.key] = {'after': after, 'began': began, 'backend_after': backend_after}
             self.panes.start(target)
+            start = ({'_at': began, 'params': {}} if target.backend_mode == 'standalone' else
+                     self.backend.wait('thread/realtime/started', target.thread_id, backend_after, self.timeout))
             ready = self.native_telemetry.wait('ready', target, after, self.timeout, self.panes)
-            if not ready or not self.admit_native(target, {'_at': began, 'params': {}}, after=after):
+            if not start or not ready or not self.admit_native(target, start, after=after):
                 raise RuntimeError('Native F8 readiness not confirmed; never retry automatically')
             self.native_pending.pop(target.key, None)
             return
@@ -321,7 +324,11 @@ class GuardedVoiceTransport:
         pending = self.native_pending.get(target.key)
         if not pending:
             return None
-        audio = self.admit_native(target, {'_at': pending['began'], 'params': {}}, after=pending['after'])
+        start = ({'_at': pending['began'], 'params': {}} if target.backend_mode == 'standalone' else
+                 self.backend.wait('thread/realtime/started', target.thread_id, pending['backend_after'], 0))
+        if not start:
+            return None
+        audio = self.admit_native(target, start, after=pending['after'])
         if audio:
             self.native_pending.pop(target.key, None)
         return audio
@@ -400,6 +407,9 @@ class GuardedVoiceTransport:
             self.panes.validate(target)
             if native['identity'] != identity or identity not in self.panes.active_media_processes(target):
                 raise SwitchRefused('source_media_changed', 'The native media identity changed.')
+            if target.backend_mode == 'standalone':
+                self.panes.stop_native(target, identity)
+                return
             if target.backend_mode == 'shared':
                 result = self.backend.call('thread/realtime/stopIfSession', {
                     'threadId': target.thread_id, 'expectedRealtimeSessionId': native['session_id']}, timeout=self.timeout)

@@ -515,6 +515,12 @@ class TmuxVoiceDriver:
         if result.returncode:
             raise RuntimeError('voice key submission was not confirmed')
 
+    def stop_native(self, target: Target, identity: str) -> None:
+        self.validate(target)
+        if self.active_media_processes(target) != {identity}:
+            raise SwitchRefused('source_media_changed', 'The captured native voice helper is not the sole current owner.')
+        self._tmux(target, 'send-keys', '-t', target.pane_id, target.voice_key)
+
     def focus(self, target: Target) -> None:
         self.validate(target)
         self._tmux(target, 'select-window', '-t', f'{target.tmux_session}:{target.window_id}')
@@ -1157,7 +1163,8 @@ class VoiceSwitchController:
             state = self.store.begin(kind, source.key if source else None, target.key,
                                      backend_before, media_before)
             pending = state['pending']
-            if getattr(self.driver, 'guarded_transport', False) and target.backend_mode == 'shared':
+            native_tui = bool(getattr(self.driver, 'native_telemetry', None)) and target.key == self.home.key
+            if getattr(self.driver, 'guarded_transport', False) and target.backend_mode == 'shared' and not native_tui:
                 pending['session_id'] = str(uuid.uuid4())
                 self.store.transition(state, 'admitted')
             conflict = self._transition_conflict(state)
@@ -1371,6 +1378,8 @@ class VoiceSwitchController:
         if state['ownership'] != 'start_requested' or not pending:
             return
         target = self.registry.targets[pending['target_key']]
+        if target.backend_mode == 'shared' and target.key in getattr(self.driver, 'native_pending', {}):
+            self.driver.poll_native(target)
         started_seq = pending.get('started_seq')
         if pending.get('stage') == 'start_sent':
             if target.backend_mode == 'standalone':
