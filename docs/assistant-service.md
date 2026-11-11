@@ -174,8 +174,10 @@ Automatic realtime context publication remains disabled: the installed append
 method lacks atomic expected-session enforcement. Backing-history injection does
 not establish spontaneous realtime awareness. Existing subscription voice and
 native handoff to the backing agent remain in place. Laptop and phone experience
-require separate physical acceptance. Background analyst failures and source
-outages remain visible rather than being masked by successful polling.
+require separate physical acceptance. Source outages and incomplete review remain visible rather than being masked by
+successful polling. The WSL analyst uses a tool-free child command path to avoid
+the blocked system-bubblewrap startup probe, retaining read-only policy. Calendar
+reads carry the connector account identity required by the current tool schema.
 
 To deactivate, remove the assistant configuration and restart only its owning
 monitor. Preserve the additive tables and any newer user records. Restore a
