@@ -26,7 +26,7 @@ def load_service_config(path: Path) -> dict[str, Any]:
     required = {
         'db', 'socket', 'scope', 'poll_seconds', 'role_seconds', 'provider_timeout', 'sources'
     }
-    allowed = required | {'working_memory', 'supervision'}
+    allowed = required | {'working_memory', 'supervision', 'assistant'}
     if set(config) - allowed or required - set(config):
         raise ValueError(f'service config fields must include {sorted(required)}')
     if not isinstance(config['scope'], str) or not config['scope'].strip():
@@ -50,6 +50,64 @@ def load_service_config(path: Path) -> dict[str, Any]:
         config[field] = str(resolved.resolve())
     if config['db'] == config['socket']:
         raise ValueError('db and socket paths must differ')
+    assistant = config.get('assistant')
+    if assistant is not None:
+        if not isinstance(assistant, dict) or set(assistant) - {'socket', 'principal_id', 'model', 'worker_profiles', 'delegation', 'delegation_profiles'}:
+            raise ValueError('invalid assistant configuration')
+        for field in ('socket', 'principal_id'):
+            if not isinstance(assistant.get(field), str) or not assistant[field].strip():
+                raise ValueError(f'assistant {field} required')
+        assistant_path = Path(assistant['socket'])
+        if not assistant_path.is_absolute():
+            assistant_path = path.resolve().parent / assistant_path
+        assistant['socket'] = str(assistant_path.resolve())
+        if assistant['socket'] in {config['db'], config['socket']}:
+            raise ValueError('assistant socket must be distinct')
+        if 'model' in assistant and (not isinstance(assistant['model'], str) or not assistant['model']):
+            raise ValueError('assistant model must be a nonempty string')
+        def resolve_setting(settings, key):
+            value = settings.get(key)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f'assistant {key} must be a path string')
+            item = Path(value)
+            settings[key] = str((item if item.is_absolute() else path.resolve().parent / item).resolve())
+        for collection, fields, required_fields in (
+            ('worker_profiles', {'cwd', 'executable', 'model', 'system_prompt', 'tools'}, {'cwd', 'executable', 'model', 'system_prompt'}),
+            ('delegation_profiles', {'worktree', 'agent', 'model', 'effort', 'acceptance_criteria', 'review_required'},
+             {'worktree', 'agent', 'acceptance_criteria'}),
+        ):
+            profiles = assistant.get(collection, {})
+            if not isinstance(profiles, dict) or len(profiles) > 32:
+                raise ValueError('invalid assistant profiles')
+            for name, settings in profiles.items():
+                if not isinstance(name, str) or not name or not isinstance(settings, dict) or set(settings) - fields or required_fields - set(settings):
+                    raise ValueError('invalid assistant profile')
+                for key in ('cwd', 'executable', 'worktree'):
+                    if key in settings:
+                        resolve_setting(settings, key)
+                for key in ('model', 'system_prompt', 'agent', 'effort'):
+                    if key in settings and (not isinstance(settings[key], str) or not settings[key]):
+                        raise ValueError('invalid assistant profile text')
+                for key in ('tools', 'acceptance_criteria'):
+                    if key in settings and (not isinstance(settings[key], list) or any(not isinstance(v, str) or not v for v in settings[key])):
+                        raise ValueError('invalid assistant profile list')
+                if 'review_required' in settings and type(settings['review_required']) is not bool:
+                    raise ValueError('review_required must be boolean')
+        delegation = assistant.get('delegation')
+        if delegation is not None:
+            required_delegation = {'run_root', 'orchestration_root', 'agent_lead'}
+            if not isinstance(delegation, dict) or required_delegation - set(delegation) or set(delegation) - (required_delegation | {'agent_lead_config', 'max_heavyweight'}):
+                raise ValueError('invalid assistant delegation configuration')
+            if str(uuid.UUID(delegation['orchestration_root'])) != delegation['orchestration_root'] or uuid.UUID(delegation['orchestration_root']).version != 4:
+                raise ValueError('orchestration_root must be canonical UUIDv4')
+            for key in ('run_root', 'agent_lead', 'agent_lead_config'):
+                if key in delegation:
+                    resolve_setting(delegation, key)
+            cap = delegation.get('max_heavyweight', 2)
+            if type(cap) is not int or not 1 <= cap <= 2:
+                raise ValueError('max_heavyweight must be 1 or 2')
+        elif assistant.get('delegation_profiles'):
+            raise ValueError('delegation profiles require delegation configuration')
     supervision = config.get('supervision')
     if supervision is not None:
         if not isinstance(supervision, dict):
@@ -101,6 +159,12 @@ def run_service(
         if config.get('supervision'):
             from .supervision import BackgroundSupervisor
             supervisor = BackgroundSupervisor(runtime, config['supervision'], config['scope'])
+        assistant = None
+        if config.get('assistant'):
+            from .assistant_host import AssistantHost
+            assistant = AssistantHost(runtime,
+                UserPrincipal(config['assistant']['principal_id'], True, frozenset({config['scope']})),
+                {**config['assistant'], 'scope': config['scope']})
         monitor = TeamMonitor(
             runtime,
             source_factory(config),
@@ -110,6 +174,7 @@ def run_service(
             poll_seconds=config['poll_seconds'],
             role_seconds=config['role_seconds'],
             supervisor=supervisor,
+            assistant=assistant,
         )
         previous_handlers = {name: signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM)}
         for name in previous_handlers:

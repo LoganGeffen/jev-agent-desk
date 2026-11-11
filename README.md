@@ -22,6 +22,14 @@ This is a developer prototype for **Linux or WSL2**, using Linux `/proc` and tmu
 It is a local control service, not a hosted multi-user application. Anyone with
 access to its endpoint can interact with the attached terminals.
 
+## Integrated assistant service (opt-in)
+
+The monitor can now host a durable conversational assistant with native backing
+reasoning, scoped evidence retrieval, actual worker connections, delegated work,
+automatic attention and guarded native voice observation. See
+[configuration, ownership and tested boundaries](docs/assistant-service.md).
+Installed monitors and live voice sessions are not changed automatically.
+
 ## Continuous team monitor
 
 The separate `team_runtime` service polls configured sources, persists changed

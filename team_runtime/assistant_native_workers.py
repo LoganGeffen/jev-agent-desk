@@ -16,6 +16,9 @@ class NativeWorkerGateway:
             db.execute('''CREATE TABLE IF NOT EXISTS assistant_native_deliveries (
                 operation_id TEXT PRIMARY KEY, target_id TEXT NOT NULL, digest TEXT NOT NULL,
                 status TEXT NOT NULL, queue_id TEXT, created_at REAL NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS assistant_native_turns (
+                thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+                PRIMARY KEY (thread_id,turn_id))''')
 
     def bind(self, target):
         self.driver.validate(target)
@@ -82,6 +85,11 @@ class NativeWorkerGateway:
             raise ValueError('Invalid cursor')
         with self.backend.condition:
             rows = [dict(row) for row in self.backend.events if row['_seq'] > after][:100]
+        with self.runtime.lock:
+            deliveries = self.runtime.connection.execute(
+                'SELECT operation_id FROM assistant_native_deliveries WHERE target_id=? ORDER BY created_at DESC LIMIT 1000',
+                (target.key,)).fetchall()
+        clients = {str(uuid.uuid5(uuid.NAMESPACE_URL, row['operation_id'])): row['operation_id'] for row in deliveries}
         events = []
         for row in rows:
             params = row.get('params', {})
@@ -89,19 +97,31 @@ class NativeWorkerGateway:
                 continue
             method = row['method']
             item = params.get('item', {})
+            turn_id = params.get('turnId') or params.get('turn', {}).get('id')
+            client_id = item.get('clientId') or item.get('client_id')
+            if turn_id and client_id in clients:
+                with self.runtime._transaction() as db:
+                    db.execute('INSERT OR IGNORE INTO assistant_native_turns VALUES (?,?,?)',
+                               (target.thread_id, turn_id, clients[client_id]))
+            with self.runtime.lock:
+                related = self.runtime.connection.execute(
+                    'SELECT operation_id FROM assistant_native_turns WHERE thread_id=? AND turn_id=?',
+                    (target.thread_id, turn_id)).fetchone() if turn_id else None
             text = None
             kind = None
             if method == 'item/completed' and item.get('type') == 'agentMessage':
-                kind, text = 'assistant', item.get('text', '')
+                kind = 'reply' if item.get('phase') in (None, 'final_answer') else 'progress'
+                text = item.get('text', '')
             elif method == 'item/completed' and item.get('type') == 'userMessage':
-                kind = 'user'
+                kind = 'progress'
                 text = '\n'.join(p.get('text', '') for p in item.get('content', []) if p.get('type') == 'text')
             elif method == 'turn/completed':
-                kind, text = 'result', params.get('turn', {}).get('status', 'unknown')
+                text = params.get('turn', {}).get('status', 'unknown')
+                kind = 'result' if text == 'completed' else 'blocked'
             if kind:
                 event_id = f"native:{self.connection_id}:{row['_seq']}"
                 events.append({'id': event_id, 'kind': kind, 'text': text,
-                               'evidence_ref': event_id, 'in_reply_to': params.get('turnId'),
+                               'evidence_ref': event_id, 'in_reply_to': related['operation_id'] if related else None,
                                'native_item_id': item.get('id')})
         self._target(binding)
         return {'status': 'ok', 'events': events,

@@ -511,16 +511,17 @@ class TeamRuntime:
         if scope not in principal.scopes:
             raise ScopeDenied(scope)
 
-    def record_user_intent(self, principal: UserPrincipal, scope: str, text: str, source_ref: str) -> dict[str, Any]:
+    def _record_user_intent_in(self, connection, principal, scope, text, source_ref):
         self._require_user(principal, scope)
         intent_id = _id('intent')
-        with self._transaction() as connection:
-            revision = self._advance_mandate(connection, scope)
-            connection.execute(
-                'INSERT INTO user_intents VALUES (?,?,?,?,?,?,?)',
-                (intent_id, scope, text, source_ref, principal.principal_id, revision, time.time()),
-            )
+        revision = self._advance_mandate(connection, scope)
+        connection.execute('INSERT INTO user_intents VALUES (?,?,?,?,?,?,?)',
+                           (intent_id, scope, text, source_ref, principal.principal_id, revision, time.time()))
         return {'intent_id': intent_id, 'mandate_revision': revision, 'text': text}
+
+    def record_user_intent(self, principal: UserPrincipal, scope: str, text: str, source_ref: str) -> dict[str, Any]:
+        with self._transaction() as connection:
+            return self._record_user_intent_in(connection, principal, scope, text, source_ref)
 
     def admit_correction(
         self,
@@ -629,6 +630,23 @@ class TeamRuntime:
             )
             self._advance_mandate(connection, scope)
         return {'commitment_id': commitment_id, 'scope': scope, 'text': text, 'status': 'open', 'revision': 1}
+
+    def revise_commitment(self, principal: UserPrincipal, commitment_id: str, text: str,
+                          expected_revision: int, source_ref: str) -> dict[str, Any]:
+        if not isinstance(text, str) or not text.strip() or len(text) > 500:
+            raise ValueError('commitment text must be nonempty and at most 500 characters')
+        with self._transaction() as connection:
+            row = connection.execute('SELECT * FROM commitments WHERE commitment_id=?', (commitment_id,)).fetchone()
+            if not row:
+                raise KeyError(commitment_id)
+            self._require_user(principal, row['scope'])
+            if row['revision'] != expected_revision or row['status'] != 'open':
+                raise StaleRevision('commitment revision changed or commitment is closed')
+            revision = expected_revision + 1
+            connection.execute('UPDATE commitments SET text=?,revision=?,source_ref=?,updated_at=? WHERE commitment_id=?',
+                               (text, revision, source_ref, time.time(), commitment_id))
+            self._advance_mandate(connection, row['scope'])
+        return {'commitment_id': commitment_id, 'scope': row['scope'], 'text': text, 'status': 'open', 'revision': revision}
 
     def close_commitment(
         self, principal: UserPrincipal, commitment_id: str, expected_revision: int

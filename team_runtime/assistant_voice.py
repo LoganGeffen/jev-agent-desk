@@ -173,7 +173,8 @@ class AssistantVoiceBridge:
                         and item['basis'] == current and item['state'] in ('generated', 'started'))
             violation = state in ('started', 'completed') and (not admitted
                         or (state == 'completed' and item['state'] != 'started'))
-            result = self.service.record_playback(self.conversation_id, rendition_event_id, state, request_id)
+            observe = getattr(self.service, 'observe_playback', self.service.record_playback)
+            result = observe(self.conversation_id, rendition_event_id, state, request_id)
             if item['state'] not in ('interrupted', 'failed'):
                 item['state'] = state
             return {'event': result, 'admission_violation': violation}

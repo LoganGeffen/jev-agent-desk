@@ -49,6 +49,10 @@ FLAG_STATES = {'blocked', 'at_risk', 'clear'}
 TEXT_LIMIT = 1200
 
 CHANGE_SCHEMAS = [
+    {'type': 'object', 'properties': {'kind': {'const': 'revise_commitment'}, 'commitment_id': {'type': 'string'},
+                                      'text': {'type': 'string', 'maxLength': 500},
+                                      'expected_revision': {'type': 'integer', 'minimum': 1}},
+     'required': ['kind', 'commitment_id', 'text', 'expected_revision'], 'additionalProperties': False},
     {'type': 'object', 'properties': {'kind': {'const': 'commitment'}, 'text': {'type': 'string', 'maxLength': 500}},
      'required': ['kind', 'text'], 'additionalProperties': False},
     {'type': 'object', 'properties': {'kind': {'const': 'correction'}, 'key': {'type': 'string', 'maxLength': 120},
@@ -72,6 +76,15 @@ REPLY_SCHEMA = {
     'required': ['reply', 'changes', 'evidence_refs'],
     'additionalProperties': False,
 }
+ACTION_SCHEMA = {'anyOf': [
+    {'type': 'null'},
+    {'type': 'object', 'properties': {'kind': {'enum': ['select_worker', 'launch_worker']},
+        'worker': {'type': 'string'}, 'forward_original': {'type': 'boolean'}},
+     'required': ['kind', 'worker', 'forward_original'], 'additionalProperties': False},
+    {'type': 'object', 'properties': {'kind': {'const': 'delegate'},
+        'assignment': {'type': 'string'}, 'mission': {'type': 'string', 'maxLength': 4000}},
+     'required': ['kind', 'assignment', 'mission'], 'additionalProperties': False},
+]}
 
 
 class RequestConflict(TeamRuntimeError):
@@ -102,13 +115,27 @@ class WorkerGateway(Protocol):
 
 
 def decode_reply(value: Any) -> dict[str, Any]:
-    if not isinstance(value, Mapping) or set(value) != {'reply', 'changes', 'evidence_refs'}:
+    if not isinstance(value, Mapping) or not {'reply', 'changes', 'evidence_refs'} <= set(value) or set(value) - {'reply', 'changes', 'evidence_refs', 'attention', 'action'}:
         raise ValueError('reply must have exactly reply, changes and evidence_refs')
     if not isinstance(value['reply'], str) or not value['reply'].strip() or len(value['reply']) > 4000:
         raise ValueError('reply text must be nonempty and at most 4000 characters')
     refs = value['evidence_refs']
     if not isinstance(refs, list) or len(refs) > 32 or any(not isinstance(ref, str) for ref in refs):
         raise ValueError('invalid evidence_refs')
+    if value.get('attention', 'context') not in {'context', 'nudge'}:
+        raise ValueError('invalid attention classification')
+    action = value.get('action')
+    if action is not None:
+        if not isinstance(action, Mapping):
+            raise ValueError('invalid action')
+        if action.get('kind') in {'select_worker', 'launch_worker'}:
+            if set(action) != {'kind', 'worker', 'forward_original'} or not isinstance(action['worker'], str) or type(action['forward_original']) is not bool:
+                raise ValueError('invalid worker action')
+        elif action.get('kind') == 'delegate':
+            if set(action) != {'kind', 'assignment', 'mission'} or any(not isinstance(action[k], str) or not action[k].strip() for k in ('assignment', 'mission')) or len(action['mission']) > 4000:
+                raise ValueError('invalid delegation action')
+        else:
+            raise ValueError('unknown action')
     changes = value['changes']
     if not isinstance(changes, list) or len(changes) > 8:
         raise ValueError('invalid changes')
@@ -126,7 +153,8 @@ def decode_reply(value: Any) -> dict[str, Any]:
         if change['kind'] == 'flag_commitment' and change['state'] not in FLAG_STATES:
             raise ValueError('invalid commitment flag state')
         store.canonical(change)
-    return {'reply': value['reply'], 'changes': [dict(change) for change in changes], 'evidence_refs': list(refs)}
+    return {'reply': value['reply'], 'changes': [dict(change) for change in changes], 'evidence_refs': list(refs),
+            'attention': value.get('attention', 'context'), 'action': action}
 
 
 def _id(prefix: str) -> str:
@@ -146,6 +174,8 @@ class AssistantService:
         self.runtime = runtime
         self.provider = provider
         self.gateway = gateway
+        self.action_handler = None
+        self.context_enricher = None
         self.clock = clock
         self.tools = ConversationTools(runtime)
         self.source_freshness_seconds = source_freshness_seconds
@@ -336,7 +366,8 @@ class AssistantService:
         return [row | {'payload': json.loads(row['payload'])} for row in rows]
 
     def user_text(self, principal: UserPrincipal, conversation_id: str, text: str, request_id: str, *,
-                  modality: str = 'text') -> dict[str, Any]:
+                  modality: str = 'text', expected_recipient=None,
+                  expected_generation=None, _observe_only=False) -> dict[str, Any]:
         """Record the user's own words and route them to the current recipient."""
         conversation = self.conversation(conversation_id)
         self._authorize(principal, conversation)
@@ -345,22 +376,38 @@ class AssistantService:
         if modality not in MODALITIES:
             raise ValueError('modality must be text or voice_transcript')
         replay = self._claim(conversation_id, request_id, 'user_text',
-                             {'text': text, 'modality': modality, 'principal': principal.principal_id})
+                             {'text': text, 'modality': modality, 'principal': principal.principal_id,
+                              'expected_recipient': expected_recipient, 'expected_generation': expected_generation,
+                              'observe_only': _observe_only})
         if replay is not None:
             return replay
         event_id = _id('ae')
-        intent = self.runtime.record_user_intent(principal, conversation['scope'], text,
-                                                 f'assistant:{conversation_id}:{event_id}')
         with self._tx() as connection:
+            current = self.conversation(conversation_id)
+            if expected_recipient is not None and store.canonical(current['recipient']) != store.canonical(expected_recipient):
+                raise StaleRevision('Captured conversation recipient changed')
+            if expected_generation is not None and (current['recipient_generation'] or 0) != expected_generation:
+                raise StaleRevision('Captured recipient generation changed')
+            intent = self.runtime._record_user_intent_in(connection, principal, current['scope'], text,
+                                                         f'assistant:{conversation_id}:{event_id}')
             conversation = self._advance_basis(connection, self._conversation_in(connection, conversation_id))
             event = self._insert_event(connection, conversation, 'user_text', 'user', text=text,
                                        principal_id=principal.principal_id, event_id=event_id,
                                        payload={'modality': modality, 'intent_id': intent['intent_id'],
                                                 'mandate_revision': intent['mandate_revision'], 'request_id': request_id})
             self._finish(connection, conversation_id, request_id, {'status': 'in_progress', 'event_id': event_id})
+        if _observe_only:
+            return self._finish_now(conversation_id, request_id,
+                                    {'status': 'observed', 'event_id': event_id, 'dispatched': False})
         if conversation['recipient_target_id'] is None:
             return self._run_backing(principal, conversation_id, event, request_id, user_authority=True)
         return self._submit_to_worker(conversation_id, event, request_id)
+
+    def observe_user_text(self, principal, conversation_id, text, request_id, *,
+                          modality='voice_transcript', recipient=None, expected_generation=None):
+        return self.user_text(principal, conversation_id, text, request_id, modality=modality,
+                              expected_recipient=recipient, expected_generation=expected_generation,
+                              _observe_only=True)
 
     def consider(self, principal: UserPrincipal, conversation_id: str, note: str, request_id: str) -> dict[str, Any]:
         """Run a home turn triggered by evidence (not by the user); it cannot change user authority."""
@@ -399,12 +446,33 @@ class AssistantService:
 
     # ----- backing reasoning -------------------------------------------------
 
+    def _evidence_basis(self, connection, conversation):
+        terminal = connection.execute("SELECT coalesce(max(seq),0) FROM assistant_events WHERE conversation_id=? "
+            "AND kind IN ('worker_result','worker_blocked','worker_question')", (conversation['conversation_id'],)).fetchone()[0]
+        source = connection.execute("SELECT coalesce(max(rowid),0) FROM source_events WHERE scope=? "
+            "AND source_id NOT LIKE 'worker:%' AND source_id NOT LIKE 'assistant-worker:%'", (conversation['scope'],)).fetchone()[0]
+        health = tuple(tuple(row) for row in connection.execute(
+            "SELECT source_id,last_error FROM source_monitor_status WHERE scope=? "
+            "AND source_id NOT LIKE 'worker:%' AND source_id NOT LIKE 'assistant-worker:%' ORDER BY source_id", (conversation['scope'],)))
+        return terminal, source, health
+
     def _run_backing(self, principal: UserPrincipal, conversation_id: str, trigger: Mapping[str, Any],
                      request_id: str, *, user_authority: bool) -> dict[str, Any]:
+        result = self._run_backing_once(principal, conversation_id, trigger, request_id, user_authority=user_authority)
+        if result.get('stale_reasons') == ['new evidence arrived during inference']:
+            return self._run_backing_once(principal, conversation_id, trigger, request_id, user_authority=user_authority)
+        return result
+
+    def _run_backing_once(self, principal, conversation_id, trigger, request_id, *, user_authority):
         attempt_id = _id('attempt')
         with self._tx() as connection:
             conversation = self._conversation_in(connection, conversation_id)
             mandate = self._mandate_in(connection, conversation['scope'])
+            evidence_basis = self._evidence_basis(connection, conversation)
+            if trigger['basis_revision'] != conversation['basis_revision'] or conversation['recipient_target_id'] is not None:
+                return self._finish(connection, conversation_id, request_id,
+                    {'status': 'stale', 'event_id': trigger['event_id'], 'deliverable': False,
+                     'detail': 'Trigger was superseded before reasoning admission'})
             now = self.clock()
             connection.execute(
                 "INSERT INTO assistant_attempts VALUES (?,?,'backing',?,?,?,NULL,NULL,?,'running',NULL,NULL,?,?)",
@@ -429,46 +497,61 @@ class AssistantService:
                                     {'status': 'failed', 'event_id': trigger['event_id'], 'attempt_id': attempt_id,
                                      'failure_event_id': failed['event_id'], 'deliverable': False,
                                      'detail': 'no backing reply was produced; nothing was retried'})
-        with self._tx() as connection:
-            conversation = self._conversation_in(connection, conversation_id)
-            reasons = []
-            if conversation['basis_revision'] != turn.basis_revision:
-                reasons.append('conversation advanced during inference (new user turn, correction or recipient change)')
-            if conversation['recipient_target_id'] is not None:
-                reasons.append('recipient is no longer home')
-            if self._mandate_in(connection, conversation['scope']) != mandate:
-                reasons.append('scope decisions or commitments changed during inference')
-            stale = bool(reasons)
-            payload = {'attempt_id': attempt_id, 'proposed_changes': reply['changes'],
-                       'evidence_refs': reply['evidence_refs'], 'stale_reasons': reasons,
-                       'answered_basis_revision': turn.basis_revision, 'answered_mandate_revision': mandate,
-                       'user_authority': user_authority, 'context_window': context['context_window']}
-            reply_event = self._insert_event(connection, conversation, 'backing_reply', HOME, text=reply['reply'],
-                                             reply_to=trigger['event_id'], payload=payload,
-                                             status='stale' if stale else 'applying', recipient=(None, None))
-            connection.execute('UPDATE assistant_attempts SET status=?,result_event_id=?,updated_at=? WHERE attempt_id=?',
-                               ('stale' if stale else 'completed', reply_event['event_id'], self.clock(), attempt_id))
-        if stale:
-            for change in reply['changes']:
-                if change['kind'] == 'correction':
-                    self.runtime.propose_decision(
-                        conversation['scope'],
-                        DecisionProposal(change['key'], change['value'], f"assistant:{conversation_id}:{reply_event['event_id']}",
-                                         change['expected_revision']),
-                        'assistant-home', status='stale')
-            return self._finish_now(conversation_id, request_id, {
-                'status': 'stale', 'event_id': trigger['event_id'], 'reply_event_id': reply_event['event_id'],
-                'reply': reply['reply'], 'deliverable': False, 'stale_reasons': reasons, 'applied': [], 'rejected': []})
-        applied, rejected, proposed = self._apply_changes(principal, conversation, trigger, reply_event['event_id'],
-                                                          reply['changes'], user_authority)
-        status = 'current' if not rejected else 'unconfirmed'
-        with self._tx() as connection:
-            self._update_event(connection, reply_event['event_id'], status,
-                               payload | {'applied': applied, 'rejected': rejected, 'proposed': proposed})
-            return self._finish(connection, conversation_id, request_id, {
-                'status': 'answered' if status == 'current' else 'unconfirmed', 'event_id': trigger['event_id'],
-                'reply_event_id': reply_event['event_id'], 'reply': reply['reply'], 'deliverable': status == 'current',
-                'applied': applied, 'rejected': rejected, 'proposed': proposed})
+        with self.runtime.lock:
+            with self._tx() as connection:
+                conversation = self._conversation_in(connection, conversation_id)
+                reasons = []
+                if conversation['basis_revision'] != turn.basis_revision:
+                    reasons.append('conversation advanced during inference (new user turn, correction or recipient change)')
+                if conversation['recipient_target_id'] is not None:
+                    reasons.append('recipient is no longer home')
+                if self._mandate_in(connection, conversation['scope']) != mandate:
+                    reasons.append('scope decisions or commitments changed during inference')
+                if self._evidence_basis(connection, conversation) != evidence_basis:
+                    reasons.append('new evidence arrived during inference')
+                stale = bool(reasons)
+                payload = {'attempt_id': attempt_id, 'proposed_changes': reply['changes'],
+                           'evidence_refs': reply['evidence_refs'], 'stale_reasons': reasons,
+                           'answered_basis_revision': turn.basis_revision, 'answered_mandate_revision': mandate,
+                           'user_authority': user_authority, 'context_window': context['context_window'], 'attention': reply['attention'],
+                           'provider_identity': getattr(self.provider, 'last_run', None)}
+                reply_event = self._insert_event(connection, conversation, 'backing_reply', HOME, text=reply['reply'],
+                                                 reply_to=trigger['event_id'], payload=payload,
+                                                 status='stale' if stale else 'applying', recipient=(None, None))
+                connection.execute('UPDATE assistant_attempts SET status=?,result_event_id=?,updated_at=? WHERE attempt_id=?',
+                                   ('stale' if stale else 'completed', reply_event['event_id'], self.clock(), attempt_id))
+            if stale:
+                for change in reply['changes']:
+                    if change['kind'] == 'correction':
+                        self.runtime.propose_decision(
+                            conversation['scope'],
+                            DecisionProposal(change['key'], change['value'], f"assistant:{conversation_id}:{reply_event['event_id']}",
+                                             change['expected_revision']),
+                            'assistant-home', status='stale')
+                return self._finish_now(conversation_id, request_id, {
+                    'status': 'stale', 'event_id': trigger['event_id'], 'reply_event_id': reply_event['event_id'],
+                    'reply': reply['reply'], 'deliverable': False, 'stale_reasons': reasons, 'applied': [], 'rejected': []})
+            applied, rejected, proposed = self._apply_changes(principal, conversation, trigger, reply_event['event_id'],
+                                                              reply['changes'], user_authority)
+            action_result = None
+            if reply['action'] is not None:
+                if not user_authority or self.action_handler is None or rejected:
+                    rejected.append({'kind': 'action', 'error': 'NotAuthorized'})
+                else:
+                    try:
+                        action_result = self.action_handler(principal, conversation, trigger, reply['action'])
+                    except Exception as error:
+                        rejected.append({'kind': 'action', 'error': type(error).__name__})
+            status = 'current' if not rejected else 'unconfirmed'
+            with self._tx() as connection:
+                self._update_event(connection, reply_event['event_id'], status,
+                                   payload | {'applied': applied, 'rejected': rejected, 'proposed': proposed, 'action_result': action_result,
+                                          'published_mandate_revision': self._mandate_in(connection, conversation['scope'])})
+                return self._finish(connection, conversation_id, request_id, {
+                    'status': 'answered' if status == 'current' else 'unconfirmed', 'event_id': trigger['event_id'],
+                    'reply_event_id': reply_event['event_id'], 'reply': reply['reply'], 'deliverable': status == 'current',
+                    'applied': applied, 'rejected': rejected, 'proposed': proposed, 'attention': reply['attention'],
+                    'action_result': action_result})
 
     def _apply_changes(self, principal, conversation, trigger, reply_event_id, changes, user_authority):
         applied, rejected, proposed = [], [], []
@@ -492,6 +575,10 @@ class AssistantService:
                 elif change['kind'] == 'correction':
                     record = self.runtime.admit_correction(principal, scope, change['key'], change['value'], ref,
                                                            expected_revision=change['expected_revision'])
+                elif change['kind'] == 'revise_commitment':
+                    self._commitment_in_scope(change['commitment_id'], scope)
+                    record = self.runtime.revise_commitment(principal, change['commitment_id'], change['text'],
+                                                            change['expected_revision'], ref)
                 elif change['kind'] == 'close_commitment':
                     self._commitment_in_scope(change['commitment_id'], scope)
                     record = self.runtime.close_commitment(principal, change['commitment_id'], change['expected_revision'])
@@ -566,7 +653,8 @@ class AssistantService:
             return {'status': 'changed', 'detail': 'live worker identity differs from the captured binding'}
         if observed.get('status') not in {'live', 'gone', 'changed', 'unknown'}:
             return {'status': 'unknown', 'detail': 'gateway returned an unrecognized status'}
-        return {'status': observed['status'], 'detail': _clip(str(observed.get('detail', '')), 300)}
+        return {'status': observed['status'], 'detail': _clip(str(observed.get('detail', '')), 300),
+                **{key: observed[key] for key in ('activity', 'model', 'same_live_process') if key in observed}}
 
     def select_worker(self, principal: UserPrincipal, conversation_id: str, binding: Mapping[str, Any],
                       request_id: str) -> dict[str, Any]:
@@ -627,6 +715,27 @@ class AssistantService:
                                                 'to': HOME})
             return self._finish(connection, conversation_id, request_id, {'status': 'home', 'event_id': event['event_id']})
 
+    def forward_original(self, principal, conversation_id, trigger, request_id):
+        with self.runtime.lock:
+            conversation = self.conversation(conversation_id)
+            self._authorize(principal, conversation)
+            original = self._event(conversation_id, trigger['event_id'])
+            if original['kind'] != 'user_text' or original['principal_id'] != principal.principal_id:
+                raise AuthenticationRequired('original authenticated user event required')
+            if self._row("SELECT 1 FROM assistant_events WHERE conversation_id=? AND kind='user_text' AND seq>?",
+                         (conversation_id, original['seq'])):
+                raise StaleRevision('newer user input supersedes forwarding')
+            replay = self._claim(conversation_id, request_id, 'forward_original', original['event_id'])
+            if replay is not None:
+                return replay
+            if conversation['recipient_target_id'] is None:
+                raise ValueError('forwarding requires a selected worker')
+            with self._tx() as connection:
+                event = self._insert_event(connection, conversation, 'user_forward', 'user', text=original['text'],
+                    principal_id=principal.principal_id, reply_to=original['event_id'],
+                    payload={'original_event_id': original['event_id'], 'intent_id': original['payload']['intent_id']})
+            return self._submit_to_worker(conversation_id, event, request_id)
+
     def _submit_to_worker(self, conversation_id: str, event: Mapping[str, Any], request_id: str) -> dict[str, Any]:
         binding = self._binding(conversation_id, event['recipient_target_id'], event['recipient_generation'])
         reason = None
@@ -683,7 +792,7 @@ class AssistantService:
         """Collect new worker output for every active binding; output is stored as evidence, never authored here."""
         conversation = self.conversation(conversation_id)
         results = []
-        for binding in self._rows("SELECT * FROM assistant_bindings WHERE conversation_id=? AND status='active'",
+        for binding in self._rows("SELECT * FROM assistant_bindings WHERE conversation_id=?",
                                   (conversation_id,)):
             binding['binding'] = json.loads(binding['binding'])
             results.append(self._poll_one(conversation, binding))
@@ -696,6 +805,9 @@ class AssistantService:
         cursor = self.runtime.current_cursor(scope, source_id)
         error, fence, accepted, events, new_cursor = None, False, 0, [], cursor
         try:
+            if binding['status'] == 'fenced':
+                fence = True
+                raise RuntimeError('Worker binding is fenced; retained evidence can still be recovered')
             if self.gateway is None:
                 raise RuntimeError('no worker gateway configured')
             outcome = dict(self.gateway.poll(dict(binding['binding']), cursor))
@@ -710,11 +822,12 @@ class AssistantService:
                 events.append(item)
             if events and (not isinstance(new_cursor, str) or new_cursor == cursor):
                 raise ValueError('gateway returned events without advancing its cursor')
-            if events:
+            if isinstance(new_cursor, str) and new_cursor != cursor:
                 accepted = self.runtime.accept_batch(scope, source_id, cursor, new_cursor, [
                     SourceEvent(f"{source_id}:{item['id']}", item['id'], 1,
                                 {'kind': f"worker_{item['kind']}", 'text': item['text'], 'target_id': binding['target_id'],
-                                 'generation': binding['generation'], 'in_reply_to': item.get('in_reply_to')},
+                                 'generation': binding['generation'], 'in_reply_to': item.get('in_reply_to'),
+                                 'tools': [str(name)[:100] for name in item.get('payload', {}).get('tools', [])[:8]]},
                                 item.get('evidence_ref') or f"{source_id}:{item['id']}")
                     for item in events])
         except (CursorConflict, IntakeConflict, ValueError, RuntimeError) as failure:
@@ -724,6 +837,16 @@ class AssistantService:
             error = _clip(f'{type(failure).__name__}: {failure}', 300)
             events = []
         self.runtime.record_source_poll(scope, source_id, accepted_events=accepted, error=error, observed_at=self.clock())
+        retained = self._rows('''SELECT s.* FROM source_events s WHERE s.scope=? AND s.source_id=?
+            AND NOT EXISTS (SELECT 1 FROM assistant_events e WHERE e.conversation_id=?
+                            AND json_extract(e.payload,'$.source_event_id')=s.event_id)
+            ORDER BY s.accepted_at,s.rowid LIMIT 200''', (scope, source_id, conversation_id))
+        events = []
+        for row in retained:
+            payload = json.loads(row['payload'])
+            events.append({'id': row['item_id'], 'kind': payload['kind'].removeprefix('worker_'),
+                           'text': payload['text'], 'in_reply_to': payload.get('in_reply_to'),
+                           'evidence_ref': row['evidence_ref'], 'tools': payload.get('tools', [])})
         stored = []
         with self._tx() as connection:
             seq = connection.execute('SELECT coalesce(max(seq),0) FROM assistant_events WHERE conversation_id=?',
@@ -747,7 +870,7 @@ class AssistantService:
                     status='unacknowledged' if item['kind'] in ATTENTION_KINDS else 'received',
                     payload={'source_event_id': source_event_id, 'worker_event_id': item['id'],
                              'evidence_ref': item.get('evidence_ref') or source_event_id,
-                             'in_reply_to': item.get('in_reply_to'), 'binding': binding['binding']})
+                             'in_reply_to': item.get('in_reply_to'), 'tools': item.get('tools', []), 'binding': binding['binding']})
                 stored.append(event['event_id'])
         return summary | {'status': 'error' if error else 'ok', 'error': error, 'fenced': fence,
                           'accepted': accepted, 'stored_event_ids': stored, 'cursor': new_cursor if not error else cursor}
@@ -783,6 +906,22 @@ class AssistantService:
             raise
         with self._tx() as connection:
             conversation = self._conversation_in(connection, conversation_id)
+            if source['kind'] == 'backing_reply':
+                published = source['payload'].get('published_mandate_revision',
+                                                  source['payload'].get('answered_mandate_revision'))
+                if (source['basis_revision'] != conversation['basis_revision']
+                        or published != self._mandate_in(connection, conversation['scope'])
+                        or conversation['recipient_target_id'] is not None):
+                    raise StaleRevision('Reply no longer describes the current conversation')
+            else:
+                selected = (source['recipient_target_id'], source['recipient_generation']) == (
+                    conversation['recipient_target_id'], conversation['recipient_generation'])
+                home_notice = (conversation['recipient_target_id'] is None
+                               and source['kind'] in {'worker_result', 'worker_blocked', 'worker_question'}
+                               and source['status'] == 'unacknowledged'
+                               and source['basis_revision'] == conversation['basis_revision'])
+                if not selected and not home_notice:
+                    raise StaleRevision('Worker speech no longer belongs to current recipient or attention context')
             event = self._insert_event(connection, conversation, 'rendition', 'voice', text=text, reply_to=reply_event_id,
                                        status='generated', payload={'request_id': request_id, 'source_kind': source['kind']})
             return self._finish(connection, conversation_id, request_id, {'status': 'generated', 'event_id': event['event_id']})
@@ -808,6 +947,27 @@ class AssistantService:
         except (KeyError, ValueError) as error:
             self._refuse(conversation_id, request_id, error)
             raise
+
+    def observe_playback(self, conversation_id, event_id, state, request_id):
+        if state not in {'started', 'completed', 'interrupted', 'failed'}:
+            raise ValueError('Invalid playback observation')
+        replay = self._claim(conversation_id, request_id, 'playback_observation', [event_id, state])
+        if replay is not None:
+            return replay
+        with self._tx() as connection:
+            target = connection.execute('SELECT * FROM assistant_events WHERE event_id=? AND conversation_id=?',
+                                        (event_id, conversation_id)).fetchone()
+            if target is None or target['kind'] not in {'rendition', 'voice_utterance'}:
+                raise KeyError(event_id)
+            violation = state not in PLAYBACK_NEXT.get(target['status'], set())
+            if not violation:
+                self._update_event(connection, event_id, state)
+            conversation = self._conversation_in(connection, conversation_id)
+            event = self._insert_event(connection, conversation, 'playback_observation', 'voice',
+                reply_to=event_id, status='observed', payload={'observed_state': state,
+                'prior_state': target['status'], 'admission_violation': violation, 'request_id': request_id})
+            return self._finish(connection, conversation_id, request_id,
+                {'status': 'observed', 'event_id': event['event_id'], 'admission_violation': violation})
 
     def acknowledge(self, principal: UserPrincipal, conversation_id: str, event_id: str, request_id: str) -> dict[str, Any]:
         """Record the user's explicit acknowledgement of a result, notice or reply."""
@@ -837,11 +997,24 @@ class AssistantService:
         scope, now = conversation['scope'], self.clock()
 
         def compact(event):
-            return {key: event[key] for key in ('seq', 'event_id', 'kind', 'actor', 'status', 'reply_to', 'basis_revision',
+            result = {key: event[key] for key in ('seq', 'event_id', 'kind', 'actor', 'status', 'reply_to', 'basis_revision',
                                                  'recipient_target_id', 'recipient_generation', 'created_at')} | {
                 'text': _clip(event['text']), 'text_truncated': isinstance(event['text'], str) and len(event['text']) > TEXT_LIMIT}
+            if event['kind'] == 'playback_observation':
+                payload = event['payload']
+                if isinstance(payload, str):
+                    payload = json.loads(payload)
+                result['observation'] = payload
+            if event['kind'].startswith('worker_'):
+                payload = event['payload']
+                if isinstance(payload, str):
+                    payload = json.loads(payload)
+                if payload:
+                    result['evidence_ref'] = payload.get('evidence_ref')
+                    result['tools'] = payload.get('tools', [])
+            return result
 
-        recent = [compact(row | {'payload': None}) for row in self._rows(
+        recent = [compact(row) for row in self._rows(
             "SELECT * FROM assistant_events WHERE conversation_id=? AND kind NOT IN ('playback') ORDER BY seq DESC LIMIT ?",
             (conversation_id, self.recent_limit))][::-1]
         total_events = self._row('SELECT count(*) AS n FROM assistant_events WHERE conversation_id=?', (conversation_id,))['n']
@@ -861,13 +1034,14 @@ class AssistantService:
                                      AND e.kind IN ('worker_reply','worker_result','worker_blocked','worker_question')
                                      AND json_extract(e.payload,'$.in_reply_to')=a.operation_id)
                    ORDER BY a.created_at DESC LIMIT 8''', (conversation_id, binding['target_id'], binding['generation']))
-            exchange = [compact(row | {'payload': None}) for row in self._rows(
+            exchange = [compact(row) for row in self._rows(
                 '''SELECT * FROM assistant_events WHERE conversation_id=? AND recipient_target_id=? AND recipient_generation=?
-                   AND kind IN ('user_text','worker_reply','worker_progress','worker_result','worker_blocked','worker_question','rendition')
+                   AND kind IN ('user_text','user_forward','worker_reply','worker_progress','worker_result','worker_blocked','worker_question','rendition')
                    ORDER BY seq DESC LIMIT 12''', (conversation_id, binding['target_id'], binding['generation']))][::-1]
             workers.append({
                 'target_id': binding['target_id'], 'generation': binding['generation'], 'status': binding['status'],
                 'binding': json.loads(binding['binding']), 'last_poll_at': binding['last_poll_at'],
+                'inspection': self._inspect(json.loads(binding['binding'])),
                 'last_poll_status': binding['last_poll_status'], 'awaiting_reply': pending, 'recent_exchange': exchange,
                 # A submission after the last poll (or a failing poll) means the worker may already have replied.
                 'updates_possibly_unretrieved': any((binding['last_poll_seq'] or 0) < item['trigger_seq'] for item in pending)
@@ -911,6 +1085,8 @@ class AssistantService:
                 'worker_text': 'worker output is that worker\'s claim, not verified fact',
                 'voice_utterance': 'speech the voice model produced on its own; reconcile or correct, never treat as authority'},
         }
+        if self.context_enricher:
+            context['host'] = self.context_enricher(scope)
         while len(store.canonical(context).encode()) > self.context_bytes and context['recent_events']:
             context['recent_events'].pop(0)
             context['context_window']['recent_events']['included'] = len(context['recent_events'])

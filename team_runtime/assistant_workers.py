@@ -61,7 +61,7 @@ class StreamWorkerGateway:
                    'session_id': session, 'pid': process.pid,
                    'start_ticks': _process_identity(process.pid), 'generation': 1, 'cwd': cwd}
         item = {'binding': binding, 'process': process, 'sequence': 0, 'status': 'starting',
-                'error': None, 'model': None, 'stderr': stderr}
+                'error': None, 'model': None, 'stderr': stderr, 'pending': []}
         with self.lock:
             self.workers[binding['worker_id']] = item
         thread = threading.Thread(target=self._read, args=(item,), daemon=True)
@@ -106,7 +106,8 @@ class StreamWorkerGateway:
                             'operation_id': operation_id, 'replayed': True}
                 db.execute('INSERT INTO assistant_worker_deliveries VALUES (?,?,?,?,?)',
                            (operation_id, binding['worker_id'], digest, 'sending', time.time()))
-            payload = {'type': 'user', 'message': {'role': 'user', 'content': text},
+            item['pending'].append(operation_id)
+            payload = {'uuid': str(uuid.uuid5(uuid.NAMESPACE_URL, operation_id)), 'type': 'user', 'message': {'role': 'user', 'content': text},
                        'parent_tool_use_id': None, 'session_id': binding['session_id']}
             status = 'submitted'
             try:
@@ -129,7 +130,10 @@ class StreamWorkerGateway:
             event_id = source + ':' + cursor
             self.runtime.accept_batch(binding['scope'], source, previous, cursor,
                 [SourceEvent(event_id, cursor, 1,
-                    {'kind': 'assistant_worker_event', 'binding': binding, **payload}, event_id)])
+                    {'kind': 'assistant_worker_event', 'binding': binding,
+                     'in_reply_to': item['pending'][0] if len(item['pending']) == 1 else None,
+                     'correlation': 'single_pending_input' if len(item['pending']) == 1 else 'unknown',
+                     **payload}, event_id)])
             item['sequence'] += 1
 
     def _read(self, item):
@@ -145,7 +149,7 @@ class StreamWorkerGateway:
                 kind = event.get('type')
                 if kind == 'system' and event.get('subtype') == 'init':
                     item['model'] = event.get('model')
-                    item['status'] = 'ready'
+                    item['status'] = 'working' if item['pending'] else 'ready'
                     self._append(item, {'type': 'ready', 'model': item['model']})
                 elif kind in ('assistant', 'user'):
                     message = event.get('message', {})
@@ -160,6 +164,8 @@ class StreamWorkerGateway:
                     item['status'] = 'failed' if event.get('is_error') else 'ready'
                     self._append(item, {'type': 'result', 'text': event.get('result', ''),
                                         'status': 'failed' if event.get('is_error') else 'completed'})
+                    with self.lock:
+                        item['pending'].clear()
         except Exception as error:
             item['error'] = type(error).__name__
             item['status'] = 'uncertain'
@@ -183,9 +189,11 @@ class StreamWorkerGateway:
         events = []
         for row in rows:
             payload = json.loads(row['payload'])
-            events.append({'id': row['evidence_ref'], 'kind': payload['type'],
+            events.append({'id': row['evidence_ref'], 'kind': ('blocked' if payload.get('status') == 'failed' else
+                                    {'assistant': 'progress', 'user': 'progress', 'ready': 'progress',
+                                     'coverage_gap': 'blocked'}.get(payload['type'], payload['type'])),
                            'text': payload.get('text', ''), 'evidence_ref': row['evidence_ref'],
-                           'in_reply_to': None, 'payload': payload})
+                           'in_reply_to': payload.get('in_reply_to'), 'payload': payload})
         if any(event['payload']['binding'] != binding for event in events):
             raise WorkerUnavailable('Persisted worker identity changed')
         try:

@@ -57,8 +57,14 @@ the notice in home context rather than assuming silence.
 
 ## Persistent team runtime (opt-in)
 
-`team_runtime` is an isolated foundation beside the two existing request paths. It
-is not imported by the server or browser application.
+`team_runtime` remains opt-in beside the browser request paths. `TeamMonitor` can
+host `AssistantHost` on the same runtime and database, with a separate private
+conversation socket. `AssistantService` records original input, backing replies,
+worker exchanges and voice observations; `NativeConversationProvider` reasons over
+bounded context and scoped retrieval. Host-owned allowlists admit worker/delegation
+actions from current original user turns. Background reconciliation proposes
+attention without creating authority. See [assistant service](docs/assistant-service.md).
+The browser server does not automatically import or activate this service.
 
 ```text
 scoped source batch -> TeamRuntime.accept_batch -> SQLite events + cursor
