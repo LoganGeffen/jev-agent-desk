@@ -263,6 +263,7 @@ def user_text(text):
                      'Codex, tmux and ss are required')
 class NativeDisposableSwitchTests(unittest.TestCase):
     guarded_transport = False
+    standalone_b = False
 
     def setUp(self):
         if subprocess.run(['codex', '--version'], capture_output=True, text=True).stdout.strip() != 'codex-cli 0.167.0':
@@ -393,7 +394,7 @@ env = {{ PYTHONPATH = {json.dumps(str(Path(__file__).resolve().parent))} }}
                                '#{pane_pid}\t#{pane_title}').stdout.strip()
             pid, title = output.split('\t', 1)
             last = process_identity(pid, title=title, codex_home=self.codex_home)
-            if last['thread_id'] == thread_id:
+            if last['thread_id'] and (thread_id is None or last['thread_id'] == thread_id):
                 return last
             time.sleep(.1)
         self.fail(f'native pane identity did not resolve: {last}')
@@ -411,17 +412,18 @@ env = {{ PYTHONPATH = {json.dumps(str(Path(__file__).resolve().parent))} }}
         self.addCleanup(setup.close)
         start = {'cwd': str(self.work), 'approvalPolicy': 'never', 'sandbox': 'danger-full-access'}
         a = setup.call('thread/start', dict(start))['thread']['id']
-        b = setup.call('thread/start', dict(start))['thread']['id']
+        b = None if self.standalone_b else setup.call('thread/start', dict(start))['thread']['id']
         setup.call('thread/name/set', {'threadId': a, 'name': 'synthetic-central'})
-        setup.call('thread/name/set', {'threadId': b, 'name': 'synthetic-phase-f'})
-        for thread_id, text in ((a, 'materialize A'), (b, 'materialize B')):
+        if b:
+            setup.call('thread/name/set', {'threadId': b, 'name': 'synthetic-phase-f'})
+        for thread_id, text in ([(a, 'materialize A'), (b, 'materialize B')] if b else [(a, 'materialize A')]):
             after = setup.sequence
             setup.call('turn/start', {'threadId': thread_id, 'input': user_text(text)})
             self.assertIsNotNone(setup.wait('turn/completed', thread_id, after, 10))
 
         base = [str(self.release / 'bin/codex'), '-c', 'tui.terminal_title=["session-id"]', 'resume']
         command_a = [*base, a, '--remote', f'unix://{self.backend_socket}']
-        command_b = [*base, b, '--remote', f'unix://{self.backend_socket}']
+        command_b = [*base[:-1], '--no-daemon', 'materialize B'] if self.standalone_b else [*base, b, '--remote', f'unix://{self.backend_socket}']
         self.tmux('new-session', '-d', '-s', 'main', '-n', 'A', '-x', '160', '-y', '50',
                   '-c', str(self.work), *command_a)
         self.tmux('new-window', '-d', '-t', 'main', '-n', 'B', '-c', str(self.work), *command_b)
@@ -431,6 +433,7 @@ env = {{ PYTHONPATH = {json.dumps(str(Path(__file__).resolve().parent))} }}
                  in (row.split('\t') for row in panes)}
         identity_a = self.wait_identity(found['A'][1], a)
         identity_b = self.wait_identity(found['B'][1], b)
+        b = identity_b['thread_id']
         self.assert_disposable_environment(found['A'][1])
         self.assert_disposable_environment(found['B'][1])
 
@@ -443,7 +446,7 @@ env = {{ PYTHONPATH = {json.dumps(str(Path(__file__).resolve().parent))} }}
             Target('a', 'Orchestrator', ('central',), a, str(self.work), 'shared',
                    str(self.tmux_socket), 'main', found['A'][0], found['A'][1],
                    identity_a['process'], str(self.codex_home)),
-            Target('b', 'Phase F', ('phase f',), b, str(self.work), 'shared',
+            Target('b', 'Phase F', ('phase f',), b, str(self.work), 'standalone' if self.standalone_b else 'shared',
                    str(self.tmux_socket), 'main', found['B'][0], found['B'][1],
                    identity_b['process'], str(self.codex_home)),
         ]
@@ -459,7 +462,7 @@ env = {{ PYTHONPATH = {json.dumps(str(Path(__file__).resolve().parent))} }}
                 'helper': str(helper), 'build_commit': '086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a',
                 'selection': {'microphone': None, 'speaker': None, 'channel': None},
                 'controls': {'microphoneMuted': False, 'speakerSuppressed': False},
-            }, timeout=10)
+            }, timeout=10, native_telemetry=media)
             self.addCleanup(driver.close)
             media = driver
         store = StateStore(self.root / 'voice-state.sqlite3')

@@ -147,6 +147,7 @@ class NativeHomeTranscriptObserver:
         with self.backend.condition:
             self.cursor = self.backend.sequence
         self.fence = None
+        self.pending_start = None
         self.gaps = ['No coverage before this subscription boundary']
         self.failed = False
 
@@ -172,9 +173,26 @@ class NativeHomeTranscriptObserver:
 
     def poll(self):
         if self.failed:
-            return self.status()
+            if not self.backend.connected:
+                return self.status()
+            with self.backend.condition:
+                starts = [e for e in self.backend.events if e['_seq'] > self.cursor
+                          and e.get('method') == 'thread/realtime/started'
+                          and e.get('params', {}).get('threadId') == self.support.thread_id
+                          and e.get('params', {}).get('realtimeSessionId')]
+            if not starts:
+                return self.status()
+            self.cursor = starts[-1]['_seq'] - 1
+            self.epoch = str(uuid.uuid4())
+            self.failed = False
+            self.pending_start = None
         try:
             self.support.gateway.inspect(self.support.binding)
+            if self.pending_start and not self.fence:
+                try:
+                    self.fence = self._confirmed(self.pending_start)
+                except ValueError:
+                    pass
             with self.backend.condition:
                 events = [dict(e) for e in self.backend.events if e['_seq'] > self.cursor][:256]
             for event in events:
@@ -187,11 +205,17 @@ class NativeHomeTranscriptObserver:
                 if method == 'thread/realtime/started':
                     if self.fence:
                         self._gap('Conflicting start ended previous attribution')
+                    self.pending_start = None
                     if home and params.get('realtimeSessionId'):
-                        self.fence = self._confirmed(params['realtimeSessionId'])
+                        self.pending_start = params['realtimeSessionId']
+                        try:
+                            self.fence = self._confirmed(self.pending_start)
+                        except ValueError:
+                            self._gap('Observed home start awaiting authenticated media readiness')
                     else:
                         self._gap('Non-home or unidentified realtime start')
                 elif home and method in ('thread/realtime/closed', 'thread/realtime/error'):
+                    self.pending_start = None
                     self._gap('Home realtime ended; coverage resumes only after a fresh observed start')
                 elif home and method == 'thread/realtime/transcript/done':
                     if not self.fence:

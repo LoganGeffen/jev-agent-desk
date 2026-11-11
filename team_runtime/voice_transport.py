@@ -118,7 +118,10 @@ class VoiceHelper:
 class GuardedVoiceTransport:
     guarded_transport = True
 
-    def __init__(self, backend: Any, panes: Any, config: dict[str, Any], timeout: float = 30):
+    def __init__(self, backend: Any, panes: Any, config: dict[str, Any], timeout: float = 30, native_telemetry=None):
+        self.native_telemetry = native_telemetry
+        self.native_calls = {}
+        self.native_pending = {}
         self.backend = backend
         self.panes = panes
         self.config = config
@@ -185,7 +188,21 @@ class GuardedVoiceTransport:
                 raise RuntimeError('voice session closed during media startup')
         return starts[0] if starts else None
 
-    def start(self, target: Target, session_id: str) -> None:
+    def start(self, target: Target, session_id: str | None = None) -> None:
+        if target.backend_mode == 'standalone':
+            if not self.native_telemetry:
+                raise SwitchRefused('native_telemetry_unavailable', 'Native media readiness listener is unavailable.')
+            self.panes.validate(target)
+            if self.active_media_processes(target):
+                raise SwitchRefused('destination_has_media', 'The destination already owns media.')
+            after, began = self.native_telemetry.sequence, time.monotonic()
+            self.native_pending[target.key] = {'after': after, 'began': began}
+            self.panes.start(target)
+            ready = self.native_telemetry.wait('ready', target, after, self.timeout, self.panes)
+            if not ready or not self.admit_native(target, {'_at': began, 'params': {}}, after=after):
+                raise RuntimeError('Native F8 readiness not confirmed; never retry automatically')
+            self.native_pending.pop(target.key, None)
+            return
         self.validate(target)
         if self.active_media_processes(target):
             raise SwitchRefused('destination_has_media', 'The destination already owns media.')
@@ -256,6 +273,11 @@ class GuardedVoiceTransport:
 
     def ready_is_current(self, target: Target, ready: dict[str, Any]) -> bool:
         with self.condition:
+            native = self.native_calls.get(target.key)
+            if native:
+                return ((native['pid'], native['started']) == (ready.get('pid'), ready.get('started'))
+                        and self.panes.active_media_processes(target) == {native['identity']})
+        with self.condition:
             call = self.calls.get(target.key)
             return bool(call and call['target'] == target and call['ready']
                         and call['session_id'] == ready.get('session_id')
@@ -263,8 +285,77 @@ class GuardedVoiceTransport:
                         and call['helper'].started == ready.get('started')
                         and call['helper'].process.poll() is None)
 
+    def admit_native(self, target: Target, start: dict[str, Any], *, after=0) -> dict[str, Any] | None:
+        if not self.native_telemetry or target.key in self.calls:
+            return None
+        ready = self.native_telemetry.wait('ready', target, after, 0, self.panes)
+        while ready:
+            newer = self.native_telemetry.wait('ready', target, ready['_seq'], 0, self.panes)
+            if not newer:
+                break
+            ready = newer
+        if not ready or ready.get('_at', 0) < start['_at']:
+            return None
+        identity = f"{ready['pid']}:{ready['started']}"
+        if self.panes.active_media_processes(target) != {identity}:
+            return None
+        session = start['params'].get('realtimeSessionId')
+        if not session and target.backend_mode != 'standalone':
+            return None
+        with self.condition:
+            previous = self.native_calls.get(target.key)
+            if previous and previous['identity'] == identity and (previous['session_id'] != session
+                    or previous.get('start_seq') != start.get('_seq')):
+                return None
+            if not previous or previous['identity'] != identity:
+                call = {'target': target, 'identity': identity, 'session_id': session,
+                        'pid': ready['pid'], 'started': ready['started'], 'native_after': ready['_seq'],
+                        'start_seq': start.get('_seq')}
+                self.native_calls[target.key] = call
+                self.events.append({'event': 'ready', 'target': target.key, 'session_id': session,
+                                    'pid': ready['pid'], 'started': ready['started'], '_seq': len(self.events) + 1})
+                self.condition.notify_all()
+            return self.audio_controls_status(target)
+
+    def poll_native(self, target):
+        pending = self.native_pending.get(target.key)
+        if not pending:
+            return None
+        audio = self.admit_native(target, {'_at': pending['began'], 'params': {}}, after=pending['after'])
+        if audio:
+            self.native_pending.pop(target.key, None)
+        return audio
+
+    def _sync_native_closed(self):
+        if not self.native_telemetry:
+            return
+        with self.condition:
+            calls = list(self.native_calls.values())
+        for call in calls:
+            try:
+                closed = self.native_telemetry.wait('closed', call['target'], call['native_after'], 0, self.panes)
+            except (SwitchRefused, OSError):
+                continue
+            gone = getattr(self.native_telemetry, 'process_gone', lambda identity: False)(call['identity'])
+            if gone or (closed and (closed['pid'], closed['started']) == (call['pid'], call['started'])):
+                with self.condition:
+                    if self.native_calls.get(call['target'].key) is call:
+                        del self.native_calls[call['target'].key]
+                        self.events.append({'event': 'closed', 'target': call['target'].key,
+                                            'session_id': call['session_id'], 'pid': call['pid'],
+                                            'started': call['started'], '_seq': len(self.events) + 1,
+                                            'proof': 'process_exit' if gone else 'authenticated_closed'})
+                        self.condition.notify_all()
+
     def audio_controls_status(self, target: Target) -> dict[str, Any] | None:
         with self.condition:
+            native = self.native_calls.get(target.key)
+            if native:
+                if native['identity'] not in self.panes.active_media_processes(target):
+                    return None
+                return {'session_id': native['session_id'], 'helper_identity': native['identity'],
+                        'controls': {}, 'controls_supported': False, 'uncertain': False,
+                        'scope': 'native_tui_media_readiness_observed_controls_owned_by_tui'}
             call = self.calls.get(target.key)
             if not call or not call['ready']:
                 return None
@@ -304,6 +395,23 @@ class GuardedVoiceTransport:
 
     def release(self, target: Target, identity: str) -> None:
         with self.condition:
+            native = self.native_calls.get(target.key)
+        if native:
+            self.panes.validate(target)
+            if native['identity'] != identity or identity not in self.panes.active_media_processes(target):
+                raise SwitchRefused('source_media_changed', 'The native media identity changed.')
+            if target.backend_mode == 'shared':
+                result = self.backend.call('thread/realtime/stopIfSession', {
+                    'threadId': target.thread_id, 'expectedRealtimeSessionId': native['session_id']}, timeout=self.timeout)
+                if result.get('stopped') is not True:
+                    raise SwitchRefused('source_session_changed', 'Native session no longer matches.')
+            try:
+                self.native_telemetry.release(target, identity)
+            except SwitchRefused:
+                if not getattr(self.native_telemetry, 'process_gone', lambda value: False)(identity):
+                    raise
+            return
+        with self.condition:
             call = self.calls.get(target.key)
         if not call or call['helper'].identity != identity:
             raise SwitchRefused('source_media_changed', 'The confirmed media owner is no longer available.')
@@ -332,6 +440,7 @@ class GuardedVoiceTransport:
 
     def _poll(self) -> None:
         while not self.stopped.wait(.2):
+            self._sync_native_closed()
             with self.condition:
                 calls = [c for c in self.calls.values() if c['ready']]
             for call in calls:

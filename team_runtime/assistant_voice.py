@@ -95,8 +95,8 @@ class AssistantVoiceBridge:
             self.recipient = current['recipient'], current['recipient_generation']
             self.replies.clear()
             self.renditions.clear()
-            self.suppressed = audio['controls']['speakerSuppressed'] if audio else True
-            self.control_uncertain = audio is None
+            self.suppressed = audio.get('controls', {}).get('speakerSuppressed', True) if audio else True
+            self.control_uncertain = audio is None or not audio.get("controls_supported", True)
             gaps = []
             if mode == 'native_observer':
                 gaps.append('Native transcript completeness and playback coverage require host observation')

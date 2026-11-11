@@ -133,6 +133,26 @@ class NativeContextSupportTests(unittest.TestCase):
         self.assertEqual(host.tick()['transcript']['status'], 'coverage_gap')
         self.assertEqual(observed, [])
 
+    def test_delayed_home_readiness_and_new_start_recover_observation(self):
+        observed = []
+        host = self.transcript_host(observed)
+        request = host.observer.controls.request
+        host.observer.controls.request = lambda *args: {'ok': True, 'result': {'status': 'conflict'}}
+        self.fixture.controller.start('a')
+        self.assertEqual(host.observer.poll()['status'], 'awaiting_home_start')
+        host.observer.controls.request = request
+        self.assertEqual(host.observer.poll()['status'], 'observing')
+        thread = self.binding['target']['thread_id']
+        self.backend.event('thread/realtime/transcript/done', thread, text='Missing role')
+        self.assertEqual(host.observer.poll()['status'], 'coverage_gap')
+        old_epoch = host.observer.epoch
+        self.fixture.controller.switch('b')
+        self.fixture.controller.switch('a')
+        self.backend.event('thread/realtime/transcript/done', thread, role='user', text='Fresh original')
+        self.assertEqual(host.observer.poll()['status'], 'observing')
+        self.assertNotEqual(host.observer.epoch, old_epoch)
+        self.assertEqual([e['text'] for e in observed], ['Fresh original'])
+
     def test_observer_disconnect_is_terminal(self):
         observed = []
         host = self.transcript_host(observed)

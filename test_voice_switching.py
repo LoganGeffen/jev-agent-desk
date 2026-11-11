@@ -426,11 +426,9 @@ class VoiceSwitchCase(unittest.TestCase):
         self.assertEqual(result['owner'], 'Phase F')
         self.assertEqual(result['detail']['reason'], 'voice_switched_focus_failed')
 
-    def test_standalone_writer_is_explicitly_unavailable(self):
-        standalone = Registry([target('b', mode='standalone')])
-        with self.assertRaises(SwitchRefused) as caught:
-            standalone.resolve('Phase F')
-        self.assertEqual(caught.exception.code, 'standalone_writer')
+    def test_standalone_registry_preserves_actual_writer_identity(self):
+        item = target('b', mode='standalone')
+        self.assertEqual(Registry([item]).resolve('Phase F'), item)
 
     def test_notice_is_queue_only_expires_first_and_never_injects_source_text(self):
         self.start_a()

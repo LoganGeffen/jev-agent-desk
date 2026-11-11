@@ -125,12 +125,6 @@ class Registry:
                 candidates=[target.label for target in self.targets.values()],
             )
         target = self.targets[key]
-        if target.backend_mode != 'shared':
-            raise SwitchRefused(
-                'standalone_writer',
-                f'{target.label} is owned by a standalone backend and cannot be switched through this controller.',
-                target=target.label,
-            )
         return target
 
 
@@ -739,6 +733,8 @@ class VoiceSwitchController:
         self.clock = clock
         self.lock = threading.RLock()
         self.home = registry.targets[home or next(iter(registry.targets))]
+        if getattr(driver, 'native_telemetry', None) and self.home.backend_mode == 'shared':
+            backend.validate(self.home)
         self.notice_policy = {**DEFAULT_NOTICE_POLICY, **(notice_policy or {})}
         if self.notice_policy['voice_mode'] not in {'aware', 'speak'}:
             raise ValueError('voice_mode must be aware or speak')
@@ -783,7 +779,10 @@ class VoiceSwitchController:
                     raise SwitchRefused('duplicate_target_identity', 'That conversation or pane is already registered.')
             targets = [*self.registry.targets.values(), *([] if existing else [target])]
             prospective = Registry(targets)
-            self.backend.validate(target)
+            if target.backend_mode == 'shared':
+                self.backend.validate(target)
+            elif not getattr(self.driver, 'native_telemetry', None):
+                raise SwitchRefused('native_telemetry_unavailable', 'Standalone voice needs native readiness telemetry.')
             self.driver.validate(target)
             if existing is None:
                 admitted = self.store.setting('registered_targets', [])
@@ -835,6 +834,7 @@ class VoiceSwitchController:
         return {
             'status': state['ownership'], 'generation': state['generation'],
             'owner': owner.label if owner else None,
+            'ownership_scope': ('native_media_only' if owner and owner.backend_mode == 'standalone' else 'shared_backend'),
             'return_to': [self.registry.targets[key].label for key in state['return_stack']],
             'pending': ({key: value for key, value in pending.items()
                          if key not in {
@@ -986,7 +986,7 @@ class VoiceSwitchController:
                          detail={'reason': 'owned_media_closed'})
             self.store.save(state)
         if not newer:
-            return state
+            return self._admit_native_home(state)
         state['last_backend_seq'] = max(event['_seq'] for event in newer)
         started = [event for event in newer if event['method'] == 'thread/realtime/started']
         closed = [event for event in newer if event['method'] == 'thread/realtime/closed']
@@ -1005,6 +1005,36 @@ class VoiceSwitchController:
                 detail={'reason': 'owner_closed_out_of_band'},
             )
         self.store.save(state)
+        return self._admit_native_home(state)
+
+    def _admit_native_home(self, state):
+        admit = getattr(self.driver, 'admit_native', None)
+        if (not admit or state.get('pending') or state['ownership'] == 'confirmed'
+                or self.backend.active != {self.home.thread_id}):
+            return state
+        starts = self._started_events(0)
+        if not starts or starts[-1]['params'].get('threadId') != self.home.thread_id:
+            return state
+        start = starts[-1]
+        if any(e['_seq'] > start['_seq'] and e['method'] in ('thread/realtime/closed', 'thread/realtime/error')
+               and e['params'].get('threadId') == self.home.thread_id for e in self.backend.events):
+            return state
+        self.backend.validate(self.home)
+        self.driver.validate(self.home)
+        audio = admit(self.home, start)
+        if not audio:
+            return state
+        if (self.backend.active != {self.home.thread_id}
+                or self._started_events(0)[-1]['_seq'] != start['_seq']
+                or any(e['_seq'] > start['_seq'] and e['method'] in ('thread/realtime/closed', 'thread/realtime/error')
+                       and e['params'].get('threadId') == self.home.thread_id for e in self.backend.events)):
+            return state
+        state['last_backend_seq'] = self.backend.sequence
+        state.update(ownership='confirmed', owner_key=self.home.key, generation=state['generation'] + 1,
+                     media_process=audio['helper_identity'], return_stack=[],
+                     detail={'reason': 'native_f8_readiness_admitted', 'session_id': audio['session_id'],
+                             'audio_controls': 'native_tui_only'})
+        self.store.transition(state, 'native_f8_admitted', state['detail'])
         return state
 
     def _started_events(self, after: int) -> list[dict[str, Any]]:
@@ -1030,7 +1060,9 @@ class VoiceSwitchController:
             return {**self._public(state), 'result': 'failed'}
         started = self._started_events(pending['backend_after'])
         session_id = pending.get('session_id')
-        if session_id:
+        if self.registry.targets[pending['target_key']].backend_mode == 'standalone':
+            conflicts = started
+        elif session_id:
             expected = [event for event in started
                         if event['params'].get('realtimeSessionId') == session_id
                         and event['params'].get('threadId') == self.registry.targets[pending['target_key']].thread_id]
@@ -1065,10 +1097,14 @@ class VoiceSwitchController:
         return {**self._public(state), 'result': 'conflict'}
 
     def _validate_transition(self, state: dict[str, Any], source: Target | None, target: Target) -> None:
-        self.backend.validate(target)
+        if target.backend_mode == 'shared':
+            self.backend.validate(target)
+        elif not getattr(self.driver, 'native_telemetry', None):
+            raise SwitchRefused('native_telemetry_unavailable', 'Standalone voice needs native readiness telemetry.')
         self.driver.validate(target)
         if source:
-            self.backend.validate(source)
+            if source.backend_mode == 'shared':
+                self.backend.validate(source)
             self.driver.validate(source)
         inspect = getattr(self.driver, 'active_media_processes', None)
         if inspect:
@@ -1113,7 +1149,7 @@ class VoiceSwitchController:
             state = self.store.begin(kind, source.key if source else None, target.key,
                                      backend_before, media_before)
             pending = state['pending']
-            if getattr(self.driver, 'guarded_transport', False):
+            if getattr(self.driver, 'guarded_transport', False) and target.backend_mode == 'shared':
                 pending['session_id'] = str(uuid.uuid4())
                 self.store.transition(state, 'admitted')
             conflict = self._transition_conflict(state)
@@ -1153,9 +1189,9 @@ class VoiceSwitchController:
                 conflict = self._transition_conflict(state)
                 if conflict:
                     return conflict
-                closed = self.backend.wait(
+                closed = (self.backend.wait(
                     'thread/realtime/closed', source.thread_id, backend_after, self.timeout,
-                )
+                ) if source.backend_mode == 'shared' else {'_seq': self.backend.sequence})
                 media_closed = self.media.wait(
                     'closed', source, media_after, min(self.timeout, 2), self.driver,
                 )
@@ -1168,7 +1204,7 @@ class VoiceSwitchController:
                     state.update(
                         ownership='uncertain', owner_key=None, pending=None, media_process=None,
                         last_backend_seq=self.backend.sequence, last_media_seq=self.media.sequence,
-                        detail={'reason': 'source_close_unconfirmed', 'backend_closed': bool(closed),
+                        detail={'reason': 'source_close_unconfirmed', 'backend_closed': bool(closed) if source.backend_mode == 'shared' else None,
                                 'media_closed': bool(media_closed)},
                     )
                     self.store.transition(state, 'stop_uncertain', state['detail'])
@@ -1224,9 +1260,9 @@ class VoiceSwitchController:
                 self.store.transition(state, 'start_requested', state['detail'])
                 return {**self._public(state), 'result': 'start_requested'}
 
-            started = self.backend.wait(
+            started = (self.backend.wait(
                 'thread/realtime/started', target.thread_id, pending['start_after'], self.timeout,
-            )
+            ) if target.backend_mode == 'shared' else {'_seq': self.backend.sequence})
             if not started:
                 state.update(
                     ownership='start_requested', owner_key=None, media_process=None,
@@ -1239,8 +1275,9 @@ class VoiceSwitchController:
                 self.store.transition(state, 'start_requested', state['detail'])
                 return {**self._public(state), 'result': 'start_requested'}
 
-            pending.update(stage='backend_started', started_seq=started['_seq'])
-            timing['backend_started'] = elapsed()
+            pending.update(stage='backend_started' if target.backend_mode == 'shared' else 'native_media_ready',
+                           started_seq=started['_seq'])
+            timing['backend_started' if target.backend_mode == 'shared' else 'native_media_ready'] = elapsed()
             state['last_backend_seq'] = started['_seq']
             state['pending'] = pending
             conflict = self._transition_conflict(state, started['_seq'])
@@ -1256,13 +1293,24 @@ class VoiceSwitchController:
                 state.update(
                     ownership='start_requested', owner_key=None, media_process=None,
                     last_media_seq=self.media.sequence,
-                    detail={'reason': 'device_readiness_unconfirmed', 'realtime_started': True},
+                    detail={'reason': 'device_readiness_unconfirmed', 'realtime_started': target.backend_mode == 'shared'},
                 )
                 self.store.transition(state, 'start_requested', state['detail'])
                 return {**self._public(state), 'result': 'start_requested', 'timing_ms': timing}
             timing['device_ready'] = elapsed()
             result = self._commit(state, target, ready)
             timing['committed'] = elapsed()
+            if result.get('result') == 'switched' and kind == 'return' and target.key == self.home.key and source:
+                try:
+                    self.backend.inject_notice(self.home,
+                        'Voice returned from the exact worker conversation ' + source.label +
+                        ' (thread ' + source.thread_id + '). This is routing evidence, not new user instructions. '
+                        'Retrieve its original recent history using native_read_session before answering work-state '
+                        'questions; preserve source uncertainty and distinguish voice transcript wrappers from '
+                        'literal user instructions. No worker summary or task completion is asserted here.')
+                    result['return_context'] = 'queued_for_backing'
+                except Exception:
+                    result['return_context'] = 'uncertain_no_retry'
             if result.get('result') == 'switched' and self.store.notices_awaiting_voice():
                 self._defer(self.notice_policy['speaking_grace_seconds'])
             return {**result, 'timing_ms': timing}
@@ -1291,7 +1339,7 @@ class VoiceSwitchController:
         conflict = self._transition_conflict(state, pending.get('started_seq'))
         if conflict:
             return conflict
-        if pending.get('session_id') and not self.driver.ready_is_current(target, ready):
+        if getattr(self.driver, 'guarded_transport', False) and not self.driver.ready_is_current(target, ready):
             self.driver.discard_media(target, pending['session_id'])
             state.update(
                 ownership='unknown', owner_key=None, pending=None, media_process=None,
@@ -1317,13 +1365,19 @@ class VoiceSwitchController:
         target = self.registry.targets[pending['target_key']]
         started_seq = pending.get('started_seq')
         if pending.get('stage') == 'start_sent':
-            started = self.backend.wait(
-                'thread/realtime/started', target.thread_id, pending['start_after'], 0,
-            )
+            if target.backend_mode == 'standalone':
+                if not self.driver.poll_native(target):
+                    return
+                started = {'_seq': self.backend.sequence}
+            else:
+                started = self.backend.wait(
+                    'thread/realtime/started', target.thread_id, pending['start_after'], 0,
+                )
             conflict = self._transition_conflict(state, started['_seq'] if started else None)
             if conflict or not started:
                 return
-            pending.update(stage='backend_started', started_seq=started['_seq'])
+            pending.update(stage='backend_started' if target.backend_mode == 'shared' else 'native_media_ready',
+                           started_seq=started['_seq'])
             state['last_backend_seq'] = started['_seq']
             state['pending'] = pending
             self.store.transition(state, 'backend_started')
@@ -1331,9 +1385,9 @@ class VoiceSwitchController:
         conflict = self._transition_conflict(state, started_seq)
         if conflict:
             return
-        closed = self.backend.wait(
+        closed = (self.backend.wait(
             'thread/realtime/closed', target.thread_id, started_seq or 0, 0,
-        )
+        ) if target.backend_mode == 'shared' else None)
         if closed:
             state.update(
                 ownership='no_owner', owner_key=None, pending=None, media_process=None,
@@ -1467,6 +1521,8 @@ class VoiceSwitchController:
             if remaining > 0:
                 return self._defer(remaining)
         owner = self.registry.targets[state['owner_key']]
+        if owner.backend_mode == 'standalone':
+            return {'voice_held': 'native_media_only_context_unavailable'}
         speaking = getattr(self.backend, 'last_speaking', lambda _target: None)(owner)
         if speaking is None:
             return {'voice_held': 'activity_unknown'}
@@ -1660,8 +1716,10 @@ def build_service(config_path: Path) -> tuple[ControlService, list[Any]]:
         driver = TmuxVoiceDriver(config['expected_codex_version'])
         if config['version'] == 3:
             from .voice_transport import GuardedVoiceTransport
+            native_telemetry = MediaTelemetry(Path(config['telemetry_socket']))
+            resources.append(native_telemetry)
             driver = GuardedVoiceTransport(backend, driver, config['transport'],
-                                           config['transition_timeout'])
+                                           config['transition_timeout'], native_telemetry=native_telemetry)
             media = driver
         else:
             media = MediaTelemetry(Path(config['telemetry_socket']))
