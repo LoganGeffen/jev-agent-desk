@@ -737,7 +737,8 @@ class VoiceSwitchController:
                  media: Any, *, timeout: float = 10, clock: Callable[[], float] = time.time,
                  recover: bool = True, home: str | None = None,
                  notice_policy: dict[str, Any] | None = None,
-                 schedule: Callable[[float, Callable[[], None]], None] | None = None):
+                 schedule: Callable[[float, Callable[[], None]], None] | None = None,
+                 intent_guard=None):
         self.registry = registry
         self.store = store
         self.backend = backend
@@ -746,6 +747,7 @@ class VoiceSwitchController:
         self.timeout = timeout
         self.clock = clock
         self.lock = threading.RLock()
+        self.intent_guard = intent_guard
         self.home = registry.targets[home or next(iter(registry.targets))]
         if getattr(driver, 'native_telemetry', None) and self.home.backend_mode == 'shared':
             backend.validate(self.home)
@@ -1157,6 +1159,7 @@ class VoiceSwitchController:
             def elapsed() -> int:
                 return round((time.monotonic() - began) * 1000)
 
+            intent = self.intent_guard.prepare(source) if source and self.intent_guard else None
             backend_before = self.backend.sequence
             media_before = self.media.sequence
             self._validate_transition(state, source, target)
@@ -1171,11 +1174,39 @@ class VoiceSwitchController:
             if conflict:
                 return conflict
 
+            def cancelled_before_effect():
+                if not source or not self.intent_guard:
+                    return None
+                try:
+                    self.intent_guard.check(source, intent)
+                except SwitchRefused as error:
+                    source_open = pending['stage'] == 'admitted' and error.code == 'switch_superseded'
+                    if source_open:
+                        try:
+                            self.driver.validate(source)
+                            source_open = pending['source_media'] in self.driver.active_media_processes(source)
+                        except SwitchRefused:
+                            source_open = False
+                    ownership = 'confirmed' if source_open else ('no_owner' if pending['stage'] == 'source_closed' else 'unknown')
+                    state.update(ownership=ownership,
+                                 owner_key=source.key if source_open else None,
+                                 media_process=pending['source_media'] if source_open else None,
+                                 pending=None, detail={'reason': error.code, 'source_preserved': source_open})
+                    self.store.transition(state, 'cancelled', state['detail'])
+                    return {**self._public(state), 'result': 'cancelled'}
+                return None
+
+            cancelled = cancelled_before_effect()
+            if cancelled:
+                return cancelled
             if source:
                 backend_after = self.backend.sequence
                 media_after = self.media.sequence
                 try:
                     self.driver.validate(source)
+                    cancelled = cancelled_before_effect()
+                    if cancelled:
+                        return cancelled
                     self.media.release(source, pending['source_media'])
                 except SwitchRefused as refused:
                     conflict = self._transition_conflict(state)
@@ -1234,6 +1265,9 @@ class VoiceSwitchController:
                 timing['source_closed'] = elapsed()
                 self.store.transition(state, 'source_closed')
 
+            cancelled = cancelled_before_effect()
+            if cancelled:
+                return cancelled
             pending.update(
                 stage='start_sent', start_after=self.backend.sequence,
                 start_media_after=self.media.sequence,
@@ -1741,9 +1775,11 @@ def build_service(config_path: Path) -> tuple[ControlService, list[Any]]:
         else:
             media = MediaTelemetry(Path(config['telemetry_socket']))
         resources.append(media)
+        from .voice_intent import NativeVoiceIntent
         controller = VoiceSwitchController(
             registry, store, backend, driver, media, timeout=config['transition_timeout'],
             home=config['home'], notice_policy=config['notice_policy'],
+            intent_guard=NativeVoiceIntent(driver),
         )
         service = ControlService(controller, Path(config['control_socket']))
         return service, list(reversed(resources))

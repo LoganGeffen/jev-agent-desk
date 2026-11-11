@@ -14,7 +14,9 @@ TOOLS = [
         'description': (
             'Move native Codex CLI voice to one registered real conversation only when the user '
             'explicitly asks to speak to it. Pass the requested registered name exactly. A result '
-            'of start_requested is not a completed switch.'
+            'of start_requested is not a completed switch. Honor the latest correction: if the user '
+            'says wait, never mind, or otherwise withdraws the request, do not call this tool. '
+            'Newer captured speech cancels before source closure; after closure the source cannot hear corrections.'
         ),
         'inputSchema': {
             'type': 'object',
@@ -31,7 +33,8 @@ TOOLS = [
         'name': 'voice_return',
         'description': (
             'Return native Codex CLI voice to the last committed conversation only when the user '
-            'explicitly asks to go back. A failed return preserves the return target.'
+            'explicitly asks to go back and has not withdrawn that request. Honor wait/never mind '
+            'and other corrections, including within the same utterance. A failed return preserves the return target.'
         ),
         'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
         'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False},

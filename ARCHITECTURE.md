@@ -12,14 +12,19 @@ private control service binds exact shared-app-server thread/cwd identities to e
 generations. It takes an exclusive process-lifetime lock, then persists one serialized lease transition and
 a return stack before effects.
 
-The old voice is released through a Linux pidfd that the controller opened when that exact media launcher
-reported readiness. The signal can reach only that process incarnation; if it has exited, nothing is
-signalled and the transition fails with `unknown` ownership. The launcher closes its media helper and Codex
-then stops its own realtime session. Neither the unconditioned thread-only stop RPC nor an F8 toggle is used
-for stopping. F8 is sent only to start the validated target pane. A switch commits only after the subscribed
-app-server connection observes the one expected target start and the target launcher reports transport,
-device and startup-control readiness. Any other start in the complete transition interval becomes a
-conflict. Focus follows commit; focus alone never changes the voice recipient.
+Native TUI calls are stopped through their validated pane's requested-stop lifecycle and started through
+that pane's F8 lifecycle, so the UI owns listening controls and visible transcripts. The controller checks
+exact thread/process identity and the sole captured media helper before sending the key. Guarded adapter
+calls retain exact-session RPC and owned-helper shutdown. A transition commits only after target start and
+media readiness are observed; focus alone never changes the recipient.
+
+Before switch/return, the controller reads the current source's canonical native history, matches the latest
+original user input to the recorded native tool turn and order, and leaves the source listening for a short
+settling interval. Newer original input cancels before source release or target start; original assistant
+speech cannot authorize or cancel the move. A source identity failure remains unknown rather than claiming
+the old call survived. This fences recorded corrections, not words still being transcribed. Same-utterance
+withdrawal still requires correct model interpretation. Once source audio closes, that source cannot hear
+further corrections during destination startup; no automatic return or restart is inferred.
 
 Unknown readiness is `start_requested`; an ambiguous F8 submission also stays `start_requested` and is
 never resent; only a refusal before the key is sent becomes `no_owner`. Stop uncertainty is `uncertain`.
