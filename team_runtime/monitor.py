@@ -191,14 +191,18 @@ class TeamMonitor:
                 self.supervisor.start()
             next_poll = 0.0
             next_supervision = 0.0
+            next_assistant = 0.0
             while not self.stop_event.is_set():
                 self.scheduler.collect_completed()
                 now = time.monotonic()
                 if now >= next_poll:
                     self._poll_sources()
-                    if self.assistant:
+                    if self.assistant and not self.assistant.native_state:
                         self.assistant.tick()
                     next_poll = now + self.poll_seconds
+                if self.assistant and self.assistant.native_state and time.monotonic() >= next_assistant:
+                    self.assistant.tick()
+                    next_assistant = time.monotonic() + 1
                 if self.supervisor and now >= next_supervision:
                     self.supervisor.tick()
                     next_supervision = now + self.supervisor.poll_seconds

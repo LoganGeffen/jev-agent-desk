@@ -104,7 +104,7 @@ class NativeConversationState:
             packet['omitted'][name] = len(values) > 3 or bool(team.get('context_window', {}).get(name, {}).get('next_before'))
         findings = team.get('findings', [])
         recent = [row for row in findings if row.get('created_at', 0) >= time.time()-6*3600]
-        packet['records']['findings'] = [{key: row.get(key) for key in ('record_id', 'text', 'evidence_refs')}
+        packet['records']['findings'] = [{key: row.get(key) for key in ('text', 'evidence_refs')}
             for row in recent[:3]]
         for row in packet['records']['findings']:
             row['text'] = (row['text'] or '')[:600]
