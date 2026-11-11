@@ -58,6 +58,10 @@ class NativeContextSupportTests(unittest.TestCase):
         self.snapshot['coverage'] = 'calendar current'
         adapter.tick()
         self.assertEqual(len(self.calls), 2)
+        delta = self.calls[-1][1]['items'][0]['content'][0]['text']
+        self.assertIn('calendar current', delta)
+        self.assertNotIn('Review fictional sample', delta)
+        self.assertIn('changes', delta)
 
     def test_lost_ack_blocks_retries_even_after_restart_and_new_snapshot(self):
         self.fail = True
