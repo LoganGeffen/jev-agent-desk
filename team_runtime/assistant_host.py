@@ -461,6 +461,8 @@ class AssistantHost:
         if self.native_state:
             observed = getattr(self, '_native_observed', {'observed_at': None, 'workers': {}, 'sessions': []})
             return self.native_state.view() | observed | {
+                'live_sessions': self.native_state.inventory.projection() if hasattr(self.native_state, 'inventory') else {'coverage': 'missing', 'sessions': []},
+                'sessions': self.native_state.inventory.summary() if hasattr(self.native_state, 'inventory') else [],
                 'native_connection': self.native_support.status() if self.native_support else None,
                 'session_read': 'Use assistant_host --action native_read_session with thread_id to read exact live session originals without resuming it.',
                 'errors': dict(self.errors)}
@@ -472,6 +474,8 @@ class AssistantHost:
                 if self.native_state.refresh:
                     self.native_state.refresh()
                 self.native_state.collect()
+                if hasattr(self.native_state, 'inventory'):
+                    self.native_state.inventory.sessions()
                 self._native_observed = {'observed_at': self.service.clock(), 'workers': self.worker_status(),
                     'sessions': self.native_state.inventory.summary() if hasattr(self.native_state, 'inventory') else []}
                 self.errors.pop('native_capture', None)

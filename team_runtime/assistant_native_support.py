@@ -30,7 +30,10 @@ class NativeContextSupport:
         encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
         if len(encoded.encode()) > 16000:
             raise ValueError('Native support snapshot exceeds 16000 bytes; provide bounded context')
-        digest = hashlib.sha256(encoded.encode()).hexdigest()
+        semantic = dict(snapshot)
+        if isinstance(snapshot.get('live_sessions'), dict):
+            semantic['live_sessions'] = {key: value for key, value in snapshot['live_sessions'].items() if key != 'observed_at'}
+        digest = hashlib.sha256(json.dumps(semantic, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
         self.gateway.inspect(self.binding)
         with self.runtime._transaction() as db:
             old = db.execute('SELECT digest,status,snapshot FROM assistant_native_context WHERE scope=? AND thread_id=?',

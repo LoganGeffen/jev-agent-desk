@@ -44,6 +44,17 @@ class NativeContextSupportTests(unittest.TestCase):
         return NativeContextSupport(self.runtime, self.gateway, self.binding, scope='fixture',
                                     context=lambda: self.snapshot, interval=0)
 
+    def test_session_scan_timestamp_does_not_inject_duplicate_but_identity_change_does(self):
+        self.snapshot['live_sessions'] = {'observed_at': 1, 'coverage': 'observed', 'sessions': [{'thread_id': 'first'}]}
+        adapter = self.adapter()
+        adapter.tick()
+        self.snapshot['live_sessions']['observed_at'] = 2
+        adapter.tick()
+        self.assertEqual(len(self.calls), 1)
+        self.snapshot['live_sessions']['sessions'][0]['thread_id'] = 'replacement'
+        adapter.tick()
+        self.assertEqual(len(self.calls), 2)
+
     def test_history_only_exact_binding_dedup_and_changed_context(self):
         adapter = self.adapter()
         self.assertEqual(adapter.tick()['status'], 'context_queued')

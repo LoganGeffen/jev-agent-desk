@@ -32,6 +32,15 @@ class NativeStateTests(unittest.TestCase):
         self.runtime.accept_batch('work', source, old, str(number), [SourceEvent(str(number), str(number), 1,
             {'kind': 'native_user_text', 'text': text}, f'native-user:{thread}/turn{number}/item/0')], _user_principal=self.user)
 
+    def test_native_packet_uses_same_session_projection_without_scanning(self):
+        from unittest.mock import Mock
+        projection = {'coverage': 'partial', 'observed_at': 12, 'sessions': [{'thread_id': 'current', 'activity': 'unknown'}]}
+        self.state.inventory = Mock()
+        self.state.inventory.projection.return_value = projection
+        self.assertEqual(self.state.packet()['live_sessions'], projection)
+        self.assertEqual(self.host.read_view()['live_sessions'], projection)
+        self.state.inventory.sessions.assert_not_called()
+
     def test_unadmitted_shared_subscription_retires_without_losing_history(self):
         with self.runtime._transaction() as db:
             for target, provider in [('old', 'codex-live'), ('other', 'claude-owned'), ('current', 'codex-live')]:

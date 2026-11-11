@@ -35,7 +35,50 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(rows[0]['parked'])
         self.assertTrue(rows[1]['parked'])
         self.assertEqual(rows[1]['access'], 'shared_live')
-        self.assertEqual(self.backend.call.call_args.args[0], 'thread/loaded/list')
+        self.assertIn('thread/loaded/list', [c.args[0] for c in self.backend.call.call_args_list])
+
+    def test_cold_error_and_stale_never_retain_apparently_current_rows(self):
+        self.assertEqual(self.inventory.projection()['coverage'], 'missing')
+        self.inventory.sessions()
+        self.inventory.clock = lambda: self.inventory.checked + 61
+        self.assertEqual(self.inventory.projection()['coverage'], 'stale')
+        self.assertEqual(self.inventory.projection()['sessions'], [])
+        with patch('team_runtime.assistant_native_inventory.tmux', side_effect=OSError('offline')):
+            with self.assertRaises(OSError):
+                self.inventory.sessions(fresh=True)
+        self.assertEqual(self.inventory.projection()['coverage'], 'unavailable')
+        self.assertEqual(self.inventory.projection()['sessions'], [])
+        self.assertIsNotNone(self.inventory.projection()['observed_at'])
+
+    def test_same_process_and_pane_new_thread_has_distinct_title_and_mismatch(self):
+        old = SimpleNamespace(key='ml', thread_id='old-thread', label='ML encoding',
+            pane_id='%9', process='99:123')
+        self.inventory.config['targets'].append(old)
+        def backend(method, args):
+            if method == 'thread/loaded/list':
+                return {'data': ['current-ml']}
+            return {'data': [{'id': 'current-ml', 'name': 'Element check-in', 'status': {'type': 'idle'}}]}
+        self.backend.call.side_effect = backend
+        self.inventory.sessions()
+        row = self.inventory.projection()['sessions'][0]
+        self.assertEqual(row['pane_label'], 'ML encoding')
+        self.assertEqual(row['conversation_title'], 'Element check-in')
+        self.assertEqual(row['target_binding'], 'mismatch')
+        self.assertEqual(row['activity'], 'idle')
+        self.assertIn('does not mean no obligations', self.inventory.projection()['semantics'])
+        self.assertEqual(self.inventory.projection()['sessions'][1]['activity'], 'unknown')
+
+    def test_same_process_and_pane_thread_change_replaces_observation(self):
+        with patch('team_runtime.assistant_native_inventory.process_identity', return_value={'process': '99:123', 'thread_id': 'before'}):
+            self.inventory.sessions(fresh=True)
+            before = self.inventory.projection()['sessions'][0]
+        with patch('team_runtime.assistant_native_inventory.process_identity', return_value={'process': '99:123', 'thread_id': 'after'}):
+            self.inventory.sessions(fresh=True)
+            after = self.inventory.projection()['sessions'][0]
+        self.assertEqual(before['pane'], after['pane'])
+        self.assertEqual(before['process'], after['process'])
+        self.assertNotEqual(before['thread_id'], after['thread_id'])
+        self.assertNotIn('before', json.dumps(self.inventory.projection()))
 
     def test_read_actual_standalone_original_without_resume_or_input(self):
         path = self.root/'rollout.jsonl'
@@ -56,7 +99,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(result['spoken_messages'][0]['realtime_session_id'], 'voice-1')
         self.assertNotEqual(result['messages'][0]['text'], result['spoken_messages'][0]['text'])
         self.assertFalse(result['resumed'])
-        self.assertTrue(all(c.args[0] == 'thread/loaded/list' for c in self.backend.call.call_args_list))
+        self.assertTrue(all(c.args[0] in {'thread/loaded/list', 'thread/list'} for c in self.backend.call.call_args_list))
 
 
 if __name__ == '__main__':

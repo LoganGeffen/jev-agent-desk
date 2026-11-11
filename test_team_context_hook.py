@@ -24,6 +24,21 @@ class ContextHookTests(unittest.TestCase):
         (self.root/'integration.json').write_text('{}')
         self.payload={'session_id':SESSION,'cwd':str(self.root),'hook_event_name':'UserPromptSubmit'}
 
+    def test_live_session_observation_reaches_hook_and_timestamp_only_is_semantic_noop(self):
+        from team_runtime.context_hook import semantic_hash
+        live = {'coverage': 'observed', 'observed_at': 1, 'sessions': [{'thread_id': 'actual', 'activity': 'unknown'}]}
+        def read(path, scope, tool, **kwargs):
+            return ({'scope': scope, 'mandate_revision': 1, 'conversation_support': {'live_sessions': live}}
+                    if tool == 'team_context' else {'scope': scope, 'sources': []})
+        with patch('team_runtime.context_hook.request', side_effect=read):
+            result = snapshot({'work': '/fixture'})
+        output, _ = build(self.profile, self.payload, {}, fetch=lambda _: result)
+        self.assertIn('actual', output['hookSpecificOutput']['additionalContext'])
+        self.assertEqual(result[0]['live_sessions']['sessions'][0]['thread_id'], 'actual')
+        self.assertEqual(result[0]['live_sessions']['coverage'], 'observed')
+        self.assertEqual(semantic_hash(live), semantic_hash(live | {'observed_at': 2}))
+        self.assertNotEqual(semantic_hash(live), semantic_hash(live | {'coverage': 'stale'}))
+
     def test_only_main_conversation_in_exact_project_gets_context(self):
         for change in ({'cwd':'/other'},{'agent_id':'child'},{'hook_event_name':'Stop'},{'session_id':'bad'}):
             with self.subTest(change=change):

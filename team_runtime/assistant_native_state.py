@@ -117,9 +117,7 @@ class NativeConversationState:
         for row in packet['worker_events']:
             row['text'] = (row['text'] or '')[:500]
         inventory = getattr(self, 'inventory', None)
-        if inventory:
-            packet['sessions'] = [{key: row[key] for key in ('label', 'pane', 'parked', 'access')}
-                for row in inventory.summary()]
+        packet['live_sessions'] = inventory.projection() if inventory else {'coverage': 'missing', 'sessions': []}
         while len(json.dumps(packet, ensure_ascii=False).encode()) > 6000:
             biggest = max(packet['records'], key=lambda key: len(json.dumps(packet['records'][key])))
             if not packet['records'][biggest]:
