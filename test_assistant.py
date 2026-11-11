@@ -277,6 +277,12 @@ class AssistantTest(unittest.TestCase):
         statuses = {row['generation']: row['status'] for row in self.service._rows(
             'SELECT generation,status FROM assistant_bindings WHERE conversation_id=?', (cid,))}
         self.assertEqual(statuses, {1: 'fenced', 2: 'active'})
+        polls = self.service.poll_workers(cid)
+        self.assertEqual([row['generation'] for row in polls], [2])
+        source = f'assistant-worker:{cid}:{ML_BINDING["target_id"]}:1'
+        self.runtime.record_source_poll(SCOPE, source, error='old failure')
+        self.assertEqual(self.runtime.source_polling_state(SCOPE, source), 'retired')
+        self.assertEqual(next(row for row in self.runtime.status(SCOPE)['sources'] if row['source_id'] == source)['last_error'], 'old failure')
 
     def test_uncertain_submission_is_not_retried(self):
         cid = self.service.open_conversation(USER, SCOPE, 'c3')['conversation_id']

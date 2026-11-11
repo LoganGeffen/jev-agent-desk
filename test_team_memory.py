@@ -54,6 +54,24 @@ class MemoryTests(unittest.TestCase):
         finding=self.runtime.memory_page('work','findings',query='e:0')['records'][0]
         self.assertEqual(finding['work_status'],'stale_mandate')
 
+    def test_current_grouped_pages_keep_latest_duplicates_and_total_before_cursor(self):
+        self.populate(1)
+        with self.runtime._transaction() as c:
+            c.execute("INSERT INTO work_commits VALUES ('w','t0',1,'owner',1,0,'committed','summary',1)")
+            for table, prefix in [('findings', 'f'), ('holes', 'h')]:
+                c.executemany(f'INSERT INTO {table} VALUES (?,?,?,?,?,?,?,?)',
+                    [(prefix+str(i), 'w', 't0', 'work', text, '[]', 1, 1)
+                     for i, text in enumerate(['duplicate', 'other', 'duplicate'])])
+        for collection in ('findings', 'holes'):
+            first = self.runtime.memory_page('work', collection, current_only=True, limit=1)
+            second = self.runtime.memory_page('work', collection, current_only=True, limit=1, before=first['next_before'])
+            self.assertEqual(first['total_matching'], 2)
+            self.assertEqual(second['total_matching'], 2)
+            self.assertEqual(first['records'][0]['record_id'], 3)
+            self.assertEqual(second['records'][0]['record_id'], 2)
+            self.assertIsNone(second['next_before'])
+            self.assertEqual(self.runtime.memory_page('work', collection)['total_matching'], 3)
+
     def test_search_processed_evidence_and_read_exact_original_in_chunks(self):
         text = ' Preserve\n this exact! ' + '長'*12000
         self.runtime.accept_batch('work','mail',None,'1',[SourceEvent('e','m',1,{'body':text},'mail:1')])

@@ -792,7 +792,7 @@ class AssistantService:
         """Collect new worker output for every active binding; output is stored as evidence, never authored here."""
         conversation = self.conversation(conversation_id)
         results = []
-        for binding in self._rows("SELECT * FROM assistant_bindings WHERE conversation_id=?",
+        for binding in self._rows("SELECT * FROM assistant_bindings WHERE conversation_id=? AND status='active'",
                                   (conversation_id,)):
             binding['binding'] = json.loads(binding['binding'])
             results.append(self._poll_one(conversation, binding))
@@ -991,7 +991,7 @@ class AssistantService:
 
     # ----- bounded context for reasoners -------------------------------------
 
-    def context_for(self, conversation_id: str, principal: UserPrincipal, *, trigger_event_id: str | None = None) -> dict[str, Any]:
+    def context_for(self, conversation_id: str, principal: UserPrincipal, *, trigger_event_id: str | None = None, include_team_context: bool = True) -> dict[str, Any]:
         conversation = self.conversation(conversation_id)
         self._authorize(principal, conversation)
         scope, now = conversation['scope'], self.clock()
@@ -1052,8 +1052,8 @@ class AssistantService:
             age = None if row['last_success_at'] is None else round(now - row['last_success_at'], 1)
             sources.append({'source_id': row['source_id'], 'last_poll_at': row['last_poll_at'],
                             'last_success_at': row['last_success_at'], 'success_age_seconds': age,
-                            'last_error': _clip(row['last_error'], 300),
-                            'fresh': row['last_error'] is None and age is not None and age <= self.source_freshness_seconds})
+                            'last_error': _clip(row['last_error'], 300), 'polling_state': row.get('polling_state', 'unknown'),
+                            'fresh': row.get('polling_state') != 'retired' and row['last_error'] is None and age is not None and age <= self.source_freshness_seconds})
         flags = self._rows(
             '''SELECT f.* FROM assistant_commitment_flags f JOIN commitments c ON c.commitment_id=f.commitment_id
                WHERE c.scope=? AND c.status='open' AND f.revision=(SELECT max(revision) FROM assistant_commitment_flags
@@ -1065,7 +1065,7 @@ class AssistantService:
         unacknowledged = [compact(row | {'payload': None}) for row in self._rows(
             "SELECT * FROM assistant_events WHERE conversation_id=? AND status='unacknowledged' ORDER BY seq DESC LIMIT 8",
             (conversation_id,))]
-        team = self.tools.call('team_context', {'scope': scope}, principal)
+        team = self.tools.call('team_context', {'scope': scope}, principal) if include_team_context else None
         context = {
             'conversation': {'conversation_id': conversation_id, 'scope': scope, 'basis_revision': conversation['basis_revision'],
                              'recipient': conversation['recipient'] if conversation['recipient'] == HOME else {
@@ -1085,7 +1085,7 @@ class AssistantService:
                 'worker_text': 'worker output is that worker\'s claim, not verified fact',
                 'voice_utterance': 'speech the voice model produced on its own; reconcile or correct, never treat as authority'},
         }
-        if self.context_enricher:
+        if include_team_context and self.context_enricher:
             context['host'] = self.context_enricher(scope)
         while len(store.canonical(context).encode()) > self.context_bytes and context['recent_events']:
             context['recent_events'].pop(0)

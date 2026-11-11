@@ -447,24 +447,36 @@ class AssistantHost:
             except Exception as error:
                 self.errors['worker:' + target.key] = type(error).__name__
 
+        self._retire_unadmitted_native()
+
+    def _retire_unadmitted_native(self):
+        with self.runtime._transaction() as db:
+            for row in db.execute("SELECT target_id,generation,binding FROM assistant_bindings WHERE conversation_id=? AND status='active'", (self.native_state.cid,)).fetchall():
+                binding = json.loads(row['binding'])
+                if binding.get('provider') == 'codex-live' and row['target_id'] not in self.workers:
+                    db.execute("UPDATE assistant_bindings SET status='fenced',last_poll_status=? WHERE conversation_id=? AND target_id=? AND generation=?",
+                        ('retired: exact shared native worker was not admitted on this host; retained history only', self.native_state.cid, row['target_id'], row['generation']))
+
     def read_view(self):
         if self.native_state:
-            try:
-                if self.native_state.refresh:
-                    self.native_state.refresh()
-                self.native_state.collect()
-                self.errors.pop('native_capture', None)
-            except Exception as error:
-                self.errors['native_capture'] = type(error).__name__
-            return self.native_state.view() | {'native_connection': self.native_support.status() if self.native_support else None,
-                'workers': self.worker_status(), 'sessions': self.native_state.inventory.summary() if hasattr(self.native_state, 'inventory') else [],
+            observed = getattr(self, '_native_observed', {'observed_at': None, 'workers': {}, 'sessions': []})
+            return self.native_state.view() | observed | {
+                'native_connection': self.native_support.status() if self.native_support else None,
                 'session_read': 'Use assistant_host --action native_read_session with thread_id to read exact live session originals without resuming it.',
                 'errors': dict(self.errors)}
         return self.native_state.view() if self.native_state else {'mode': 'application', **self.context()}
 
     def tick(self):
         if self.native_state:
-            self.native_state.collect()
+            try:
+                if self.native_state.refresh:
+                    self.native_state.refresh()
+                self.native_state.collect()
+                self._native_observed = {'observed_at': self.service.clock(), 'workers': self.worker_status(),
+                    'sessions': self.native_state.inventory.summary() if hasattr(self.native_state, 'inventory') else []}
+                self.errors.pop('native_capture', None)
+            except Exception as error:
+                self.errors['native_capture'] = type(error).__name__
             self.service.poll_workers(self.native_state.cid)
             self.awareness.refresh_coverage_notices()
             if self.native_support:

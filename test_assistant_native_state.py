@@ -32,6 +32,33 @@ class NativeStateTests(unittest.TestCase):
         self.runtime.accept_batch('work', source, old, str(number), [SourceEvent(str(number), str(number), 1,
             {'kind': 'native_user_text', 'text': text}, f'native-user:{thread}/turn{number}/item/0')], _user_principal=self.user)
 
+    def test_unadmitted_shared_subscription_retires_without_losing_history(self):
+        with self.runtime._transaction() as db:
+            for target, provider in [('old', 'codex-live'), ('other', 'claude-owned'), ('current', 'codex-live')]:
+                db.execute("INSERT INTO assistant_bindings VALUES (?,?,?,?,'active',NULL,NULL,NULL,?)",
+                    ('central', target, 1, json.dumps({'provider': provider}), 1))
+        self.host.workers['current'] = {'provider': 'codex-live'}
+        self.host._retire_unadmitted_native()
+        rows = {r['target_id']: r for r in self.host.service._rows('SELECT * FROM assistant_bindings')}
+        self.assertEqual(rows['old']['status'], 'fenced')
+        self.assertIn('retired:', rows['old']['last_poll_status'])
+        self.assertEqual(rows['other']['status'], 'active')
+        self.assertEqual(rows['current']['status'], 'active')
+        self.assertEqual(len(rows), 3)
+        self.assertFalse(self.provider.turns)
+
+    def test_read_uses_observed_state_without_refresh_or_duplicate_team_context(self):
+        from unittest.mock import patch
+        self.host.tick()
+        observed = self.host.read_view()['observed_at']
+        self.state.refresh = lambda: (_ for _ in ()).throw(RuntimeError('offline'))
+        with patch.object(self.runtime, 'context', side_effect=AssertionError('duplicate context read')):
+            self.assertEqual(self.host.read_view()['observed_at'], observed)
+        self.host.tick()
+        view = self.host.read_view()
+        self.assertEqual(view['observed_at'], observed)
+        self.assertEqual(view['errors']['native_capture'], 'RuntimeError')
+
     def test_observation_reuses_authority_and_never_runs_second_reasoner(self):
         self.capture(1, 'Remind me to review the chart')
         self.host.tick()

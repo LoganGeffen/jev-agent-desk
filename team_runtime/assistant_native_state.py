@@ -130,7 +130,7 @@ class NativeConversationState:
         return packet
 
     def view(self):
-        context = self.service.context_for(self.cid, self.principal)
+        context = self.service.context_for(self.cid, self.principal, include_team_context=False)
         context.pop('team_context', None)
         context.pop('host', None)
         latest = self.service._row("SELECT event_id,payload,basis_revision FROM assistant_events WHERE conversation_id=? "

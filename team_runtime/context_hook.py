@@ -87,10 +87,11 @@ def scope_context(scope, path):
         if context['scope'] != scope or status['scope'] != scope:
             raise ValueError('scope mismatch')
         return {'scope': scope, 'availability': 'available', 'mandate_revision': context['mandate_revision'],
-                'source_errors': sum(bool(s.get('last_error')) for s in status['sources']),
+                'source_errors': sum(bool(s.get('last_error')) for s in status['sources'] if s.get('polling_state') != 'retired'),
+                'retired_sources': [s['source_id'] for s in status['sources'] if s.get('polling_state') == 'retired'],
                 'source_health_complete': len(status['sources']) == status.get('context_window', {}).get('sources_total', len(status['sources']))
                     and all('last_error' in s and 'last_success_at' in s for s in status['sources']),
-                'oldest_success_at': min((s.get('last_success_at') or 0 for s in status['sources']), default=None),
+                'oldest_success_at': min((s.get('last_success_at') or 0 for s in status['sources'] if s.get('polling_state') != 'retired'), default=None),
                 'analysis': {
                     'pending_by_role': {r['role']: r['pending_events'] for r in status.get('role_progress', [])},
                     'latest_finding_at': max((f.get('created_at', 0) for f in context.get('findings', [])), default=None),

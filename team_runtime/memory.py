@@ -108,13 +108,24 @@ def page(connection, scope, collection, *, query='', before=None, limit=8, curre
             clauses.append('(' + ' OR '.join(f'instr(lower(m.{c}),lower(?))>0' for c in searchable) + ')')
             args.extend([term] * len(searchable))
     where = ' AND '.join(clauses)
-    total = connection.execute(f'SELECT count(*) FROM {table} m WHERE {where}', args).fetchone()[0]
+    grouped = current_only and collection in {'findings', 'holes'} and not query
+    if grouped:
+        latest = f'SELECT max(rowid) AS record_id FROM {table} WHERE scope=? AND current=1 GROUP BY {text_column},evidence_refs'
+        total = connection.execute(f'SELECT count(*) FROM ({latest})', (scope,)).fetchone()[0]
+    else:
+        total = connection.execute(f'SELECT count(*) FROM {table} m WHERE {where}', args).fetchone()[0]
     if before is not None:
         where += ' AND m.rowid<?'
         args.append(before)
     join = ' LEFT JOIN work_commits w ON w.commit_id=m.commit_id' if collection in {'findings', 'holes'} else ''
     extra = ',w.mandate_revision,w.status AS work_status' if join else ''
-    rows = connection.execute(f'SELECT m.rowid AS record_id,m.*{extra} FROM {table} m{join} WHERE {where} ORDER BY m.rowid DESC LIMIT ?', args + [limit + 1]).fetchall()
+    if grouped:
+        boundary = ' WHERE record_id<?' if before is not None else ''
+        selected = f'SELECT record_id FROM ({latest}){boundary} ORDER BY record_id DESC LIMIT ?'
+        selected_args = [scope] + ([before] if before is not None else []) + [limit + 1]
+        rows = connection.execute(f'SELECT m.rowid AS record_id,m.*{extra} FROM {table} m{join} WHERE m.rowid IN ({selected}) ORDER BY m.rowid DESC', selected_args).fetchall()
+    else:
+        rows = connection.execute(f'SELECT m.rowid AS record_id,m.*{extra} FROM {table} m{join} WHERE {where} ORDER BY m.rowid DESC LIMIT ?', args + [limit + 1]).fetchall()
     records, size = [], 0
     for row in rows[:limit]:
         item = preview(unpack(row))

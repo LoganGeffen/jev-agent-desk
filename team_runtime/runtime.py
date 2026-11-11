@@ -263,6 +263,8 @@ class TeamRuntime:
                 created_at REAL NOT NULL,
                 FOREIGN KEY (commit_id) REFERENCES work_commits(commit_id)
             );
+            CREATE INDEX IF NOT EXISTS findings_current_context ON findings(scope,text,evidence_refs) WHERE current=1;
+            CREATE INDEX IF NOT EXISTS holes_current_context ON holes(scope,description,evidence_refs) WHERE current=1;
             CREATE TABLE IF NOT EXISTS grants (
                 scope TEXT NOT NULL,
                 role TEXT NOT NULL,
@@ -464,9 +466,17 @@ class TeamRuntime:
                  error, accepted_events),
             )
 
+    def source_polling_state(self, scope, source_id):
+        if not source_id.startswith('assistant-worker:'):
+            return 'active'
+        if not self.connection.execute("SELECT 1 FROM sqlite_master WHERE name='assistant_bindings'").fetchone():
+            return 'unknown'
+        row = self.connection.execute("SELECT status FROM assistant_bindings WHERE 'assistant-worker:' || conversation_id || ':' || target_id || ':' || generation=? AND conversation_id IN (SELECT conversation_id FROM assistant_conversations WHERE scope=?)", (source_id, scope)).fetchone()
+        return 'retired' if row and row['status'] == 'fenced' else 'active' if row else 'unknown'
+
     def source_statuses(self, scope: str) -> list[dict[str, Any]]:
         with self.lock:
-            return [dict(row) for row in self.connection.execute(
+            return [dict(row) | {'polling_state': self.source_polling_state(scope, row['source_id'])} for row in self.connection.execute(
                 '''SELECT s.*,c.cursor FROM source_monitor_status s
                    LEFT JOIN source_cursors c ON c.scope=s.scope AND c.source_id=s.source_id
                    WHERE s.scope=? ORDER BY s.source_id''',
@@ -1241,6 +1251,7 @@ class TeamRuntime:
                 '''SELECT s.*,c.cursor FROM source_monitor_status s LEFT JOIN source_cursors c
                    ON c.scope=s.scope AND c.source_id=s.source_id WHERE s.scope=? ORDER BY s.source_id LIMIT 32''', (scope,)):
                 item = dict(row)
+                item['polling_state'] = self.source_polling_state(scope, item['source_id'])
                 raw = item.pop('cursor')
                 try:
                     state = json.loads(raw) if raw else {}
