@@ -5,6 +5,7 @@ import ctypes
 from dataclasses import asdict
 from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -743,6 +744,8 @@ class VoiceSwitchController:
             raise ValueError('voice_mode must be aware or speak')
         self.schedule = schedule or self._timer
         self.alert_due: float | None = None
+        self.context_subscription = str(uuid.uuid4())
+        self.last_context_notice: float | None = None
         self.last_voice_notice: float | None = None
         if recover:
             self.store.recover()
@@ -857,6 +860,12 @@ class VoiceSwitchController:
             result['active_realtime_threads'] = sorted(self.backend.active)
             if state.get('owner_key') and hasattr(self.driver, 'audio_controls_status'):
                 result['audio'] = self.driver.audio_controls_status(self.registry.targets[state['owner_key']])
+                session = result['audio'].get('session_id')
+                starts = [e for e in self._started_events(0) if e['params'].get('realtimeSessionId') == session
+                          and e['params'].get('threadId') == self.home.thread_id]
+                if state['ownership'] == 'confirmed' and state['owner_key'] == self.home.key and len(starts) == 1:
+                    result['context_fence'] = {'subscription_id': self.context_subscription,
+                                               'start_sequence': starts[0]['_seq'], 'thread_id': self.home.thread_id}
             return result
 
     def audio_controls(self, generation: int, session_id: str, helper_identity: str,
@@ -876,6 +885,53 @@ class VoiceSwitchController:
             target = self.registry.targets[state['owner_key']]
             audio = self.driver.set_audio_controls(target, session_id, helper_identity, controls)
             return {**self._public(state), 'audio': audio, 'result': 'audio_controls_applied'}
+
+    def publish_context(self, generation, session_id, helper_identity, subscription_id,
+                        start_sequence, thread_id, text):
+        if (type(generation) is not int or type(start_sequence) is not int
+                or not isinstance(text, str) or not text or len(text.encode()) > 20000):
+            raise SwitchRefused('invalid_request', 'Invalid bounded context or owner fence.')
+        with self.lock:
+            self._require_backend()
+            state = self.status()
+            expected = {'subscription_id': subscription_id, 'start_sequence': start_sequence,
+                        'thread_id': thread_id}
+            audio = state.get('audio') or {}
+            if (state['status'] != 'confirmed' or state['generation'] != generation
+                    or state.get('context_fence') != expected or thread_id != self.home.thread_id
+                    or audio.get('session_id') != session_id or audio.get('helper_identity') != helper_identity
+                    or audio.get('uncertain')):
+                raise SwitchRefused('stale_context', 'Exact observed home realtime ownership is not confirmed.')
+            self.driver.validate(self.home)
+            self.backend.validate(self.home)
+            check = getattr(self.backend, '_check_socket', None)
+            if check:
+                check()
+            if self.store.setting('notices_held', False) or self._quiet_now():
+                return {'status': 'held', 'reason': 'user_hold_or_quiet_hours'}
+            speaking = getattr(self.backend, 'last_speaking', lambda target: None)(self.home)
+            now = time.monotonic()
+            if speaking is None or now - speaking < self.notice_policy['speaking_grace_seconds']:
+                return {'status': 'held', 'reason': 'activity_unknown_or_recent'}
+            if self.last_context_notice is not None and now - self.last_context_notice < self.notice_policy['cooldown_seconds']:
+                return {'status': 'held', 'reason': 'cooldown'}
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            receipt = self.store.setting('native_context_receipt', {})
+            if receipt.get('session_id') == session_id and (receipt.get('digest') == digest
+                    or receipt.get('status') in ('sending', 'uncertain')):
+                return {**receipt, 'status': 'uncertain' if receipt['status'] == 'sending' else receipt['status'],
+                        'replayed': True, 'heard': 'unknown'}
+            receipt = {'session_id': session_id, 'digest': digest, 'status': 'sending'}
+            self.store.set_setting('native_context_receipt', receipt)
+            try:
+                self.backend.call('thread/realtime/appendText', {
+                    'threadId': thread_id, 'role': 'developer', 'text': text})
+                receipt['status'] = 'context_submitted'
+            except Exception:
+                receipt['status'] = 'uncertain'
+            self.store.set_setting('native_context_receipt', receipt)
+            self.last_context_notice = now
+            return {**receipt, 'heard': 'unknown', 'replayed': False}
 
     def start(self, requested: str) -> dict[str, Any]:
         return self._move('start', None, self.registry.resolve(requested))
@@ -1524,6 +1580,10 @@ class ControlService:
             return self.controller.return_()
         if action == 'audio_controls' and set(arguments) == {'generation', 'session_id', 'helper_identity', 'controls'}:
             return self.controller.audio_controls(**arguments)
+        if action == 'publish_context' and set(arguments) == {
+                'generation', 'session_id', 'helper_identity', 'subscription_id',
+                'start_sequence', 'thread_id', 'text'}:
+            return self.controller.publish_context(**arguments)
         if action == 'notice':
             return self.controller.queue_notice(arguments)
         if action == 'hold_notices' and set(arguments) == {'hold'}:
