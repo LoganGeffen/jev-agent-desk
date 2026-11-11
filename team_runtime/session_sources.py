@@ -267,7 +267,9 @@ class LocalSessionSource:
                 continue
             if sid not in excluded and included(cwd):
                 sessions.append((path, provider, sid, str(cwd)))
-        sessions.sort(key=lambda s: (positions.get(str(s[0]), {}).get('checked_at', 0), -s[0].stat().st_mtime))
+        sessions.sort(key=lambda s: (
+            s[0].stat().st_size <= positions.get(str(s[0]), {}).get('offset', 0),
+            positions.get(str(s[0]), {}).get('checked_at', 0), -s[0].stat().st_mtime))
         events = []
         for path, provider, sid, cwd in sessions[:self.config.get('files_per_poll', 6)]:
             if provider == 'codex':
