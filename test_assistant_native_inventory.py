@@ -80,6 +80,20 @@ class InventoryTests(unittest.TestCase):
         self.assertNotEqual(before['thread_id'], after['thread_id'])
         self.assertNotIn('before', json.dumps(self.inventory.projection()))
 
+    def test_saved_and_loaded_thread_without_pane_is_not_live_or_readable(self):
+        def backend(method, args):
+            if method == 'thread/loaded/list':
+                return {'data': ['saved-ml']}
+            return {'data': [{'id': 'saved-ml', 'name': 'ML encoding', 'status': {'type': 'idle'}}]}
+        self.backend.call.side_effect = backend
+        (self.root/'saved-ml.jsonl').write_text('saved conversation')
+        rows = self.inventory.sessions(fresh=True)
+        self.assertNotIn('saved-ml', [row['thread_id'] for row in rows])
+        self.assertNotIn('saved-ml', json.dumps(self.inventory.projection()))
+        with self.assertRaisesRegex(ValueError, 'exact live pane'):
+            self.inventory.read('saved-ml')
+        self.assertTrue(all(c.args[0] in {'thread/loaded/list', 'thread/list'} for c in self.backend.call.call_args_list))
+
     def test_read_actual_standalone_original_without_resume_or_input(self):
         path = self.root/'rollout.jsonl'
         path.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': 'current-ml', 'cwd': '/work'}})+'\n'+

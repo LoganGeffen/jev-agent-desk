@@ -34,6 +34,7 @@ class ContextHookTests(unittest.TestCase):
             result = snapshot({'work': '/fixture'})
         output, _ = build(self.profile, self.payload, {}, fetch=lambda _: result)
         self.assertIn('actual', output['hookSpecificOutput']['additionalContext'])
+        self.assertIn('Saved history or a loaded daemon thread does not establish an attached session', output['hookSpecificOutput']['additionalContext'])
         self.assertEqual(result[0]['live_sessions']['sessions'][0]['thread_id'], 'actual')
         self.assertEqual(result[0]['live_sessions']['coverage'], 'observed')
         self.assertEqual(semantic_hash(live), semantic_hash(live | {'observed_at': 2}))
