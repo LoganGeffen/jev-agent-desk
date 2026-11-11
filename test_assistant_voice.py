@@ -5,7 +5,7 @@ import unittest
 
 from team_runtime.voice_switching import ControlService
 
-from team_runtime.assistant_voice import AssistantVoiceBridge, NativeVoiceControls, VoiceCoordinationError
+from team_runtime.assistant_voice import AssistantVoiceBridge, NativeVoiceControls, NativeVoiceObserver, VoiceCoordinationError
 import test_voice_transport as transport_tests
 
 
@@ -194,6 +194,57 @@ class AssistantVoiceTests(unittest.TestCase):
         self.assertTrue(result['admission_violation'])
         self.assertEqual(self.service.records[-1]['state'], 'completed')
         self.assertFalse(self.bridge.permit_playback(self.connection, event['event_id']))
+
+    def observer(self):
+        connected = self.bridge.attach(self.fence, mode='native_observer')['connection']
+        return NativeVoiceObserver(self.bridge, self.fixture.backend, connected,
+                                   self.fixture.targets[0].thread_id, epoch='test-subscription-1',
+                                   after_sequence=0)
+
+    def test_native_ordered_transcripts_are_observed_once_without_redispatch(self):
+        observer = self.observer()
+        thread = self.fixture.targets[0].thread_id
+        self.fixture.backend.event('thread/realtime/transcript/done', thread, role='user', text='Keep it running')
+        self.fixture.backend.event('thread/realtime/transcript/done', thread, role='assistant', text='It is running.')
+        result = observer.poll()
+        self.assertEqual(result['status'], 'observing')
+        self.assertEqual([row['role'] for row in result['observations']], ['user', 'assistant'])
+        self.assertEqual([call[0] for call in self.service.calls], ['observe'])
+        self.assertEqual(result['observations'][1]['backing_linkage'], 'unknown')
+        self.assertEqual(result['observations'][1]['playback_delivery'], 'unknown')
+        self.assertEqual(observer.poll()['observations'], [])
+
+    def test_native_conflicting_start_closes_observation_epoch(self):
+        observer = self.observer()
+        observer.poll()
+        thread = self.fixture.targets[0].thread_id
+        self.fixture.backend.event('thread/realtime/started', thread, realtimeSessionId='replacement')
+        self.fixture.backend.event('thread/realtime/transcript/done', thread, role='user', text='Do not deliver')
+        self.assertEqual(observer.poll()['status'], 'coverage_gap')
+        self.assertEqual(self.service.calls, [])
+        self.assertEqual(observer.poll()['observations'], [])
+
+    def test_native_sequence_gap_and_disconnect_are_explicit(self):
+        observer = self.observer()
+        observer.poll()
+        self.fixture.backend.event('thread/realtime/transcript/done', self.fixture.targets[0].thread_id,
+                                   role='user', text='Unattributed')
+        self.fixture.backend.events[-1]['_seq'] += 1
+        self.assertEqual(observer.poll()['coverage_gap'], 'Native event sequence gap')
+        self.assertEqual(self.service.calls, [])
+        observer2 = self.observer()
+        self.fixture.backend.connected = False
+        self.assertEqual(observer2.poll()['status'], 'coverage_gap')
+
+    def test_native_adoption_without_observed_start_is_refused(self):
+        connected = self.bridge.attach(self.fence, mode='native_observer')['connection']
+        observer = NativeVoiceObserver(self.bridge, self.fixture.backend, connected,
+                                       self.fixture.targets[0].thread_id, epoch='new-subscription',
+                                       after_sequence=len(self.fixture.backend.events))
+        self.fixture.backend.event('thread/realtime/transcript/done', self.fixture.targets[0].thread_id,
+                                   role='user', text='Not safely attributed')
+        self.assertEqual(observer.poll()['status'], 'coverage_gap')
+        self.assertEqual(self.service.calls, [])
 
     def test_native_event_capture_does_not_confer_commitment_authority(self):
         event = self.bridge.spontaneous(self.connection, 'I scheduled it for three.', 'spoken-mistake')

@@ -230,3 +230,84 @@ class AssistantVoiceBridge:
             self.fence = None
             self.control_uncertain = True
             return {'status': 'disconnected', 'playback_delivery': 'unknown'}
+
+
+class NativeVoiceObserver:
+    def __init__(self, bridge, backend, connection, thread_id, *, epoch, after_sequence):
+        if not isinstance(epoch, str) or not epoch or type(after_sequence) is not int or after_sequence < 0:
+            raise ValueError('Subscription epoch and observed start boundary are required')
+        if bridge.mode != 'native_observer':
+            raise ValueError('Native observer requires observation-only voice mode')
+        bridge._require(connection)
+        self.bridge = bridge
+        self.backend = backend
+        self.connection = connection
+        self.thread_id = thread_id
+        self.epoch = epoch
+        self.cursor = after_sequence
+        self.state = 'awaiting_start'
+        self.gap = None
+        self.session_id = bridge.fence['session_id']
+
+    def _fail(self, reason):
+        self.state = 'coverage_gap'
+        self.gap = reason
+        return {'status': self.state, 'reason': reason, 'epoch': self.epoch, 'cursor': self.cursor}
+
+    def status(self):
+        return {'status': self.state, 'coverage_gap': self.gap, 'epoch': self.epoch,
+                'cursor': self.cursor, 'thread_id': self.thread_id,
+                'realtime_session_id': self.session_id, 'backing_linkage': 'unknown',
+                'playback_observation': 'unavailable'}
+
+    def poll(self):
+        if self.state == 'coverage_gap':
+            return {'observations': [], **self.status()}
+        try:
+            self.bridge._require(self.connection)
+            if not self.backend.connected:
+                raise VoiceCoordinationError('Native subscription disconnected')
+            check = getattr(self.backend, '_check_socket', None)
+            if check:
+                check()
+            with self.backend.condition:
+                events = [dict(event) for event in self.backend.events if event['_seq'] > self.cursor]
+            observations = []
+            for event in events:
+                if event['_seq'] != self.cursor + 1:
+                    self._fail('Native event sequence gap')
+                    break
+                self.cursor = event['_seq']
+                method, params = event.get('method'), event.get('params', {})
+                thread = params.get('threadId')
+                if method == 'thread/realtime/started':
+                    if (self.state != 'awaiting_start' or thread != self.thread_id
+                            or params.get('realtimeSessionId') != self.session_id):
+                        self._fail('Conflicting native realtime start')
+                        break
+                    self.state = 'observing'
+                elif method in ('thread/realtime/closed', 'thread/realtime/error') and thread == self.thread_id:
+                    self._fail('Native realtime session ended or errored')
+                    break
+                elif method == 'thread/realtime/transcript/done' and thread == self.thread_id:
+                    if self.state != 'observing':
+                        self._fail('Transcript arrived without the expected observed session start')
+                        break
+                    if params.get('role') not in ('user', 'assistant') or not isinstance(params.get('text'), str):
+                        self._fail('Native transcript shape changed')
+                        break
+                    if not self.bridge.controls:
+                        self._fail('Native media ownership cannot be revalidated')
+                        break
+                    self.bridge.controls.verify(self.bridge.fence)
+                    request = f'voice-native:{self.epoch}:{self.cursor}'
+                    if params['role'] == 'user':
+                        captured = self.bridge.user_text(self.connection, params['text'], request)
+                    else:
+                        captured = self.bridge.spontaneous(self.connection, params['text'], request)
+                    observations.append({'source_id': request, 'role': params['role'], 'record': captured,
+                                         'backing_linkage': 'unknown', 'playback_delivery': 'unknown'})
+            return {'observations': observations, **self.status()}
+        except Exception as error:
+            self._fail(f'Native observation stopped: {type(error).__name__}')
+            return {'observations': locals().get('observations', []), **self.status()}
