@@ -198,3 +198,21 @@ identifiers that merely cause an unchanged snapshot to repeat. Current decisions
 commitments, recent findings, worker replies and material coverage gaps remain
 bounded, with originals available through the existing scoped memory tools and
 native session reader. Absence of recent synthesis is stated explicitly.
+
+## Native F8 and actual standalone workers
+
+The voice controller receives authenticated readiness from native F8 launchers.
+For home on the shared backend it pairs that readiness with the observed exact
+session start. A standalone target uses its existing pane, thread and process,
+fresh launcher readiness and pidfd-scoped release; it is labelled
+`native_media_only`, with no invented backend session ID or transcript capability.
+The launcher and its Windows audio child count as one media owner. Separate
+launchers remain separate owners.
+
+A committed return queues a backing-context reference to the actual worker's
+thread so home can retrieve its original recent history. It does not invent a
+summary or claim the worker completed. Restarting the controller preserves
+external native F8 calls, but an already-running launcher cannot replay readiness:
+the user must end and restart that call once before routing ownership is admitted.
+Automatic realtime context publication remains disabled; native backing handoff
+and the user's physical switch/return experience are separate acceptance checks.
