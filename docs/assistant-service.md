@@ -143,3 +143,41 @@ speech-to-backing attribution and live reattachment of arbitrary Claude terminal
 are not claimed. The existing browser path remains separately operable. Stop the
 staged monitor to stop this service; detached delegated jobs remain independently
 supervised and must be handled by their exact run identities.
+
+## Supporting an existing native central conversation
+
+The owning monitor can instead set `assistant.native` with `conversation_id`,
+`thread_id` and `source_id` matching its existing `native_user` source, plus
+`native_support_config` pointing to the existing voice-controller configuration.
+This mode keeps that loaded native conversation as the reasoning owner. The user
+continues in its existing Orchestrator window; the support socket is not another
+chat entry. The implementation lead's conversation is separate.
+
+The same monitor retains the same database and source cursors. Its existing
+`team_context` read response includes `conversation_support`, worker health and
+an original-event reference. Bounded developer evidence is submitted to the exact
+loaded home thread with `thread/inject_items`, without starting a turn. Queued
+context is not proof of model consumption. Native backing reasoning can reconcile
+requested changes through `native_commit`, using the latest captured original
+user event and basis revision; new input invalidates older authority.
+
+Native realtime delegation wrappers contain mixed speech and are evidence only.
+Historical rows remain intact but are labelled accordingly; future wrappers do
+not create user intents. Separately observed transcripts require explicit roles,
+an observed subsequent home-session start, continuous subscription and confirmed
+media identity. User transcripts preserve their original wording without
+redispatch; assistant transcripts cannot authorize changes. Missing attribution
+is a reported coverage gap. Wrappers fence older instructions even when no
+original voice transcript was captured.
+
+Automatic realtime context publication remains disabled: the installed append
+method lacks atomic expected-session enforcement. Backing-history injection does
+not establish spontaneous realtime awareness. Existing subscription voice and
+native handoff to the backing agent remain in place. Laptop and phone experience
+require separate physical acceptance. Background analyst failures and source
+outages remain visible rather than being masked by successful polling.
+
+To deactivate, remove the assistant configuration and restart only its owning
+monitor. Preserve the additive tables and any newer user records. Restore a
+consistent database backup only for explicit corruption recovery, never as a
+routine rollback that would discard subsequent user work.

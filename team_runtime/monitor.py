@@ -23,6 +23,7 @@ class ReadSocket:
         self.runtime = runtime
         self.path = Path(path).resolve()
         self.scope = scope
+        self.conversation_view = None
         self._stop = threading.Event()
         self._listener: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -123,7 +124,7 @@ class ReadSocket:
             if arguments != {}:
                 raise ValueError
             if payload['tool'] == 'team_context':
-                return {'result': self.runtime.context(self.scope)}
+                return {'result': self.runtime.context(self.scope) | ({'conversation_support': self.conversation_view()} if self.conversation_view else {})}
             if payload['tool'] == 'team_status':
                 return {'result': self.runtime.status(self.scope)}
             return {'error': 'unknown tool'}
@@ -169,6 +170,10 @@ class TeamMonitor:
         self.socket = ReadSocket(runtime, socket_path, scope)
         self.supervisor = supervisor
         self.assistant = assistant
+        self.source_locks = {source.source_id: threading.RLock() for source in self.sources}
+        if assistant and assistant.native_state:
+            assistant.native_state.refresh = self._refresh_native
+        self.socket.conversation_view = assistant.read_view if assistant else None
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -211,27 +216,40 @@ class TeamMonitor:
                 if close:
                     close()
 
-    def _poll_sources(self) -> None:
+    def _refresh_native(self):
+        source_id = self.assistant.native_state.config['source_id']
+        self._poll_sources(only=source_id)
+        status = next(row for row in self.runtime.source_statuses(self.scope) if row['source_id'] == source_id)
+        if status['last_error']:
+            raise SourceCoverageError('Original native user capture is unavailable')
+
+    def _poll_sources(self, only=None) -> None:
         for source in self.sources:
-            try:
-                previous_cursor = self.runtime.current_cursor(self.scope, source.source_id)
-                batch = source.poll(previous_cursor)
-                accepted = 0
-                if batch is not None:
-                    if not isinstance(batch.cursor, str) or not batch.cursor:
-                        raise ValueError('source cursor must be a non-empty string')
-                    from .connected_sources import NativeUserSource
-                    principal = source.principal if isinstance(source, NativeUserSource) else None
-                    accepted = self.runtime.accept_batch(
-                        self.scope, source.source_id, previous_cursor, batch.cursor, batch.events,
-                        _user_principal=principal,
-                    )
-            except Exception as error:
-                self.runtime.record_source_poll(
-                    self.scope, source.source_id, error=(str(error) if isinstance(error, SourceCoverageError)
-                                                        else type(error).__name__)
+            if only is not None and source.source_id != only:
+                continue
+            with self.source_locks[source.source_id]:
+                self._poll_source(source)
+
+    def _poll_source(self, source):
+        try:
+            previous_cursor = self.runtime.current_cursor(self.scope, source.source_id)
+            batch = source.poll(previous_cursor)
+            accepted = 0
+            if batch is not None:
+                if not isinstance(batch.cursor, str) or not batch.cursor:
+                    raise ValueError('source cursor must be a non-empty string')
+                from .connected_sources import NativeUserSource
+                principal = source.principal if isinstance(source, NativeUserSource) else None
+                accepted = self.runtime.accept_batch(
+                    self.scope, source.source_id, previous_cursor, batch.cursor, batch.events,
+                    _user_principal=principal,
                 )
-            else:
-                self.runtime.record_source_poll(
-                    self.scope, source.source_id, accepted_events=accepted
-                )
+        except Exception as error:
+            self.runtime.record_source_poll(
+                self.scope, source.source_id, error=(str(error) if isinstance(error, SourceCoverageError)
+                                                    else type(error).__name__)
+            )
+        else:
+            self.runtime.record_source_poll(
+                self.scope, source.source_id, accepted_events=accepted
+            )

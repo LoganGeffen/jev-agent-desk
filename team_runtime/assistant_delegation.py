@@ -20,6 +20,7 @@ from typing import Any, Callable, Mapping, Sequence
 from .models import (EffectConflict, Fenced, Finding, GrantDenied, Hole, RoleResult, TeamRuntimeError, ToolResult,
                      UserPrincipal)
 from .runtime import TeamRuntime
+from .memory import native_voice_wrapper
 from .supervision import (PROGRESS_STATES, TERMINAL_STATES, AgentLeadValidator, EvidenceRejected, SupervisionStore,
                           _read_json, read_run)
 
@@ -336,7 +337,8 @@ class DelegationCoordinator:
     def _intent(self, principal: UserPrincipal, scope: str, intent_id: str) -> dict[str, Any]:
         TeamRuntime._require_user(principal, scope)
         intent = self._row('SELECT * FROM user_intents WHERE intent_id=?', (_text(intent_id, 'intent ID', 200),))
-        if intent is None or intent['scope'] != scope or intent['principal_id'] != principal.principal_id:
+        if (intent is None or intent['scope'] != scope or intent['principal_id'] != principal.principal_id
+                or native_voice_wrapper(intent['text'], intent['source_ref'])):
             raise DelegationRefused('provenance_rejected',
                                     'authorizing user intent does not exist for this principal and scope')
         return intent

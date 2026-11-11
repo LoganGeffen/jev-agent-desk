@@ -52,7 +52,7 @@ def load_service_config(path: Path) -> dict[str, Any]:
         raise ValueError('db and socket paths must differ')
     assistant = config.get('assistant')
     if assistant is not None:
-        if not isinstance(assistant, dict) or set(assistant) - {'socket', 'principal_id', 'model', 'worker_profiles', 'delegation', 'delegation_profiles'}:
+        if not isinstance(assistant, dict) or set(assistant) - {'socket', 'principal_id', 'model', 'worker_profiles', 'delegation', 'delegation_profiles', 'native', 'native_support_config'}:
             raise ValueError('invalid assistant configuration')
         for field in ('socket', 'principal_id'):
             if not isinstance(assistant.get(field), str) or not assistant[field].strip():
@@ -93,6 +93,19 @@ def load_service_config(path: Path) -> dict[str, Any]:
                         raise ValueError('invalid assistant profile list')
                 if 'review_required' in settings and type(settings['review_required']) is not bool:
                     raise ValueError('review_required must be boolean')
+        if 'native_support_config' in assistant:
+            resolve_setting(assistant, 'native_support_config')
+            if not assistant.get('native'):
+                raise ValueError('Native support requires a native conversation binding')
+        native = assistant.get('native')
+        if native is not None:
+            if not isinstance(native, dict) or set(native) != {'thread_id', 'source_id', 'conversation_id'}:
+                raise ValueError('invalid native conversation binding')
+            if any(not isinstance(v, str) or not v for v in native.values()):
+                raise ValueError('native binding values must be nonempty strings')
+            sources = [s for s in config['sources'] if s.get('id') == native['source_id'] and s.get('kind') == 'native_user']
+            if len(sources) != 1 or sources[0].get('thread_id') != native['thread_id']:
+                raise ValueError('native conversation must match the configured original-user source')
         delegation = assistant.get('delegation')
         if delegation is not None:
             required_delegation = {'run_root', 'orchestration_root', 'agent_lead'}
@@ -165,6 +178,11 @@ def run_service(
             assistant = AssistantHost(runtime,
                 UserPrincipal(config['assistant']['principal_id'], True, frozenset({config['scope']})),
                 {**config['assistant'], 'scope': config['scope']})
+            if config['assistant'].get('native_support_config'):
+                try:
+                    assistant.configure_native_support()
+                except Exception as error:
+                    assistant.errors['native_support_start'] = type(error).__name__
         monitor = TeamMonitor(
             runtime,
             source_factory(config),

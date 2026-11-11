@@ -69,6 +69,7 @@ class AssistantControl(ReadSocket):
         if not isinstance(arguments, dict):
             raise ValueError('arguments must be an object')
         allowed = {
+            'native_commit': {'event_id', 'basis_revision', 'changes', 'request_id'},
             'open': {'conversation_id'}, 'workers': set(),
             'select_worker': {'conversation_id', 'worker', 'request_id'},
             'user_text': {'conversation_id', 'text', 'request_id', 'modality', 'expected_recipient', 'expected_generation'},
@@ -86,6 +87,13 @@ class AssistantControl(ReadSocket):
         if action not in allowed or set(arguments) - allowed[action]:
             raise ValueError('unsupported action or arguments')
         svc, principal = self.service, self.principal
+        if self.host and self.host.native_state:
+            if action == 'native_commit':
+                return self.host.native_state.commit(**arguments)
+            if action in {'user_text', 'consider', 'retry_backing', 'launch_worker', 'delegate', 'track_delegation', 'select_worker', 'return_home'}:
+                raise ValueError('Use the existing native conversational entry point; this socket is supporting state only')
+        elif action == 'native_commit':
+            raise ValueError('Native conversation is not configured')
         if action in {'launch_worker', 'delegate', 'track_delegation', 'reconcile_delegation'}:
             if self.host is None:
                 raise ValueError('host control unavailable')
@@ -182,6 +190,14 @@ class AssistantHost:
         self.service.action_handler = self.execute_proposal
         self.service.context_enricher = self.context
         self.voice = voice_factory(self.service, principal) if voice_factory else None
+        self.native_state = None
+        if config.get('native'):
+            from .assistant_native_state import NativeConversationState
+            self.native_state = NativeConversationState(self.service, principal,
+                {**config['native'], 'scope': self.scope, 'socket': config['socket']})
+            while self.native_state.collect() == 100:
+                pass
+        self.native_support = None
         self.errors = {}
         self.analysis = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='assistant-attention')
         self.pending = {}
@@ -387,7 +403,60 @@ class AssistantHost:
                                        'assistant:' + event['event_id'])
         return True
 
+    def configure_native_support(self):
+        from .assistant_native_support import NativeSupportHost
+        from .voice_switching import load_config
+        config_path = self.config['native_support_config']
+        self.native_support = NativeSupportHost.from_config(self.runtime, config_path,
+            scope=self.scope, context=self.native_state.packet,
+            expected_home_thread=self.native_state.config['thread_id'],
+            transcript_callback=self.native_state.capture_realtime)
+        self.native_state.realtime_binding = self.native_support.support.binding
+        gateway = self.native_support.support.gateway
+        self.service.gateway = gateway
+        config = load_config(Path(config_path))
+        for target in config['targets']:
+            if target.thread_id == self.native_state.config['thread_id']:
+                continue
+            try:
+                binding = gateway.bind(target)
+                registered = self.runtime.register_target(self.principal, target.key, self.scope,
+                    json.dumps(binding, sort_keys=True, ensure_ascii=False, separators=(',', ':')))
+                from .assistant_store import canonical
+                with self.runtime._transaction() as db:
+                    db.execute("UPDATE assistant_bindings SET status='fenced' WHERE conversation_id=? AND target_id=?", (self.native_state.cid, target.key))
+                    db.execute("INSERT INTO assistant_bindings VALUES (?,?,?,?,'active',NULL,NULL,NULL,?) ON CONFLICT(conversation_id,target_id,generation) DO UPDATE SET status='active'",
+                        (self.native_state.cid, target.key, registered['generation'], canonical(binding), self.service.clock()))
+                self.workers[target.key] = binding
+                self.control.workers[target.key] = binding
+            except Exception as error:
+                self.errors['worker:' + target.key] = type(error).__name__
+
+    def read_view(self):
+        if self.native_state:
+            try:
+                if self.native_state.refresh:
+                    self.native_state.refresh()
+                self.native_state.collect()
+                self.errors.pop('native_capture', None)
+            except Exception as error:
+                self.errors['native_capture'] = type(error).__name__
+            return self.native_state.view() | {'native_connection': self.native_support.status() if self.native_support else None,
+                'workers': self.worker_status(), 'errors': dict(self.errors)}
+        return self.native_state.view() if self.native_state else {'mode': 'application', **self.context()}
+
     def tick(self):
+        if self.native_state:
+            self.native_state.collect()
+            self.service.poll_workers(self.native_state.cid)
+            self.awareness.refresh_coverage_notices()
+            if self.native_support:
+                try:
+                    self.native_support.tick()
+                    self.errors.pop('native_support', None)
+                except Exception as error:
+                    self.errors['native_support'] = type(error).__name__
+            return
         if self.voice:
             try:
                 self.voice.tick()
@@ -450,6 +519,8 @@ class AssistantHost:
         self.analysis.shutdown(wait=True, cancel_futures=True)
         if self.voice:
             self.voice.close()
+        if self.native_support:
+            self.native_support.close()
 
 
 class ConsoleEvents:
@@ -508,7 +579,7 @@ def main(argv=None):
     parser.add_argument('--conversation')
     parser.add_argument('--action', choices=['open', 'user_text', 'context', 'status', 'events',
                                           'workers', 'select_worker', 'return_home', 'poll_workers', 'acknowledge',
-                                          'launch_worker', 'delegate', 'track_delegation', 'reconcile_delegation', 'retry_backing'])
+                                          'launch_worker', 'delegate', 'track_delegation', 'reconcile_delegation', 'retry_backing', 'native_commit'])
     parser.add_argument('--arguments', default='{}')
     args = parser.parse_args(argv)
     if args.action:

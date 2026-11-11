@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from .connected_content import redact, slack_blocks
 from .working_memory import load_memory
+from .memory import native_voice_wrapper
 
 
 def timestamp(value):
@@ -110,7 +111,8 @@ def build_context(config, now=None):
                 mandate = connection.execute('SELECT revision FROM mandates WHERE scope=?', (scope,)).fetchone()
                 context['mandates'][scope] = mandate['revision'] if mandate else 0
                 direction = connection.execute('SELECT text,source_ref,mandate_revision,created_at FROM user_intents WHERE scope=? ORDER BY created_at DESC LIMIT 8', (scope,)).fetchall()
-                context['user_direction'][scope] = [{**dict(r), 'text': r['text'][:3000]} for r in direction]
+                context['user_direction'][scope] = [{**dict(r), 'text': r['text'][:3000]} for r in direction
+                    if not native_voice_wrapper(r['text'], r['source_ref'])]
                 health = connection.execute('SELECT source_id,last_success_at,last_error FROM source_monitor_status WHERE scope=?', (scope,)).fetchall()
                 context['source_health'][scope] = [dict(r) for r in health]
                 for source in health:

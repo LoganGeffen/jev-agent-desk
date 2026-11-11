@@ -413,6 +413,9 @@ class TeamRuntime:
                     text = event.payload.get('text')
                     if event.payload.get('kind') != 'native_user_text' or not isinstance(text, str):
                         raise IntakeConflict('invalid native user event')
+                    if memory.native_voice_wrapper(text, event.evidence_ref):
+                        inserted += 1
+                        continue
                     revision = self._advance_mandate(connection, scope)
                     connection.execute(
                         'INSERT INTO user_intents VALUES (?,?,?,?,?,?,?)',
@@ -861,7 +864,7 @@ class TeamRuntime:
 
     def user_intents(self, scope: str) -> list[dict[str, Any]]:
         with self.lock:
-            return [dict(row) for row in self.connection.execute(
+            return [memory.classify_authority(dict(row)) for row in self.connection.execute(
                 'SELECT * FROM user_intents WHERE scope=? ORDER BY created_at', (scope,)
             ).fetchall()]
 
@@ -880,7 +883,7 @@ class TeamRuntime:
                        WHERE t.task_id=? ORDER BY t.position''',
                     (task_id,),
                 ).fetchall()
-                pending_events = [dict(row) | {'payload': _decode(row['payload'])} for row in rows]
+                pending_events = [memory.classify_authority(dict(row) | {'payload': _decode(row['payload'])}) for row in rows]
             else:
                 pending_events = self.memory_page(task['scope'], 'pending_events', current_only=True)['records']
             working = memory.working_context(self.connection, task['scope'])

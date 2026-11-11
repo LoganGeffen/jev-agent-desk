@@ -57,6 +57,19 @@ def preview(row, budget=ROW_BYTES):
     return keep
 
 
+def native_voice_wrapper(text, source_ref):
+    return (isinstance(text, str) and text.lstrip().startswith('<realtime_delegation>')
+            and isinstance(source_ref, str) and source_ref.startswith('native-user:'))
+
+
+def classify_authority(result):
+    payload = result.get('payload')
+    text = payload.get('text') if isinstance(payload, dict) else result.get('text')
+    if native_voice_wrapper(text, result.get('source_ref', result.get('evidence_ref'))):
+        result = {**result, 'authority': 'evidence_only', 'provenance': 'native_voice_wrapper'}
+    return result
+
+
 def unpack(row):
     result = dict(row)
     for key in DECODE_FIELDS & result.keys():
@@ -64,7 +77,7 @@ def unpack(row):
             result[key] = json.loads(result[key])
     if 'decision_key' in result:
         result['key'] = result['decision_key']
-    return result
+    return classify_authority(result)
 
 
 def page(connection, scope, collection, *, query='', before=None, limit=8, current_only=False):
