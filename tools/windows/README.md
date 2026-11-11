@@ -1,9 +1,9 @@
 # Windows voice controls
 
 `VoicePushToTalk.cs` is the existing Windows framed helper with independent local
-Stop replies/Resume replies and a per-process fresh-press gate for F9/button PTT.
+Stop replies/Resume replies and a per-process fresh-press gate for F10/button PTT.
 Stop replies mutes the live output stream; it does not stop the microphone, call,
-or backing agent. Resume replies is explicit. Holding F9 across a switch cannot
+or backing agent. Resume replies is explicit. Holding F10 across a switch cannot
 open the next helper's microphone until release and a new press.
 
 Build with the existing .NET Framework compiler (no new dependencies):
@@ -28,8 +28,10 @@ python -m team_runtime.voice_switching audio-controls --socket SOCKET --generati
 ```
 
 Use `off` to lift that host gate. Local Stop replies remains independent: lifting
-the host gate cannot undo a local stop. Native TUI audio hotkeys do not operate
-this external helper. An uncertain acknowledgement is not retried automatically.
+the host gate cannot undo a local stop. In the native TUI path, F9 toggles the
+host microphone gate; F10/button hold controls the local microphone gate. Using F9 for both caused native
+key-repeat to toggle mute during a hold. The guarded external path has its
+own host controls. An uncertain acknowledgement is not retried automatically.
 
 `voice_browser.py` preserves the installed 0.167.0 browser media adapter and adds
 safe failure diagnostics. It emits an allowlisted reason and operation, UTC time,

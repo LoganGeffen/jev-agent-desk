@@ -100,7 +100,7 @@ class VoicePushToTalk {
     }
     static bool Held() {
         if (!panelReady) return false;
-        bool pressed = buttonHeld || (GetAsyncKeyState(0x78) & 0x8000) != 0;
+        bool pressed = buttonHeld || (GetAsyncKeyState(0x79) & 0x8000) != 0;
         return pressGate.Held(pressed);
     }
     static void ReleaseHold(object sender, EventArgs e) { buttonHeld = false; }
@@ -117,7 +117,7 @@ class VoicePushToTalk {
                 Rectangle area = Screen.PrimaryScreen.WorkingArea;
                 form.Location = new Point(area.Right - form.Width - 20, area.Bottom - form.Height - 20);
                 var button = new Button { Text = "Hold to talk", Location = new Point(12, 10), Size = new Size(286, 52), Font = new Font("Segoe UI", 12) };
-                var label = new Label { Text = "Microphone off · Hold F9 or the button", Location = new Point(12, 74), AutoSize = true };
+                var label = new Label { Text = "Microphone off · Hold F10 or the button", Location = new Point(12, 74), AutoSize = true };
                 button.MouseDown += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) buttonHeld = true; };
                 button.MouseUp += ReleaseHold;
                 button.LostFocus += ReleaseHold;
@@ -131,7 +131,7 @@ class VoicePushToTalk {
                 playback.Click += delegate { localSpeakerSuppressed = !localSpeakerSuppressed; };
                 form.Controls.Add(button); form.Controls.Add(label); form.Controls.Add(playback);
                 using (var timer = new System.Windows.Forms.Timer { Interval = 40 }) {
-                    timer.Tick += delegate { playback.Text = localSpeakerSuppressed ? "Resume replies" : (playbackSuppressed ? "Replies stopped by host" : "Stop replies"); label.Text = microphoneOpen ? "Talking · Release to mute" : (Held() ? "Microphone muted in Codex" : "Microphone off · Hold F9 or the button"); };
+                    timer.Tick += delegate { playback.Text = localSpeakerSuppressed ? "Resume replies" : (playbackSuppressed ? "Replies stopped by host" : "Stop replies"); label.Text = microphoneOpen ? "Talking · Release to mute" : (Held() ? "Microphone muted in Codex" : "Microphone off · Hold F10 or the button"); };
                     form.Shown += delegate { panelReady = true; timer.Start(); };
                     Application.Run(form);
                 }
@@ -152,6 +152,8 @@ class VoicePushToTalk {
         var press = new FreshPressGate();
         if (press.Held(true) || press.Held(true)) return 10;
         if (press.Held(false) || !press.Held(true) || press.Held(false)) return 11;
+        for (int i = 0; i < 100; i++) if (!press.Held(true)) return 14;
+        if (press.Held(false) || press.Held(false) || !press.Held(true)) return 15;
         var replacement = new FreshPressGate();
         if (replacement.Held(true)) return 12;
         var gate = new AudioGate();
