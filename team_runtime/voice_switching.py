@@ -893,20 +893,27 @@ class VoiceSwitchController:
             raise SwitchRefused('invalid_request', 'Invalid bounded context or owner fence.')
         with self.lock:
             self._require_backend()
-            state = self.status()
             expected = {'subscription_id': subscription_id, 'start_sequence': start_sequence,
                         'thread_id': thread_id}
-            audio = state.get('audio') or {}
-            if (state['status'] != 'confirmed' or state['generation'] != generation
-                    or state.get('context_fence') != expected or thread_id != self.home.thread_id
-                    or audio.get('session_id') != session_id or audio.get('helper_identity') != helper_identity
-                    or audio.get('uncertain')):
-                raise SwitchRefused('stale_context', 'Exact observed home realtime ownership is not confirmed.')
+
+            def require_current():
+                state = self.status()
+                audio = state.get('audio') or {}
+                if (state['status'] != 'confirmed' or state['generation'] != generation
+                        or state.get('context_fence') != expected or thread_id != self.home.thread_id
+                        or audio.get('session_id') != session_id or audio.get('helper_identity') != helper_identity
+                        or audio.get('uncertain')):
+                    raise SwitchRefused('stale_context', 'Exact observed home realtime ownership is not confirmed.')
+
+            require_current()
             self.driver.validate(self.home)
+            require_current()
             self.backend.validate(self.home)
+            require_current()
             check = getattr(self.backend, '_check_socket', None)
             if check:
                 check()
+                require_current()
             if self.store.setting('notices_held', False) or self._quiet_now():
                 return {'status': 'held', 'reason': 'user_hold_or_quiet_hours'}
             speaking = getattr(self.backend, 'last_speaking', lambda target: None)(self.home)
@@ -924,8 +931,10 @@ class VoiceSwitchController:
             receipt = {'session_id': session_id, 'digest': digest, 'status': 'sending'}
             self.store.set_setting('native_context_receipt', receipt)
             try:
+                require_current()
                 self.backend.call('thread/realtime/appendText', {
                     'threadId': thread_id, 'role': 'developer', 'text': text})
+                require_current()
                 receipt['status'] = 'context_submitted'
             except Exception:
                 receipt['status'] = 'uncertain'

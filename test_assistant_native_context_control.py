@@ -49,6 +49,31 @@ class NativeContextControlTests(unittest.TestCase):
         self.assertEqual(self.controller.publish_context(**{**self.args, 'text': 'New evidence'})['status'], 'uncertain')
         self.assertEqual(len(self.calls), 1)
 
+    def test_replacement_during_validation_blocks_append(self):
+        original = self.fixture.backend.validate
+
+        def replace(target):
+            result = original(target)
+            self.fixture.backend.event('thread/realtime/started', target.thread_id,
+                                       realtimeSessionId='foreign-session')
+            return result
+
+        self.fixture.backend.validate = replace
+        with self.assertRaises(SwitchRefused):
+            self.controller.publish_context(**self.args)
+        self.assertEqual(self.calls, [])
+
+    def test_replacement_during_append_reports_uncertain(self):
+        def replace(method, arguments):
+            self.calls.append((method, arguments))
+            self.fixture.backend.event('thread/realtime/started', arguments['threadId'],
+                                       realtimeSessionId='foreign-session')
+            return {}
+
+        self.fixture.backend.call = replace
+        self.assertEqual(self.controller.publish_context(**self.args)['status'], 'uncertain')
+        self.assertEqual(len(self.calls), 1)
+
     def test_wrong_epoch_helper_thread_and_replaced_session_are_refused(self):
         for field, value in [('subscription_id', 'wrong'), ('start_sequence', -1),
                              ('helper_identity', 'wrong'), ('thread_id', 'wrong')]:

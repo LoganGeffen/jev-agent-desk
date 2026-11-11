@@ -65,14 +65,16 @@ class NativeContextSupport:
 
 
 class NativeSupportHost:
-    def __init__(self, support, controls, *, owns_backend=False):
+    def __init__(self, support, controls, *, owns_backend=False, enable_realtime=False):
         self.support, self.controls, self.owns_backend = support, controls, owns_backend
-        initial = controls._call('status', {})
+        self.enable_realtime = enable_realtime
+        initial = controls._call('status', {}) if enable_realtime else {}
         self.excluded_session = (initial.get('audio') or {}).get('session_id')
-        self.voice = {'status': 'awaiting_explicit_new_home_start'}
+        self.voice = {'status': 'awaiting_explicit_new_home_start' if enable_realtime
+                      else 'disabled_requires_physical_acceptance'}
 
     @classmethod
-    def from_config(cls, runtime, config_path, *, scope, context, expected_home_thread):
+    def from_config(cls, runtime, config_path, *, scope, context, expected_home_thread, enable_realtime=False):
         from pathlib import Path
         from .assistant_native_workers import NativeWorkerGateway
         from .assistant_voice import NativeVoiceControls
@@ -85,13 +87,16 @@ class NativeSupportHost:
         try:
             gateway = NativeWorkerGateway(runtime, backend, TmuxVoiceDriver(config['expected_codex_version']))
             support = NativeContextSupport(runtime, gateway, gateway.bind(target), scope=scope, context=context)
-            return cls(support, NativeVoiceControls(config['control_socket']), owns_backend=True)
+            return cls(support, NativeVoiceControls(config['control_socket']), owns_backend=True,
+                       enable_realtime=enable_realtime)
         except Exception:
             backend.close()
             raise
 
     def tick(self):
         self.support.tick()
+        if not self.enable_realtime:
+            return self.status()
         state = self.controls._call('status', {})
         audio, fence = state.get('audio') or {}, state.get('context_fence')
         if (state.get('status') != 'confirmed' or not fence

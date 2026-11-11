@@ -77,16 +77,24 @@ class NativeContextSupportTests(unittest.TestCase):
             result = controller.status() if action == 'status' else controller.publish_context(**arguments)
             return {'ok': True, 'result': result}
 
-        host = NativeSupportHost(self.adapter(), NativeVoiceControls('/fixture', request=request))
+        host = NativeSupportHost(self.adapter(), NativeVoiceControls('/fixture', request=request), enable_realtime=True)
         self.assertEqual(host.tick()['realtime']['status'], 'awaiting_explicit_new_home_start')
         controller.start('a')
         self.assertEqual(host.tick()['realtime']['status'], 'context_submitted')
         self.assertEqual([method for method, _ in self.calls],
                          ['thread/inject_items', 'thread/realtime/appendText'])
         self.assertEqual(set(actions), {'status', 'publish_context'})
-        late_host = NativeSupportHost(self.adapter(), NativeVoiceControls('/fixture', request=request))
+        late_host = NativeSupportHost(self.adapter(), NativeVoiceControls('/fixture', request=request), enable_realtime=True)
         self.assertEqual(late_host.tick()['realtime']['status'], 'awaiting_explicit_new_home_start')
         self.assertEqual(len(self.calls), 2)
+
+    def test_realtime_disabled_by_default_without_any_controller_requests(self):
+        def forbidden(*args, **kwargs):
+            self.fail('Disabled realtime contacted the controller')
+
+        host = NativeSupportHost(self.adapter(), NativeVoiceControls('/fixture', request=forbidden))
+        self.assertEqual(host.tick()['realtime']['status'], 'disabled_requires_physical_acceptance')
+        self.assertEqual([method for method, _ in self.calls], ['thread/inject_items'])
 
     def test_changed_backend_identity_and_oversized_context_cannot_inject(self):
         self.backend.socket_identity = (4, 5, 6)
