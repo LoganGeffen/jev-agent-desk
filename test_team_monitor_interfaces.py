@@ -33,6 +33,10 @@ class NativeProviderTests(unittest.TestCase):
                 self.cwd = kwargs['cwd']
                 self.output = Path(command[command.index('--output-last-message') + 1])
                 assert '--ignore-user-config' in command and '--ephemeral' in command
+                assert command[command.index('--sandbox') + 1] == 'read-only'
+                assert 'features.use_legacy_landlock=true' in command
+                assert Path(kwargs['env']['PATH']).is_dir()
+                assert list(Path(kwargs['env']['PATH']).iterdir()) == []
                 assert 'features.shell_tool=false' in command
                 assert 'features.unified_exec=false' in command
                 assert 'web_search="disabled"' in command
@@ -42,7 +46,7 @@ class NativeProviderTests(unittest.TestCase):
                 assert data['history_window']['findings']['older_omitted'] == 1
                 assert len(data['findings']) == 50
                 self.output.write_text(json.dumps({'summary': 'No new evidence', 'findings': [], 'holes': []}))
-        with patch('team_runtime.native_provider.subprocess.Popen', Process):
+        with patch('team_runtime.native_provider.subprocess.Popen', Process), patch('team_runtime.native_provider.platform.release', return_value='microsoft-standard-WSL2'):
             result = CodexProvider().run('awareness', context)
         self.assertEqual(result.summary, 'No new evidence')
 

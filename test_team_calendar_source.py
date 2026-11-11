@@ -30,7 +30,8 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(json.loads(first.cursor)['calendars_pending'], 1)
         second = source.poll(first.cursor)
         self.assertEqual(json.loads(second.cursor)['calendars_pending'], 0)
-        self.assertTrue(all(i == {'expected_link': 'pinned'} for _, _, i in client.calls))
+        self.assertTrue(all(i == {'expected_email': 'primary@example.test'} for _, _, i in client.calls))
+        self.assertTrue(all(args['link_id'] == 'pinned' for _, args, _ in client.calls))
         client.version = 2
         third = source.poll(second.cursor)
         self.assertFalse(any(e.payload['change'] == 'not_returned_in_completed_window' for e in third.events))

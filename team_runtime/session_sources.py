@@ -26,11 +26,11 @@ def records(path, offset=0, budget=16 * 1024 * 1024, *, report_null_gaps=False):
         start = offset
         while stream.tell() - start < budget:
             position = stream.tell()
-            line = stream.readline(4 * 1024 * 1024 + 1)
+            line = stream.readline(16 * 1024 * 1024 + 1)
+            if len(line) > 16 * 1024 * 1024:
+                raise SourceCoverageError('session record exceeds 16 MiB bound')
             if not line or not line.endswith(b'\n'):
                 break
-            if len(line) > 4 * 1024 * 1024:
-                raise SourceCoverageError('session record exceeds bound')
             if report_null_gaps and b'\0' in line and not line.strip(b'\0\r\n'):
                 yield position, stream.tell(), {'type': 'session_null_gap', 'sha256': hashlib.sha256(line).hexdigest()}
                 continue
@@ -246,6 +246,27 @@ class LocalSessionSource:
             if sid in excluded or not included(cwd):
                 continue
             sessions.append((path, 'claude', sid, str(cwd)))
+        discovered = {str(row[0]) for row in sessions}
+        for saved, progress in positions.items():
+            if saved in discovered or not progress.get('pending_bytes'):
+                continue
+            path = Path(saved).resolve()
+            if path.is_relative_to(codex_root):
+                first = next(records(path), None)
+                if not first or first[2].get('type') != 'session_meta':
+                    raise SourceCoverageError('retained native session metadata missing')
+                meta = first[2]['payload']
+                provider, sid, cwd = 'codex', meta['id'], Path(meta['cwd']).resolve()
+            elif path.is_relative_to(claude_root):
+                meta = next((row for _, _, row in records(path, budget=1024 * 1024)
+                             if row.get('cwd') and row.get('sessionId')), None)
+                if meta is None:
+                    raise SourceCoverageError('retained session metadata missing')
+                provider, sid, cwd = 'claude', meta['sessionId'], Path(meta['cwd']).resolve()
+            else:
+                continue
+            if sid not in excluded and included(cwd):
+                sessions.append((path, provider, sid, str(cwd)))
         sessions.sort(key=lambda s: (positions.get(str(s[0]), {}).get('checked_at', 0), -s[0].stat().st_mtime))
         events = []
         for path, provider, sid, cwd in sessions[:self.config.get('files_per_poll', 6)]:
@@ -278,7 +299,7 @@ class LocalSessionSource:
                             raise SourceCoverageError('session file identity rejected')
                         offset = max(0, info.st_size - 1024 * 1024)
                         if offset:
-                            stream.seek(offset); stream.readline(4 * 1024 * 1024)
+                            stream.seek(offset); stream.readline(16 * 1024 * 1024)
                             offset = stream.tell()
                 recent, end = read_session_events(path, provider, sid, cwd, offset, 2 * 1024 * 1024, 100 if prior else 100000)
                 events.extend(recent if prior else recent[-100:])

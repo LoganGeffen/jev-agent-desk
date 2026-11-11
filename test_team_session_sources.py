@@ -131,6 +131,34 @@ class SessionSourcesTests(unittest.TestCase):
         with self.assertRaises(SourceCoverageError):
             list(records(self.path))
 
+    def test_large_complete_record_advances_and_oversize_is_not_silent(self):
+        self.write(self.path, [meta(), {'type': 'tool_result', 'text': 'x' * (5 * 1024 * 1024)},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'id': 'after-large',
+             'content': [{'type': 'output_text', 'text': 'Current corrected plan.'}]}}])
+        from team_runtime.session_sources import read_session_events
+        first, offset = read_session_events(self.path, 'codex', THREAD, '/project', 0, 2 * 1024 * 1024, 100)
+        self.assertEqual(first, [])
+        following, end = read_session_events(self.path, 'codex', THREAD, '/project', offset, 2 * 1024 * 1024, 100)
+        self.assertEqual(following[0].payload['text'], 'Current corrected plan.')
+        self.assertEqual(end, self.path.stat().st_size)
+        self.path.write_bytes(b'x' * (16 * 1024 * 1024 + 1))
+        with self.assertRaisesRegex(SourceCoverageError, 'exceeds'):
+            list(records(self.path))
+
+    def test_started_history_catchup_continues_after_discovery_window(self):
+        from unittest.mock import patch
+        self.write(self.path, [meta(), {'type': 'response_item', 'payload': {'type': 'message',
+            'id': 'old', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Retained history.'}]}}])
+        config = {'codex_sessions': str(self.sessions), 'claude_projects': str(self.root/'absent'),
+                  'projects': ['/project']}
+        source = LocalSessionSource('sessions', 'work', config)
+        old = json.dumps({'files': {str(self.path): {'inode': self.path.stat().st_ino, 'offset': 0,
+            'checked_at': 0, 'pending_bytes': self.path.stat().st_size}}})
+        with patch('team_runtime.session_sources.codex_threads', return_value=[]):
+            result = source.poll(old)
+        self.assertEqual(result.events[0].payload['text'], 'Retained history.')
+        self.assertEqual(json.loads(result.cursor)['files'][str(self.path)]['pending_bytes'], 0)
+
     def test_non_null_corruption_is_not_silently_skipped(self):
         self.path.write_bytes(b'{broken}\n')
         with self.assertRaises(SourceCoverageError):

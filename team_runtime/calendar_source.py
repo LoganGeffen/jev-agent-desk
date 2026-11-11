@@ -15,7 +15,8 @@ class CalendarSource:
         self.client.close()
 
     def read(self, tool, args):
-        return self.client.read(tool, args, expected_link=self.config['link_id'])
+        return self.client.read(tool, {**args, 'link_id': self.config['link_id']},
+                                expected_email=self.config['primary_calendar_id'])
 
     def poll(self, cursor):
         state = json.loads(cursor) if cursor else {}

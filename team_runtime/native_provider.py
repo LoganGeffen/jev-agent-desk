@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
+import platform
 import subprocess
 import tempfile
 import time
@@ -102,7 +104,7 @@ class CodexProvider:
         with tempfile.TemporaryDirectory(prefix='team-role-') as temporary:
             schema, output = Path(temporary) / 'schema.json', Path(temporary) / 'result.json'
             schema.write_text(json.dumps(result_schema(references)))
-            command = ['codex', 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check',
+            command = [shutil.which('codex') or 'codex', 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check',
                        '--sandbox', 'read-only', '--output-schema', str(schema), '--output-last-message', str(output)]
             if self.model:
                 command += ['--model', self.model]
@@ -112,11 +114,20 @@ class CodexProvider:
                         'features.skill_search': False, 'features.skip_host_skill_discovery': True,
                         'features.shell_snapshot': False, 'web_search': 'disabled',
                         'project_doc_max_bytes': 0, 'notify': [], 'model_reasoning_effort': 'low'}
+            wsl = 'microsoft' in platform.release().lower()
+            if wsl:
+                settings['features.use_legacy_landlock'] = True
             for key, value in settings.items():
                 command += ['-c', key + '=' + json.dumps(value)]
             command += ['-']
             environment = {key: value for key, value in os.environ.items()
                            if key not in {'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'TYPESAFE_API_KEY', 'ELEVENLABS_API_KEY'}}
+            if wsl:
+                # The system-bwrap startup probe blocks in rtnl_lock on this WSL host.
+                # Tool-free inference retains read-only policy and no command search path.
+                search_path = Path(temporary) / 'executables'
+                search_path.mkdir()
+                environment['PATH'] = str(search_path)
             with tempfile.TemporaryFile() as errors:
                 process = subprocess.Popen(command, cwd=temporary, env=environment, stdin=subprocess.PIPE,
                                            stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True)
