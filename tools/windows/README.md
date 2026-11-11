@@ -30,3 +30,14 @@ python -m team_runtime.voice_switching audio-controls --socket SOCKET --generati
 Use `off` to lift that host gate. Local Stop replies remains independent: lifting
 the host gate cannot undo a local stop. Native TUI audio hotkeys do not operate
 this external helper. An uncertain acknowledgement is not retried automatically.
+
+`voice_browser.py` preserves the installed 0.167.0 browser media adapter and adds
+safe failure diagnostics. It emits an allowlisted reason and operation, UTC time,
+and helper PID to stderr and atomically updates `voice-last-failure.json` beside
+the script. It never writes the raw exception, SDP, credentials or transcript.
+Unrecognized exceptions remain `unclassified`; this does not implement session
+rollover or reconnect audio. Stage this script beside the helper only at a
+coordinated stop, retaining the previous script for rollback. Existing running
+helpers keep their loaded code. Run `python voice_browser.py --self-test` without
+opening media; `test_voice_browser_diagnostics.py` verifies actual failure-path
+reporting and cleanup using a disposable host.
