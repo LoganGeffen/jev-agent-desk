@@ -1340,7 +1340,7 @@ class VoiceSwitchController:
         if conflict:
             return conflict
         if getattr(self.driver, 'guarded_transport', False) and not self.driver.ready_is_current(target, ready):
-            self.driver.discard_media(target, pending['session_id'])
+            self.driver.discard_media(target, pending.get('session_id'))
             state.update(
                 ownership='unknown', owner_key=None, pending=None, media_process=None,
                 last_backend_seq=self.backend.sequence, last_media_seq=self.media.sequence,
