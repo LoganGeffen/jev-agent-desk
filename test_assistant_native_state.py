@@ -94,6 +94,20 @@ class NativeStateTests(unittest.TestCase):
         self.assertIsNone(self.state.view()['current_original_event'])
         self.assertEqual(self.runtime.memory_page('work', 'user_intents')['records'][0]['authority'], 'evidence_only')
 
+    def test_snapshot_omits_stale_synthesis_and_does_not_repeat_for_only_new_input(self):
+        from unittest.mock import patch
+        import time
+        old = {'findings': [{'record_id': 1, 'text': 'Obsolete scheduling', 'created_at': time.time()-86400}],
+            'holes': [{'text': 'Repeated error', 'created_at': time.time()}]}
+        with patch.object(self.runtime, 'context', return_value=old):
+            first = self.state.packet()
+            self.capture(1, 'What needs attention?')
+            self.state.collect()
+            self.assertEqual(self.state.packet(), first)
+        self.assertEqual(first['records']['findings'], [])
+        self.assertNotIn('Obsolete scheduling', json.dumps(first))
+        self.assertNotIn('Repeated error', json.dumps(first))
+
     def test_new_capture_fences_old_commit_and_other_thread_never_imported(self):
         self.capture(1, 'Review morning')
         self.host.tick()

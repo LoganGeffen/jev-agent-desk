@@ -87,37 +87,45 @@ class NativeConversationState:
     def packet(self):
         team = self.service.runtime.context(self.config['scope'])
         coverage = self.service.runtime.source_statuses(self.config['scope'])
-        latest = self.service._row("SELECT event_id,basis_revision FROM assistant_events WHERE conversation_id=? "
-            "AND kind='user_text' ORDER BY seq DESC LIMIT 1", (self.cid,))
         packet = {'conversation_id': self.cid, 'native_thread_id': self.config['thread_id'],
             'reasoning_owner': 'this existing native backing session',
-            'latest_original_event': latest,
             'support_socket': self.config['socket'],
-            'state_reconciliation': 'Use assistant_host --action native_commit with event_id, basis_revision, '
-                'changes and unique request_id for state changes explicitly requested by that original user. '
-                'Read work_awareness.team_context first. No new user text is synthesized by this service.',
-            'scope_tools': ['work_awareness', 'personal_awareness', 'persistent_team'],
-            'sources': [{'source_id': row['source_id'], 'error': row['last_error'],
-                'state': 'unavailable' if row['last_error'] else ('fresh' if row['last_success_at'] and time.time()-row['last_success_at'] < 600 else 'stale')} for row in coverage],
+            'state_reconciliation': 'Read work_awareness.team_context for current original event and basis before '
+                'using assistant_host --action native_commit. Use scoped team_recall/team_record for originals. '
+                'Use native_read_session with thread_id to inspect original recent work in a listed session. '
+                'Parked sessions are earlier conversations, not current project owners. No new user instruction is synthesized.',
+            'source_gaps': [{'source_id': row['source_id'], 'error': row['last_error'],
+                'state': 'unavailable' if row['last_error'] else 'stale'} for row in coverage
+                if row['last_error'] or not row['last_success_at'] or time.time()-row['last_success_at'] >= 600],
             'records': {}, 'omitted': {}}
-        for name in ('decisions', 'commitments', 'findings', 'holes', 'pending_events'):
+        for name in ('decisions', 'commitments'):
             values = team.get(name, [])
-            packet['records'][name] = values[:4]
-            packet['omitted'][name] = len(values) > 4 or bool(team.get('context_window', {}).get(name, {}).get('next_before'))
+            packet['records'][name] = values[:3]
+            packet['omitted'][name] = len(values) > 3 or bool(team.get('context_window', {}).get(name, {}).get('next_before'))
+        findings = team.get('findings', [])
+        recent = [row for row in findings if row.get('created_at', 0) >= time.time()-6*3600]
+        packet['records']['findings'] = [{key: row.get(key) for key in ('record_id', 'text', 'evidence_refs')}
+            for row in recent[:3]]
+        for row in packet['records']['findings']:
+            row['text'] = (row['text'] or '')[:600]
+            row['evidence_refs'] = (row['evidence_refs'] or [])[:3]
+        packet['analysis'] = 'recent findings available; retrieve details' if recent else 'no recent synthesis; consult current source evidence'
+        packet['omitted']['findings'] = len(findings) > len(recent[:3])
         packet['worker_events'] = self.service._rows("SELECT event_id,kind,text,recipient_target_id FROM assistant_events "
-            "WHERE conversation_id=? AND kind IN ('worker_result','worker_reply','worker_blocked','worker_question') "
-            "ORDER BY seq DESC LIMIT 4", (self.cid,))
-        while len(json.dumps(packet, ensure_ascii=False).encode()) > 14000:
+            "WHERE conversation_id=? AND kind IN ('worker_reply','worker_blocked','worker_question') "
+            "ORDER BY seq DESC LIMIT 3", (self.cid,))
+        for row in packet['worker_events']:
+            row['text'] = (row['text'] or '')[:500]
+        inventory = getattr(self, 'inventory', None)
+        if inventory:
+            packet['sessions'] = inventory.summary()
+        while len(json.dumps(packet, ensure_ascii=False).encode()) > 6000:
             biggest = max(packet['records'], key=lambda key: len(json.dumps(packet['records'][key])))
             if not packet['records'][biggest]:
-                packet['worker_events'] = [{'event_id': row['event_id'], 'kind': row['kind'],
-                    'text': row['text'][:500] if row['text'] else None} for row in packet['worker_events']]
+                packet.pop('worker_events', None)
                 break
             packet['records'][biggest].pop()
             packet['omitted'][biggest] = True
-        if len(json.dumps(packet, ensure_ascii=False).encode()) > 14000:
-            packet['worker_events'] = []
-            packet['omitted']['worker_events'] = True
         return packet
 
     def view(self):

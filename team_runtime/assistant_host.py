@@ -70,6 +70,7 @@ class AssistantControl(ReadSocket):
             raise ValueError('arguments must be an object')
         allowed = {
             'native_commit': {'event_id', 'basis_revision', 'changes', 'request_id'},
+            'native_sessions': set(), 'native_read_session': {'thread_id'},
             'open': {'conversation_id'}, 'workers': set(),
             'select_worker': {'conversation_id', 'worker', 'request_id'},
             'user_text': {'conversation_id', 'text', 'request_id', 'modality', 'expected_recipient', 'expected_generation'},
@@ -88,6 +89,10 @@ class AssistantControl(ReadSocket):
             raise ValueError('unsupported action or arguments')
         svc, principal = self.service, self.principal
         if self.host and self.host.native_state:
+            if action == 'native_sessions':
+                return self.host.native_state.inventory.sessions(fresh=True)
+            if action == 'native_read_session':
+                return self.host.native_state.inventory.read(**arguments)
             if action == 'native_commit':
                 return self.host.native_state.commit(**arguments)
             if action in {'user_text', 'consider', 'retry_backing', 'launch_worker', 'delegate', 'track_delegation', 'select_worker', 'return_home'}:
@@ -220,8 +225,14 @@ class AssistantHost:
                 'ON c.conversation_id=e.conversation_id WHERE c.scope=? LIMIT 32', (self.scope,))]
 
     def worker_status(self):
-        return {key: self.service._inspect(binding) | {'binding': binding}
+        result = {key: self.service._inspect(binding) | {'binding': binding}
                 for key, binding in self.workers.items()}
+        for row in result.values():
+            target = row['binding'].get('target', {})
+            row['parked'] = target.get('tmux_session') == 'parked'
+            if row['parked']:
+                row['usage'] = 'Parked earlier conversation; do not infer current project ownership from this alias.'
+        return result
 
     def _original(self, conversation_id, text, request_id):
         conversation = self.service.conversation(conversation_id)
@@ -415,8 +426,10 @@ class AssistantHost:
         gateway = self.native_support.support.gateway
         self.service.gateway = gateway
         config = load_config(Path(config_path))
+        from .assistant_native_inventory import NativeSessionInventory
+        self.native_state.inventory = NativeSessionInventory(gateway, config)
         for target in config['targets']:
-            if target.thread_id == self.native_state.config['thread_id']:
+            if target.thread_id == self.native_state.config['thread_id'] or target.backend_mode != 'shared':
                 continue
             try:
                 binding = gateway.bind(target)
@@ -442,7 +455,9 @@ class AssistantHost:
             except Exception as error:
                 self.errors['native_capture'] = type(error).__name__
             return self.native_state.view() | {'native_connection': self.native_support.status() if self.native_support else None,
-                'workers': self.worker_status(), 'errors': dict(self.errors)}
+                'workers': self.worker_status(), 'sessions': self.native_state.inventory.summary() if hasattr(self.native_state, 'inventory') else [],
+                'session_read': 'Use assistant_host --action native_read_session with thread_id to read exact live session originals without resuming it.',
+                'errors': dict(self.errors)}
         return self.native_state.view() if self.native_state else {'mode': 'application', **self.context()}
 
     def tick(self):
@@ -579,7 +594,7 @@ def main(argv=None):
     parser.add_argument('--conversation')
     parser.add_argument('--action', choices=['open', 'user_text', 'context', 'status', 'events',
                                           'workers', 'select_worker', 'return_home', 'poll_workers', 'acknowledge',
-                                          'launch_worker', 'delegate', 'track_delegation', 'reconcile_delegation', 'retry_backing', 'native_commit'])
+                                          'launch_worker', 'delegate', 'track_delegation', 'reconcile_delegation', 'retry_backing', 'native_commit', 'native_sessions', 'native_read_session'])
     parser.add_argument('--arguments', default='{}')
     args = parser.parse_args(argv)
     if args.action:

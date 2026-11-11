@@ -181,3 +181,18 @@ To deactivate, remove the assistant configuration and restart only its owning
 monitor. Preserve the additive tables and any newer user records. Restore a
 consistent database backup only for explicit corruption recovery, never as a
 routine rollback that would discard subsequent user work.
+
+## Current native session inventory
+
+Native support lists verified live panes separately from registered control targets.
+A reachable parked conversation is labelled as parked; its old alias does not imply
+that it owns current project work. Standalone native sessions remain identifiable
+and readable without resuming their history into another worker. `native_sessions`
+returns that inventory; `native_read_session` accepts its exact `thread_id` and
+returns bounded original recent messages with source references and roles.
+
+Backing snapshots omit old synthesis bodies, repeated error records and user-turn
+identifiers that merely cause an unchanged snapshot to repeat. Current decisions,
+commitments, recent findings, worker replies and material coverage gaps remain
+bounded, with originals available through the existing scoped memory tools and
+native session reader. Absence of recent synthesis is stated explicitly.
