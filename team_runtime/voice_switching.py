@@ -543,20 +543,28 @@ class TmuxVoiceDriver:
 
     def active_media_processes(self, target: Target) -> set[str]:
         live = self.validate(target)
-        active = set()
+        active, parents = {}, {}
         for process in _descendant_processes(live['pid']):
             try:
+                fields = (process / 'stat').read_text().rsplit(')', 1)[1].split()
+                parents[process.name] = fields[1]
                 arguments = [os.fsdecode(value) for value in (process / 'cmdline').read_bytes().split(b'\0')
                              if value]
-                if not any(Path(value).name in {
+                if any(Path(value).name in {
                         'codex-voice-host', 'codex_voice_launcher.py', 'VoicePushToTalk.exe'
                 } for value in arguments[:3]):
-                    continue
-                started = (process / 'stat').read_text().rsplit(')', 1)[1].split()[19]
-                active.add(f'{process.name}:{started}')
+                    active[process.name] = f'{process.name}:{fields[19]}'
             except OSError:
                 continue
-        return active
+        roots = set()
+        for pid, identity in active.items():
+            parent, seen = parents.get(pid), set()
+            while parent and parent not in seen and parent not in active:
+                seen.add(parent)
+                parent = parents.get(parent)
+            if parent not in active:
+                roots.add(identity)
+        return roots
 
 
 class MediaTelemetry:
