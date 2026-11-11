@@ -46,8 +46,15 @@ class InventoryTests(unittest.TestCase):
             db.execute('CREATE TABLE threads (id TEXT,rollout_path TEXT)')
             db.execute('INSERT INTO threads VALUES (?,?)', ('current-ml', str(path)))
             db.commit()
+        with path.open('a') as stream:
+            stream.write(json.dumps({'type': 'realtime_item', 'timestamp': '2026-11-11T13:46:41Z',
+                'payload': {'type': 'transcript_segment', 'role': 'assistant',
+                    'realtime_session_id': 'voice-1', 'text': 'Choose how to encode the calls.'}})+'\n')
         result = self.inventory.read('current-ml')
         self.assertEqual(result['messages'][0]['text'], 'Real calls exist; choose the encoding.')
+        self.assertEqual(result['spoken_messages'][0]['text'], 'Choose how to encode the calls.')
+        self.assertEqual(result['spoken_messages'][0]['realtime_session_id'], 'voice-1')
+        self.assertNotEqual(result['messages'][0]['text'], result['spoken_messages'][0]['text'])
         self.assertFalse(result['resumed'])
         self.assertTrue(all(c.args[0] == 'thread/loaded/list' for c in self.backend.call.call_args_list))
 
