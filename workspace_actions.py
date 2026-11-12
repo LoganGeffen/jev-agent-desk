@@ -94,7 +94,7 @@ class WorkspaceActions:
         if not isinstance(target, dict) or set(target) != {'tab', 'pane', 'identity'} or any(
                 not isinstance(value, str) or not value for value in target.values()):
             raise ValueError('An exact captured pane is required')
-        required = {'command': {'command'}, 'launch': set(), 'edit': {'turn_id', 'item_id', 'original_text', 'text'}}
+        required = {'command': {'command'}, 'launch': set(), 'task_launch': {'overrides', 'name', 'prompt'}, 'edit': {'turn_id', 'item_id', 'original_text', 'text'}}
         allowed = {**required, 'launch': {'overrides', 'name', 'group_id'}}
         if (operation not in allowed or not isinstance(arguments, dict) or
                 not required[operation] <= set(arguments) or set(arguments) - allowed[operation]):
@@ -116,9 +116,9 @@ class WorkspaceActions:
                 if operation == 'command':
                     with self.app.input_lock:
                         result = self.command(target, arguments['command'])
-                elif operation == 'launch':
+                elif operation in ('launch', 'task_launch'):
                     from agent_launch import launch_agent
-                    result = launch_agent(self.app, source=target, **arguments)
+                    result = launch_agent(self.app, source=target, **arguments, **({'focus': False} if operation == 'task_launch' else {}))
                     if result.get('status') == 'blocked' and result.get('missing_settings'):
                         result.setdefault('error', 'Specify launch settings: ' + ', '.join(result['missing_settings']))
                     if result.get('ok'):

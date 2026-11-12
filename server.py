@@ -234,6 +234,8 @@ class Playground:
         self.lock = threading.Lock()
         self.input_lock = threading.Lock()
         self.workspace_actions = WorkspaceActions(self, self.log.parent / 'workspace-actions.sqlite3')
+        from task_sessions import TaskSessions
+        self.task_sessions = TaskSessions(self, self.log.parent / 'task-sessions.sqlite3')
         self.groups = TabGroups(self.log.parent / "groups.json")
         self.diagnostics = Diagnostics(self.log.parent / 'diagnostics' / 'pipeline.jsonl')
         self.voice = Voice(self.log.parent / "voice.jsonl", trace=self.diagnostics.record)
@@ -957,10 +959,13 @@ class Playground:
 
     def close_pane(self, window, pane, identity):
         with self.input_lock:
-            self.validate_pane(window, pane, identity)
-            self.check_last_pane(window)
-            tmux(self.socket, 'kill-pane', '-t', pane)
-            return self.state()
+            return self.close_pane_locked(window, pane, identity)
+
+    def close_pane_locked(self, window, pane, identity):
+        self.validate_pane(window, pane, identity)
+        self.check_last_pane(window)
+        tmux(self.socket, 'kill-pane', '-t', pane)
+        return self.state()
 
     def check_last_pane(self, window, whole_tab=False):
         windows = tmux(self.socket, 'list-windows', '-t', f'={self.source_session}',
@@ -1186,6 +1191,7 @@ def make_server(playground, port=0, public_origin=None):
                                  "/api/voice-event", "/api/groups/create", "/api/groups/rename",
                                  "/api/tabs/create", "/api/tabs/rename", "/api/tabs/move", "/api/panes/start-agent",
                                  "/api/tabs/close", "/api/panes/close", "/api/scroll", "/api/history", "/api/history/details", "/api/history/file", "/api/agents/settings", "/api/actions",
+                                 '/api/task-sessions/issue', '/api/task-sessions/action',
                                  '/api/close/confirm', '/api/close/cancel', '/api/clarification',
                                  '/api/push/state', '/api/push/subscribe', '/api/push/unsubscribe',
                                  '/api/push/test', '/api/push/mute', '/api/push/open'):
@@ -1193,7 +1199,7 @@ def make_server(playground, port=0, public_origin=None):
                 return
             try:
                 size = int(self.headers.get("Content-Length", "0"))
-                limit = 128000 if self.path in ("/api/speech", "/api/request", "/api/jarvis/turn", "/api/jarvis/turn-decision", "/api/spoken-version", "/api/voice-event") else 8192
+                limit = 128000 if self.path in ("/api/speech", "/api/request", "/api/jarvis/turn", "/api/jarvis/turn-decision", "/api/spoken-version", "/api/voice-event", "/api/task-sessions/issue") else 8192
                 if self.headers.get_content_type() != "application/json" or not 0 < size <= limit:
                     raise ValueError(f"Send a JSON request up to {limit} bytes")
                 body = json.loads(self.rfile.read(size))
@@ -1372,6 +1378,14 @@ def make_server(playground, port=0, public_origin=None):
                     if set(body) - {'source', 'overrides'} or 'source' not in body:
                         raise ValueError('An exact source pane is required')
                     self.send(200, resolve_settings(playground, **body))
+                    return
+                if self.path == '/api/task-sessions/issue':
+                    self.send(200, playground.task_sessions.issue(body))
+                    return
+                if self.path == '/api/task-sessions/action':
+                    if not isinstance(body, dict) or set(body) != {'action', 'token'}:
+                        raise ValueError('Only a task capability and fixed action are accepted')
+                    self.send(200, playground.task_sessions.action(body['token'], body['action']))
                     return
                 if self.path == '/api/actions':
                     if set(body) != {'request_id', 'operation', 'target', 'arguments'}:

@@ -115,16 +115,19 @@ def resolve_settings(playground, source, overrides=None):
             'missing': missing, 'invalid_settings': invalid, 'source': dict(source)}
 
 
-def provider_command(settings, socket, run_dir):
+def provider_command(settings, socket, run_dir, prompt=None):
     if settings['provider'] not in ('codex', 'claude'):
         raise ValueError('Choose Codex or Claude')
-    return [sys.executable, str(Path(__file__).with_name('managed_session.py')), '--worker', '--inherit-settings',
+    argv = [sys.executable, str(Path(__file__).with_name('managed_session.py')), '--worker', '--inherit-settings',
             '--socket', socket, '--run-dir', str(run_dir), '--session-id', uuid.uuid4().hex,
             '--provider', settings['provider'], '--workspace', settings['cwd'],
             '--model', settings['model'], '--effort', settings['effort']]
+    if prompt is not None:
+        argv += ['--prompt', prompt]
+    return argv
 
 
-def launch_agent(playground, source, overrides=None, name=None, group_id=None, timeout=15):
+def launch_agent(playground, source, overrides=None, name=None, group_id=None, timeout=15, *, focus=True, prompt=None):
     with playground.input_lock:
         result = resolve_settings(playground, source, overrides)
         if result['missing']:
@@ -139,7 +142,7 @@ def launch_agent(playground, source, overrides=None, name=None, group_id=None, t
         known_threads = {pane.get('thread_id') for tab in before['tabs'] for pane in tab['panes']}
         if group_id is not None and group_id not in {group['id'] for group in before['groups']}:
             raise ValueError('That tab group is no longer available')
-        argv = provider_command(settings, playground.socket, playground.log.parent)
+        argv = provider_command(settings, playground.socket, playground.log.parent, prompt) if prompt is not None else provider_command(settings, playground.socket, playground.log.parent)
         validate_source(playground, source)
         result.update(ok=False, status='uncertain', attempted=True, retryable=False)
         try:
@@ -168,7 +171,8 @@ def launch_agent(playground, source, overrides=None, name=None, group_id=None, t
                 result.update(ok=True, status='completed', identity=pane['identity'], thread_id=pane['thread_id'])
                 if group_id is not None:
                     playground.groups.move(tab, group_id, None, current['tabs'])
-                playground.focus(tab, pane_id)
+                if focus:
+                    playground.focus(tab, pane_id)
                 return result
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             result.update(ok=False, status='uncertain', error=f'Launch observation failed: {error}')
