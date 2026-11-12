@@ -23,6 +23,21 @@ PAGE = r'''<!doctype html><meta charset="utf-8"><title>Local voice media</title>
 window.voice = (() => {
   let peer, channel, input, output, context, incoming, inputMeter, outputMeter;
   let muted = true, suppressed = true, closed = false, failure, answered = false;
+  const history = [];
+  let firstFailure, firstError;
+  function note(event, reason, error) {
+    const entry = {time_ms: Date.now(), event, reason,
+      peer: peer?.connectionState, ice: peer?.iceConnectionState,
+      channel: channel?.readyState, requested_close: closed,
+      error_detail: error?.errorDetail, sctp_cause: error?.sctpCauseCode};
+    history.push(entry);
+    if (history.length > 32) history.shift();
+    return entry;
+  }
+  function fail(reason) {
+    if (!failure) { failure = reason; firstFailure = note('failure', reason); }
+  }
+  function lifecycle() { return {events: history.slice(), first_failure: firstFailure, first_error: firstError}; }
   let readyResolve, readyReject;
   const ready = new Promise((resolve, reject) => { readyResolve=resolve; readyReject=reject; });
   ready.catch(() => {});
@@ -64,7 +79,7 @@ window.voice = (() => {
   }
   async function close() {
     if (closed) return;
-    closed = true; muted = suppressed = true;
+    closed = true; note('requested_close'); muted = suppressed = true;
     audio.muted = true;
     if (input) input.getTracks().forEach(track => { track.enabled = false; track.stop(); });
     if (peer) peer.close();
@@ -85,19 +100,22 @@ window.voice = (() => {
       peer = new RTCPeerConnection({iceServers:[]});
       peer.addTransceiver('audio', {direction:'sendrecv'});
       channel = peer.createDataChannel('oai-events');
-      channel.onopen = () => readyResolve();
-      channel.onclose = () => { if (!closed) { failure='data channel closed'; readyReject(new Error(failure)); } };
+      channel.onopen = () => { note('channel_open'); readyResolve(); };
+      channel.onclose = () => { note('channel_close'); if (!closed) { fail('data channel closed'); readyReject(new Error(failure)); } };
+      channel.onerror = event => { const entry = note('channel_error', undefined, event.error); firstError ||= entry; };
+      peer.oniceconnectionstatechange = () => note('ice_state');
       peer.ondatachannel = event => event.channel.close();
       peer.ontrack = event => {
         if (event.track.kind !== 'audio' || closed) return;
         incoming = new MediaStream([event.track]);
         audio.srcObject = incoming;
         audio.muted = suppressed;
-        audio.play().catch(() => { failure='speaker playback unavailable'; });
+        audio.play().catch(() => { fail('speaker playback unavailable'); });
         if (context) { clearMeter(outputMeter); outputMeter=meter(incoming); }
       };
       peer.onconnectionstatechange = () => {
-        if (!closed && peer.connectionState === 'failed') failure='transport failed';
+        note('peer_state');
+        if (!closed && peer.connectionState === 'failed') fail('transport failed');
       };
       await peer.setLocalDescription(await peer.createOffer());
       if (peer.iceGatheringState !== 'complete') {
@@ -130,7 +148,7 @@ window.voice = (() => {
         echoCancellation:true,noiseSuppression:true,autoGainControl:true},video:false});
       const track = input.getAudioTracks()[0];
       track.enabled = false;
-      track.onended = () => { if (!closed) failure='microphone ended'; };
+      track.onended = () => { if (!closed) fail('microphone ended'); };
       if (typeof audio.setSinkId !== 'function') throw new Error('speaker selection unavailable');
       await audio.setSinkId(outputId);
       const transceiver = peer.getTransceivers().find(t => t.receiver.track.kind === 'audio');
@@ -178,7 +196,7 @@ window.voice = (() => {
     }
     return sample;
   }
-  return {handle, close, diagnostics};
+  return {handle, close, diagnostics, lifecycle};
 })();
 </script>'''
 
@@ -330,6 +348,7 @@ try {
             pass
 
     def record_diagnostics(self, sample):
+        sample = dict(sample, timestamp=datetime.now(timezone.utc).isoformat(), pid=os.getpid())
         line = json.dumps(sample, separators=(',', ':'), allow_nan=False)
         self.diagnostics_rows.append(line)
         try:
@@ -337,6 +356,14 @@ try {
         except OSError:
             pass
         print(line, file=sys.stderr, flush=True)
+
+    async def failure_lifecycle(self):
+        if self.page:
+            try:
+                return await asyncio.wait_for(self.page.evaluate('() => window.voice.lifecycle()'), .25)
+            except Exception:
+                pass
+        return {}
 
     async def close(self):
         if self.diagnostics_task and not self.diagnostics_task.done():
@@ -367,7 +394,35 @@ try {
             self.page = self.browser = self.driver = self.server = None
 
 
-def record_failure(error, stage, path=None):
+def safe_lifecycle(value):
+    if not isinstance(value, dict):
+        return {}
+    allowed = {
+        'event': {'channel_open', 'channel_close', 'channel_error', 'ice_state', 'peer_state', 'failure', 'requested_close'},
+        'reason': {'data channel closed', 'transport failed', 'microphone ended', 'speaker playback unavailable'},
+        'peer': {'new', 'connecting', 'connected', 'disconnected', 'failed', 'closed'},
+        'ice': {'new', 'checking', 'connected', 'completed', 'disconnected', 'failed', 'closed'},
+        'channel': {'connecting', 'open', 'closing', 'closed'},
+        'error_detail': {'data-channel-failure', 'dtls-failure', 'fingerprint-failure', 'sctp-failure', 'sdp-syntax-error', 'hardware-encoder-not-available', 'hardware-encoder-error'},
+    }
+    def clean(row):
+        if not isinstance(row, dict):
+            return {}
+        result = {key: row[key] for key, choices in allowed.items()
+                  if isinstance(row.get(key), str) and row[key] in choices}
+        for key, maximum in [('time_ms', 10**15), ('sctp_cause', 65535)]:
+            if type(row.get(key)) is int and 0 <= row[key] <= maximum:
+                result[key] = row[key]
+        if type(row.get('requested_close')) is bool:
+            result['requested_close'] = row['requested_close']
+        return result
+    rows = value.get('events')
+    return {'events': [clean(row) for row in rows[-32:]] if isinstance(rows, list) else [],
+            'first_failure': clean(value.get('first_failure')),
+            'first_error': clean(value.get('first_error'))}
+
+
+def record_failure(error, stage, path=None, lifecycle=None):
     categories = {
         'data channel closed': 'data_channel_closed',
         'transport failed': 'transport_failed',
@@ -385,6 +440,7 @@ def record_failure(error, stage, path=None):
     record = {'type': 'voice_failure', 'timestamp': datetime.now(timezone.utc).isoformat(),
               'pid': os.getpid(), 'stage': stage if isinstance(stage, str) and stage in stages else 'unknown',
               'reason': reason, 'exception': type(error).__name__ if type(error).__name__ in error_types else 'other'}
+    record['lifecycle'] = safe_lifecycle(lifecycle)
     text = json.dumps(record, separators=(',', ':'))
     print(text, file=sys.stderr, flush=True)
     target = path or Path(__file__).with_name('voice-last-failure.json')
@@ -416,7 +472,7 @@ async def main():
     except EOFError:
         pass
     except Exception as error:
-        record_failure(error, stage)
+        record_failure(error, stage, lifecycle=await host.failure_lifecycle())
         raise
     finally:
         await host.close()
