@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import fcntl
@@ -200,7 +201,7 @@ class BackfillSource:
         self.source_id, self.scope, self.path = source_id, scope, Path(path)
 
     def poll(self, cursor):
-        with sqlite3.connect(f'file:{self.path}?mode=ro', uri=True) as db:
+        with closing(sqlite3.connect(f'file:{self.path}?mode=ro', uri=True)) as db:
             job = db.execute('SELECT id,spec FROM job').fetchone()
             if not job or json.loads(job[1])['scope'] != self.scope: raise SourceCoverageError('backfill scope mismatch')
             previous = json.loads(cursor) if cursor else {'job_id': job[0], 'seq': 0}
