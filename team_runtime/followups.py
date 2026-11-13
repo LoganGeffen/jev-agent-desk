@@ -250,10 +250,11 @@ def admit(db, scope, source_id, event, now):
     historical = payload.get('historical_reconciliation', {})
     progress = payload.get('reconciliation_progress', {})
     coverage = payload.get('backfill_coverage', {})
-    job = progress.get('job_id') or historical.get('job_id')
+    job = progress.get('job_id') or historical.get('job_id') or payload.get('job_id')
     if not job:
         return
-    keep = ('job_id','source_id','start','end','mode','listing_complete','content_gaps','collected_at','total_staged','consumed_through','remaining_staged','listing_tasks_complete','total','content_gap_count','analysis')
+    source_id = source_id + ':progress' if progress else historical.get('source_id') or coverage.get('source_id') or source_id
+    keep = ('job_id','source_id','start','end','mode','listing_complete','content_gaps','collected_at','total_staged','consumed_through','remaining_staged','listing_tasks_complete','listing_tasks_total','total','content_gap_count','analysis','scanned_records','unique_original_units','undated_units','omitted_source_records','semantics')
     value = {key: (progress | coverage | historical)[key] for key in keep if key in (progress | coverage | historical)}
     old = db.execute('SELECT payload FROM followup_coverage WHERE scope=? AND job_id=? AND source_id=?', (scope, job, source_id)).fetchone()
     if old:

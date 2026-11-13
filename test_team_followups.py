@@ -89,6 +89,21 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(coverage['reviewed_original_units'], 0)
         self.assertEqual(self.runtime.memory_page('work', 'followup_coverage')['total_matching'], 1)
 
+    def test_provider_coverage_and_ingestion_progress_remain_distinct(self):
+        events = []
+        for name, complete in [('mail', True), ('dms', False)]:
+            events.append(SourceEvent(name, name, 1, {
+                'historical_reconciliation': {'job_id': 'job', 'source_id': name},
+                'backfill_coverage': {'source_id': name, 'start': 1, 'end': 2, 'listing_complete': complete}}, name))
+        events.append(SourceEvent('progress', 'progress', 1, {'reconciliation_progress': {
+            'job_id': 'job', 'listing_tasks_complete': 1, 'listing_tasks_total': 2, 'remaining_staged': 3}}, 'progress'))
+        self.runtime.accept_batch('work', 'history', None, '1', events)
+        rows = self.runtime.memory_page('work', 'followup_coverage')['records']
+        self.assertEqual({r['source_id'] for r in rows}, {'mail', 'dms', 'history:progress'})
+        progress = next(r for r in rows if r['source_id'] == 'history:progress')['payload']
+        self.assertEqual(progress['listing_tasks_total'], 2)
+        self.assertEqual(progress['remaining_staged'], 3)
+
     def test_assistant_claim_cannot_supply_closure_proof(self):
         self.runtime.accept_batch('work', 'assistant', None, '1', [SourceEvent('claim','claim',1,
             {'text': 'I completed the work', 'role': 'assistant', 'timestamp': '2026-11-12T12:00:00Z'}, 'session:claim')])
