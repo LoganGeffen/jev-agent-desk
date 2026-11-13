@@ -166,7 +166,7 @@ class TeamMonitor:
             if source.source_id in source_ids:
                 raise ValueError(f'duplicate source_id {source.source_id!r}')
             source_ids.add(source.source_id)
-        self.scheduler = TeamScheduler(runtime, provider, max_workers=max_workers, event_limit=32)
+        self.scheduler = TeamScheduler(runtime, provider, max_workers=max_workers, event_limit=8)
         self.socket = ReadSocket(runtime, socket_path, scope)
         self.supervisor = supervisor
         self.assistant = assistant

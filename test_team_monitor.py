@@ -147,6 +147,25 @@ class MonitorCase(unittest.TestCase):
 
 
 class ContinuousServiceTests(MonitorCase):
+    def test_production_scheduler_bounds_backfill_without_losing_unreviewed_events(self):
+        runtime = TeamRuntime(self.db); self.addCleanup(runtime.close)
+        batches = []
+        class Provider:
+            def run(self, role, context):
+                batches.append(len(context.pending_events))
+                return RoleResult('reviewed', followup_reviewed_refs=[u['ref'] for u in context.followup_evidence])
+        monitor = TeamMonitor(runtime, (), Provider(), scope='project', socket_path=self.socket,
+                              poll_seconds=60, role_seconds=300)
+        self.addCleanup(monitor.scheduler.close)
+        runtime.ensure_responsibility('awareness', 'project', 'awareness', 300, 0)
+        runtime.accept_batch('project', 'history', None, '1', tuple(
+            SourceEvent(str(i), str(i), 1, {'text': 'Original evidence ' + str(i), 'timestamp': 1700000000 + i}, 'original:' + str(i))
+            for i in range(40)))
+        for _ in range(5):
+            monitor.scheduler.run_due()
+        self.assertEqual(batches, [8] * 5)
+        self.assertEqual(runtime.pending_events('project'), [])
+
     def test_polling_socket_and_status_continue_during_bounded_nonoverlapping_roles(self):
         runtime = TeamRuntime(self.db)
         self.addCleanup(runtime.close)
