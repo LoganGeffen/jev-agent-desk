@@ -202,27 +202,40 @@ class BackfillSource:
 
     def poll(self, cursor):
         with closing(sqlite3.connect(f'file:{self.path}?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
             job = db.execute('SELECT id,spec FROM job').fetchone()
             if not job or json.loads(job[1])['scope'] != self.scope: raise SourceCoverageError('backfill scope mismatch')
             previous = json.loads(cursor) if cursor else {'job_id': job[0], 'seq': 0}
             if previous['job_id'] != job[0]: raise SourceCoverageError('backfill ledger identity changed')
-            row = db.execute('SELECT seq,event FROM spool WHERE seq>? ORDER BY seq LIMIT 1', (previous['seq'],)).fetchone()
-            if not row: return None
-            event = json.loads(row[1])
+            rows = db.execute('SELECT seq,event FROM spool WHERE seq>? ORDER BY seq LIMIT 8', (previous['seq'],)).fetchall()
+            if not rows: return None
             total = db.execute('SELECT count(*) FROM spool').fetchone()[0]
             tasks = db.execute('SELECT status,coverage FROM tasks').fetchall()
             progress = {
                 'job_id': job[0], 'start': json.loads(job[1])['start'], 'end': json.loads(job[1])['end'],
-                'total_staged': total, 'consumed_through': row[0], 'remaining_staged': total - row[0],
+                'total_staged': total,
                 'listing_tasks_complete': sum(t[0] == 'complete' for t in tasks), 'listing_tasks_total': len(tasks),
                 'content_gap_count': sum(len(json.loads(t[1]).get('content_gaps', [])) for t in tasks),
                 'analysis': 'Ingested is not reconciled; inspect pending role events and reviewed unit coverage.'}
-            progress_id = digest([job[0], progress])
-            observation = SourceEvent(progress_id, progress_id, 1,
-                                      {'kind': 'reconciliation_progress', 'reconciliation_progress': progress},
-                                      'backfill-progress:' + job[0])
-            return SourceBatch(json.dumps({'job_id': job[0], 'seq': row[0], 'progress': progress_id}),
-                               (SourceEvent(**event), observation))
+            originals = []
+            batch = None
+            for sequence, encoded in rows:
+                event = SourceEvent(**json.loads(encoded))
+                current_progress = dict(progress, consumed_through=sequence, remaining_staged=total-sequence)
+                progress_id = digest([job[0], current_progress])
+                observation = SourceEvent(progress_id, progress_id, 1,
+                    {'kind': 'reconciliation_progress', 'reconciliation_progress': current_progress},
+                    'backfill-progress:' + job[0])
+                candidate = SourceBatch(json.dumps({'job_id': job[0], 'seq': sequence, 'progress': progress_id}),
+                                        tuple(originals + [event, observation]))
+                if len(json.dumps(asdict(candidate)).encode()) > 64 * 1024:
+                    if batch is None:
+                        raise SourceCoverageError('Backfill record exceeds batch size bound; cursor unchanged')
+                    break
+                originals.append(event)
+                batch = candidate
+            return batch
+
 
 
 def timestamp(value):

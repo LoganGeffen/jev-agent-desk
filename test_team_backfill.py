@@ -48,9 +48,9 @@ class BackfillTests(unittest.TestCase):
             runtime = TeamRuntime(Path(directory)/'team.sqlite'); self.addCleanup(runtime.close)
             cursor = None
             while batch := reader.poll(cursor):
-                self.assertEqual(runtime.accept_batch('work', reader.source_id, cursor, batch.cursor, batch.events), 2)
+                self.assertEqual(runtime.accept_batch('work', reader.source_id, cursor, batch.cursor, batch.events), len(batch.events))
                 self.assertEqual(runtime.accept_batch('work', reader.source_id, cursor, batch.cursor, batch.events), 0)
-                progress = batch.events[1].payload['reconciliation_progress']
+                progress = batch.events[-1].payload['reconciliation_progress']
                 self.assertEqual(progress['listing_tasks_complete'], progress['listing_tasks_total'])
                 cursor = batch.cursor
             self.assertEqual(progress['remaining_staged'], 0)
@@ -147,3 +147,57 @@ class BackfillTests(unittest.TestCase):
             ledger=BackfillLedger(path,spec);ledger.close()
             with self.assertRaises(ValueError):BackfillLedger(path,{**spec,'end':201})
             with self.assertRaises(SourceCoverageError):BackfillSource('history','personal',path).poll(None)
+
+    def test_bounded_multi_record_drain_keeps_exact_ids_and_one_progress(self):
+        from dataclasses import asdict
+        from team_runtime.models import SourceEvent
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'spool.sqlite';spec={**self.spec(),'tasks':[]}
+            ledger=BackfillLedger(path,spec);self.addCleanup(ledger.close)
+            with ledger.db:
+                for i in range(18):
+                    event=SourceEvent(f'event-{i}',f'item-{i}',1,{'original':i},f'ref-{i}')
+                    ledger.db.execute('INSERT INTO spool(event) VALUES (?)',(json.dumps(asdict(event)),))
+            expected=[json.loads(r[0]) for r in ledger.db.execute('SELECT event FROM spool ORDER BY seq')]
+            reader=BackfillSource('historical','work',path);cursor=None;actual=[];counts=[]
+            while batch:=reader.poll(cursor):
+                self.assertEqual(batch,reader.poll(cursor))
+                self.assertLessEqual(len(json.dumps(asdict(batch)).encode()),65536)
+                originals=batch.events[:-1];counts.append(len(originals))
+                actual.extend(asdict(e) for e in originals)
+                self.assertEqual(batch.events[-1].payload['kind'],'reconciliation_progress')
+                progress=batch.events[-1].payload['reconciliation_progress']
+                self.assertEqual(progress['consumed_through'],len(actual))
+                self.assertEqual(progress['remaining_staged'],len(expected)-len(actual))
+                cursor=batch.cursor
+            self.assertEqual(counts,[8,8,3]);self.assertEqual(actual,expected)
+
+    def test_byte_bound_stops_before_next_original_without_skipping_it(self):
+        from dataclasses import asdict
+        from team_runtime.models import SourceEvent
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'spool.sqlite';ledger=BackfillLedger(path,{**self.spec(),'tasks':[]})
+            self.addCleanup(ledger.close)
+            with ledger.db:
+                for i in range(3):
+                    e=SourceEvent(str(i),str(i),1,{'text':'x'*32000},'ref')
+                    ledger.db.execute('INSERT INTO spool(event) VALUES (?)',(json.dumps(asdict(e)),))
+            reader=BackfillSource('historical','work',path);cursor=None;ids=[]
+            while batch:=reader.poll(cursor):
+                self.assertLessEqual(len(json.dumps(asdict(batch)).encode()),65536)
+                ids.extend(e.event_id for e in batch.events[:-1]);cursor=batch.cursor
+            self.assertEqual(ids[1:],['0','1','2'])
+
+    def test_oversized_original_is_explicit_gap_and_never_skipped(self):
+        from dataclasses import asdict
+        from team_runtime.models import SourceEvent
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'spool.sqlite';ledger=BackfillLedger(path,{**self.spec(),'tasks':[]})
+            self.addCleanup(ledger.close)
+            with ledger.db:
+                e=SourceEvent('large','large',1,{'text':'x'*65536},'ref')
+                ledger.db.execute('INSERT INTO spool(event) VALUES (?)',(json.dumps(asdict(e)),))
+            reader=BackfillSource('historical','work',path);first=reader.poll(None)
+            self.assertEqual(len(first.events),2)
+            with self.assertRaisesRegex(SourceCoverageError,'cursor unchanged'):reader.poll(first.cursor)
+            self.assertEqual(reader.poll(None),first)
