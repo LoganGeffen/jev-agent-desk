@@ -102,10 +102,11 @@ def followup_registry_context(context):
     registry = context.get('followup_registry')
     if not isinstance(registry, dict):
         return {'availability': 'unavailable'}
-    result = {key: registry[key] for key in ('total', 'by_status', 'authority', 'coverage') if key in registry}
+    result = {key: registry[key] for key in ('total', 'by_status', 'registry_revision', 'authority', 'coverage') if key in registry}
     result.update({'availability': 'available',
                    'retrieve': {'tool': 'team_recall', 'collection': 'followups', 'limit': 20},
-                   'semantics': 'Page next_before until null for complete relevant registry. Inspect exact evidence with team_record. Candidates do not authorize execution or establish active workers.'})
+                   'semantics': 'Page next_before until null; inspect originals with team_record. Candidates are not execution authority or active workers.',
+                   'cached_tool_fallback': "Python team_runtime.mcp.request(scope_socket, scope, 'team_recall', {'collection':'followups','limit':20}); scope_socket is in read_only_retrieval_sockets."})
     overview = []
     for row in context.get('followups', [])[:3]:
         if not isinstance(row, dict):

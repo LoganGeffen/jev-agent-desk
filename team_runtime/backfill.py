@@ -208,7 +208,21 @@ class BackfillSource:
             if previous['job_id'] != job[0]: raise SourceCoverageError('backfill ledger identity changed')
             row = db.execute('SELECT seq,event FROM spool WHERE seq>? ORDER BY seq LIMIT 1', (previous['seq'],)).fetchone()
             if not row: return None
-            return SourceBatch(json.dumps({'job_id': job[0], 'seq': row[0]}), (SourceEvent(**json.loads(row[1])),))
+            event = json.loads(row[1])
+            total = db.execute('SELECT count(*) FROM spool').fetchone()[0]
+            tasks = db.execute('SELECT status,coverage FROM tasks').fetchall()
+            progress = {
+                'job_id': job[0], 'start': json.loads(job[1])['start'], 'end': json.loads(job[1])['end'],
+                'total_staged': total, 'consumed_through': row[0], 'remaining_staged': total - row[0],
+                'listing_tasks_complete': sum(t[0] == 'complete' for t in tasks), 'listing_tasks_total': len(tasks),
+                'content_gap_count': sum(len(json.loads(t[1]).get('content_gaps', [])) for t in tasks),
+                'analysis': 'Ingested is not reconciled; inspect pending role events and reviewed unit coverage.'}
+            progress_id = digest([job[0], progress])
+            observation = SourceEvent(progress_id, progress_id, 1,
+                                      {'kind': 'reconciliation_progress', 'reconciliation_progress': progress},
+                                      'backfill-progress:' + job[0])
+            return SourceBatch(json.dumps({'job_id': job[0], 'seq': row[0], 'progress': progress_id}),
+                               (SourceEvent(**event), observation))
 
 
 def timestamp(value):

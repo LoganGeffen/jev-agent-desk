@@ -117,6 +117,25 @@ reads a record's exact JSON in chunks; pass `next_offset` and the returned `vers
 to continue. A changed record rejects continuation rather than mixing versions.
 Both tools are read-only and use the server's fixed scope. No histories are deleted.
 
+Follow-up candidates live in the separate `followups` registry, with immutable
+updates in `followup_history`. They retain original evidence, dates, ownership
+confidence and open/waiting/unknown/closed state. These are fallible analysis,
+not execution grants, authenticated commitments or proof that a worker is running.
+For broad planning, page `team_recall` with `collection="followups"` through
+`next_before=null`, inspect source records, and report coverage gaps alongside any
+priority subset. A short brief cannot establish that reconciliation is complete.
+If an existing MCP client cached the earlier collection enum, use the same private
+read socket through `team_runtime.mcp.request`; no conversation restart is needed.
+
+Historical reconciliation uses a separate bounded ledger and source ID. Run
+`python -m team_runtime.backfill --help` for provider reads and
+`python -m team_runtime.followup_replay --help` for already-retained originals.
+Both require explicit dates and preserve continuous polling cursors. Register each
+staged ledger as a `historical_backfill` source with its own ID and absolute `path`.
+Listing completion, content gaps, ingestion and analysis are separate states;
+current draft inventory does not prove historical sending, and document modification
+times do not establish when a request was made. Keep ledgers and reports private.
+
 Background runs freeze at most 8 source events, with explicit previews for oversized
 events. Incomplete previews or omitted user instructions/current decisions/open
 commitments force a durable coverage gap and a partial result. Events outside the

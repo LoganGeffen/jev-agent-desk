@@ -48,9 +48,12 @@ class BackfillTests(unittest.TestCase):
             runtime = TeamRuntime(Path(directory)/'team.sqlite'); self.addCleanup(runtime.close)
             cursor = None
             while batch := reader.poll(cursor):
-                self.assertEqual(runtime.accept_batch('work', reader.source_id, cursor, batch.cursor, batch.events), 1)
+                self.assertEqual(runtime.accept_batch('work', reader.source_id, cursor, batch.cursor, batch.events), 2)
                 self.assertEqual(runtime.accept_batch('work', reader.source_id, cursor, batch.cursor, batch.events), 0)
+                progress = batch.events[1].payload['reconciliation_progress']
+                self.assertEqual(progress['listing_tasks_complete'], progress['listing_tasks_total'])
                 cursor = batch.cursor
+            self.assertEqual(progress['remaining_staged'], 0)
             self.assertIsNone(runtime.current_cursor('work', 'mail'))
             self.assertIsNone(reader.poll(cursor))
             self.assertIsNone(runtime.current_cursor('work', 'slack-dms'))
