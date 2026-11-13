@@ -152,9 +152,17 @@ def apply(db, scope, commit_id, updates, units, now):
         date = None if state_evidence.get('date_basis') == 'document_modified_time_not_request_date' else state_evidence['source_at']
         old = db.execute('SELECT * FROM followups WHERE scope=? AND source_key=?', (scope, key)).fetchone()
         outcome = 'applied'
+        enrich = False
         if old:
             if old['superseded_by']:
                 outcome = 'ignored_superseded'
+            elif (date is not None and date == old['source_at']
+                  and update['state_ref'] in json.loads(old['evidence_refs'])
+                  and set(refs) - set(json.loads(old['evidence_refs']))
+                  and not update['supersedes'] and not update['reopen']):
+                enrich = True
+                outcome = ('enriched_context' if all(update[name] == old[name]
+                    for name in ('status', 'owner', 'owner_confidence')) else 'ignored_equal_date_conflict')
             elif date is None or old['source_at'] is not None and date <= old['source_at']:
                 outcome = ('ignored_equal_date_conflict' if date is not None and date == old['source_at'] and any(update[name] != old[name] for name in ('status', 'owner', 'owner_confidence')) else 'ignored_older_or_undated')
             elif old['status'] == 'closed' and update['status'] != 'closed' and not update['reopen']:
@@ -171,6 +179,16 @@ def apply(db, scope, commit_id, updates, units, now):
                     outcome = 'ignored_invalid_or_old_supersession'
         db.execute('INSERT INTO followup_history VALUES (?,?,?,?,?,?)',
             (scope, key, commit_id, json.dumps({**update, 'source_dates': {ref: {'source_at': evidence[ref]['source_at'], 'date_basis': evidence[ref]['date_basis']} for ref in refs}}), outcome, now))
+        if enrich:
+            descriptive = outcome == 'enriched_context'
+            db.execute('''UPDATE followups SET title=?,next_check=?,evidence_refs=?,source_record_refs=?,
+                          revision=revision+1,updated_at=? WHERE scope=? AND source_key=?''',
+                (update['title'] if descriptive else old['title'],
+                 update['next_check'] if descriptive else old['next_check'],
+                 json.dumps(sorted(set(json.loads(old['evidence_refs'])) | set(refs))),
+                 json.dumps(sorted(set(json.loads(old['source_record_refs'])) |
+                                   {evidence[ref]['source_record_ref'] for ref in refs}, key=str)),
+                 now, scope, key))
         if outcome != 'applied':
             continue
         if update['supersedes']:

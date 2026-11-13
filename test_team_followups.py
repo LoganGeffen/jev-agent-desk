@@ -89,6 +89,52 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(self.runtime.memory_page('work', 'followups')['records'][0]['title'], 'Review received packet')
         self.assertEqual(self.runtime.commitments('work'), [])
 
+    def test_equal_state_context_enrichment_preserves_state_and_original_dates(self):
+        from team_runtime.followups import apply
+        units = evidence_units([{'record_id': 1, 'payload': {'followup_evidence': [
+            {'ref': 'request', 'origin_ref': 'thread', 'source_at': 200, 'text': 'What is CSU?'},
+            {'ref': 'announcement', 'origin_ref': 'thread', 'source_at': 100, 'text': 'CSU funding program'},
+            {'ref': 'later-context', 'origin_ref': 'thread', 'source_at': 300, 'text': 'Additional context'},
+            {'ref': 'equal-context', 'origin_ref': 'thread', 'source_at': 200, 'text': 'Same-time context'}]}}])
+        base = delta(units[0], status='closed', owner='Manny', owner_confidence='explicit',
+                     closure_evidence=['request'])
+        apply(self.runtime.connection, 'work', 'first', [base], units, 1)
+        units[1]['source_record_ref'] = 'source_events:2'
+        enriched = dict(base, title='Clarify CSU funding program', next_check='Retain funding reference',
+                        evidence_refs=['request', 'announcement', 'later-context', 'equal-context'])
+        apply(self.runtime.connection, 'work', 'second', [enriched], units, 2)
+        row = dict(self.runtime.connection.execute('SELECT * FROM followups').fetchone())
+        self.assertEqual(row['title'], enriched['title'])
+        self.assertEqual(row['source_at'], 200)
+        self.assertEqual(row['first_source_at'], 200)
+        self.assertEqual(set(json.loads(row['source_record_refs'])), {'source_events:1', 'source_events:2'})
+        self.assertEqual(row['status'], 'closed')
+        self.assertEqual(row['owner'], 'Manny')
+        self.assertEqual(json.loads(row['closure_evidence']), ['request'])
+        self.assertEqual(set(json.loads(row['evidence_refs'])), set(enriched['evidence_refs']))
+
+    def test_equal_state_conflicting_enrichment_attaches_evidence_without_reassigning(self):
+        from team_runtime.followups import apply
+        units = evidence_units([{'record_id': 1, 'payload': {'followup_evidence': [
+            {'ref': 'done', 'origin_ref': 'thread', 'source_at': 200, 'text': 'Completed'},
+            {'ref': 'context', 'origin_ref': 'thread', 'source_at': 100, 'text': 'Older request'}]}}])
+        base = delta(units[0], status='closed', owner='Manny', owner_confidence='explicit', closure_evidence=['done'])
+        apply(self.runtime.connection, 'work', 'first', [base], units, 1)
+        conflict = dict(base, status='open', owner='Logan', title='Misleading reassignment',
+                        next_check='Do again', evidence_refs=['done', 'context'])
+        apply(self.runtime.connection, 'work', 'second', [conflict], units, 2)
+        row = dict(self.runtime.connection.execute('SELECT * FROM followups').fetchone())
+        for field in ('status', 'owner', 'owner_confidence', 'title', 'next_check'):
+            self.assertEqual(row[field], base[field])
+        self.assertEqual(set(json.loads(row['evidence_refs'])), {'done', 'context'})
+        self.assertEqual(self.runtime.context('work')['followup_registry']['coverage']['date_conflicts_pending'], 1)
+        self.runtime.connection.execute("UPDATE followups SET superseded_by='other'")
+        apply(self.runtime.connection, 'work', 'third', [dict(base, title='Must stay unchanged',
+              evidence_refs=['done', 'context'])], units, 3)
+        row = dict(self.runtime.connection.execute('SELECT * FROM followups').fetchone())
+        self.assertEqual(row['title'], base['title'])
+        self.assertEqual(row['revision'], 2)
+
     def test_native_gmail_slack_document_shapes_preserve_dates_labels_and_omissions(self):
         events = [{'record_id': 5, 'payload': {'messages': [{'id': 'm', 'thread_id': 't', 'email_ts': '2026-11-12T15:40:50-05:00', 'labels': ['DRAFT']}],
             'threads': [{'id': 't', 'messages': [{'id': 'm', 'headers': {'subject': 'Quote'}, 'text': 'Attached quotation', 'truncated': True}]}]}}]
