@@ -12,6 +12,7 @@ ANSI = re.compile(r'\x1b\[[0-9;]*m')
 def require_empty_composer(socket, agent):
     codex_actions.check_target(socket, agent)
     screen = codex_actions.tmux(socket, 'capture-pane', '-p', '-e', '-t', agent['pane_id'])
+    screen = re.sub(r'\x1b\[(?:48;5;\d+|48;2;\d+;\d+;\d+|49)m', '', screen)
     plain = ANSI.sub('', screen)
     if codex_actions.working_indicator(plain):
         raise ValueError('Wait for the running turn before changing the conversation')

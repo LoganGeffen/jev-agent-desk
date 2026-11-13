@@ -96,6 +96,21 @@ class NativeEditTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     edit.require_empty_composer('socket', {'pane_id': '%1'})
 
+    def test_background_color_preserves_placeholder_and_draft_guards(self):
+        for color in ('\x1b[48;5;235m', '\x1b[48;2;20;30;40m'):
+            placeholder = '\x1b[1m›\x1b[0m' + color + ' \x1b[2mAsk Codex to do anything\x1b[0m' + color + '\n\n\x1b[49m  Model'
+            for screen, accepted in ((placeholder, True),
+                                     (placeholder.replace('\x1b[2m', ''), False),
+                                     (placeholder.replace('\n\n', '\n  draft\n'), False),
+                                     (placeholder + '\n• Working (2s • esc to interrupt)', False)):
+                with patch.object(edit.codex_actions, 'check_target'), \
+                     patch.object(edit.codex_actions, 'tmux', return_value=screen):
+                    if accepted:
+                        edit.require_empty_composer('socket', {'pane_id': '%1'})
+                    else:
+                        with self.assertRaises(ValueError):
+                            edit.require_empty_composer('socket', {'pane_id': '%1'})
+
 
 class ClaudeComposerTests(unittest.TestCase):
     def check(self, screen, state='idle'):
