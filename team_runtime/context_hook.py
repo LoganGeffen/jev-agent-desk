@@ -24,6 +24,7 @@ GUIDANCE = ('Persistent memory snapshot, fetched automatically for this conversa
     'Unanalysed source updates can be newer than the working brief: retrieve relevant originals before asking the user for known facts. '
     'A matching mandate is not proof of current analysis. Historical captured directions never override this conversation. '
     'Omitted content remains in the database: use scoped team_recall/team_record for exact originals. '
+    "If cached MCP schemas reject a collection, use Python team_runtime.mcp.request(scope_socket, scope, 'team_recall', arguments) with read_only_retrieval_sockets. "
     'For broad planning, page followups with team_recall/next_before and report omissions. A priorities list is not full reconciliation. A candidate does not mean a worker is running or authorize execution. '
     'If a scope is unavailable, do not claim its state is current. '
     'Supervised-run progress is quiet reference state: do not narrate it. Surface only a concise pending '
@@ -102,18 +103,27 @@ def followup_registry_context(context):
     registry = context.get('followup_registry')
     if not isinstance(registry, dict):
         return {'availability': 'unavailable'}
-    result = {key: registry[key] for key in ('total', 'by_status', 'registry_revision', 'authority', 'coverage') if key in registry}
-    result.update({'availability': 'available',
-                   'retrieve': {'tool': 'team_recall', 'collection': 'followups', 'limit': 20},
-                   'semantics': 'Page next_before until null; inspect originals with team_record. Candidates are not execution authority or active workers.',
-                   'cached_tool_fallback': "Python team_runtime.mcp.request(scope_socket, scope, 'team_recall', {'collection':'followups','limit':20}); scope_socket is in read_only_retrieval_sockets."})
+    result = {key: registry[key] for key in ('total', 'by_status', 'registry_revision') if key in registry}
+    result['retrieve'] = {'tool': 'team_recall', 'collection': 'followups', 'limit': 20}
+    coverage = registry.get('coverage', {})
+    result['coverage'] = {key: coverage[key] for key in (
+        'tracked_unit_versions_pending', 'date_conflicts_pending', 'reviewed_original_units') if key in coverage}
+    windows = []
+    for row in coverage.get('windows', [])[:2]:
+        item = {key: row[key] for key in ('start', 'end', 'remaining_staged', 'listing_tasks_complete',
+                                         'listing_tasks_total', 'content_gap_count') if key in row}
+        if item:
+            windows.append(item)
+    result['coverage'].update(windows=windows,
+        windows_omitted=coverage.get('windows_omitted', 0) + len(coverage.get('windows', [])) - len(windows),
+        complete_registry='team_recall collection=followup_coverage; ingestion is not analysis')
     overview = []
     for row in context.get('followups', [])[:3]:
         if not isinstance(row, dict):
             continue
         item = {key: row[key] for key in ('record_id', 'status') if key in row}
-        item['title'] = str(row.get('title', row.get('preview', 'Read registry record')))[:100]
-        if len(encode(overview + [item])) > 500:
+        item['title'] = str(row.get('title', row.get('preview', 'Read registry record')))[:80]
+        if len(encode(overview + [item])) > 360:
             break
         overview.append(item)
     result['overview'] = overview
