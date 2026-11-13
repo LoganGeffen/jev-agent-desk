@@ -49,6 +49,31 @@ class FollowupTests(unittest.TestCase):
         self.finish(task, RoleResult('already reviewed'))
         self.assertEqual(self.runtime.context('work')['followup_registry']['coverage']['reviewed_original_units'], 30)
 
+    def test_round_robin_keeps_later_event_visible_and_skips_nonfitting_units(self):
+        self.ingest('many', [{'ref': 'large:'+str(i), 'origin_ref': 'thread:large',
+            'source_at': 1700000000, 'text': 'x'*12000} for i in range(6)] + [
+            {'ref': 'trailing-small', 'origin_ref': 'thread:large', 'source_at': 1700000000, 'text': 'Fits remaining budget'}])
+        self.ingest('small', [{'ref': 'small', 'origin_ref': 'thread:small',
+            'source_at': 1700000000, 'text': 'Relevant later evidence'}])
+        task, context = self.scheduled(1)
+        self.assertIn('small', [u['ref'] for u in context.followup_evidence[:2]])
+        self.assertIn('trailing-small', [u['ref'] for u in context.followup_evidence])
+        self.assertLess(len(json.dumps(context.followup_evidence).encode()), 48*1024)
+        self.assertGreater(context.context_window['followup_evidence']['omitted'], 0)
+
+    def test_reviewed_long_version_does_not_mask_short_unreviewed_version(self):
+        original = {'ref': 'same', 'origin_ref': 'thread:same', 'source_at': 1700000000,
+                    'text': 'Long original evidence'}
+        self.ingest('long', [original])
+        task, context = self.scheduled(1)
+        self.finish(task, RoleResult('reviewed', followup_reviewed_refs=['same']))
+        self.ingest('duplicate-long', [original])
+        self.ingest('short', [dict(original, text='Short version')])
+        task, context = self.scheduled(2)
+        self.assertEqual([u['text'] for u in context.followup_evidence], ['Short version'])
+        self.finish(task, RoleResult('reviewed second version', followup_reviewed_refs=['same']))
+        self.assertEqual(self.runtime.pending_events('work'), [])
+
     def test_acknowledgment_required_and_unrelated_updates_preserve_candidate(self):
         unit = {'ref': 'mail:packet', 'origin_ref': 'thread:packet', 'source_at': 1700000000, 'text': 'Review packet'}
         self.ingest('packet', [unit])

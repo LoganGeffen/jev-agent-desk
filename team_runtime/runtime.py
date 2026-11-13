@@ -8,6 +8,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 from . import memory
@@ -834,8 +835,8 @@ class TeamRuntime:
                 events, selected, used = [], set(), 0
                 for pair in zip(*lanes):
                     for event in pair:
-                        cost = min(event['bytes'], 48 * 1024)
-                        if event['event_id'] in selected or used + cost > 96 * 1024:
+                        cost = min(event['bytes'], 24 * 1024)
+                        if event['event_id'] in selected or used + cost > 48 * 1024:
                             continue
                         events.append(event); selected.add(event['event_id']); used += cost
                         if len(events) == event_limit:
@@ -901,17 +902,27 @@ class TeamRuntime:
             else:
                 pending_events = self.memory_page(task['scope'], 'pending_events', current_only=True)['records']
             working = memory.working_context(self.connection, task['scope'])
-            from .followups import evidence_units, related, unreviewed
-            all_units = unreviewed(self.connection, task['scope'], evidence_units(pending_events)) if task['role'] == 'awareness' else []
-            followup_evidence = []
-            for unit in all_units[:24]:
-                if len(_json(followup_evidence+[unit]).encode()) > 48*1024:
+            from .followups import evidence_units, fingerprint, related, unreviewed
+            groups = [unreviewed(self.connection, task['scope'], evidence_units([event]))
+                      for event in pending_events] if task['role'] == 'awareness' else []
+            all_units, versions = [], set()
+            for row in zip_longest(*groups):
+                for unit in row:
+                    if unit is not None and fingerprint(unit) not in versions:
+                        versions.add(fingerprint(unit))
+                        all_units.append(unit)
+            followup_evidence, supplied_refs = [], set()
+            for unit in all_units:
+                if len(followup_evidence) == 24:
                     break
+                if unit['ref'] in supplied_refs or len(_json(followup_evidence+[unit]).encode()) > 48*1024:
+                    continue
                 followup_evidence.append(unit)
+                supplied_refs.add(unit['ref'])
             working['context_window']['followup_evidence'] = {'included': len(followup_evidence), 'total_matching': len(all_units), 'omitted': len(all_units)-len(followup_evidence), 'content_omitted': len(all_units)>len(followup_evidence) or any(unit['content_omitted'] for unit in all_units), 'upstream_content_omitted': sum(unit['content_omitted'] for unit in all_units)}
             candidates, candidate_window = related(self.connection, task['scope'], followup_evidence)
             working['context_window']['followups'] = candidate_window
-            event_budget = 48 * 1024
+            event_budget = 24 * 1024
             pending_events = [memory.preview(event, budget=event_budget) for event in pending_events]
             working['context_window']['pending_events'] = {
                 'included': len(pending_events),

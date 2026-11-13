@@ -129,7 +129,7 @@ class PollingRepairTests(unittest.TestCase):
             task = runtime.schedule_due(require_events=True)[0]
             context = runtime.role_context(task['task_id'])
             self.assertEqual({e['event_id'] for e in context.pending_events}, {'old', 'new'})
-            self.assertLess(sum(len(json.dumps(e, ensure_ascii=False).encode()) for e in context.pending_events), 96 * 1024)
+            self.assertLess(sum(len(json.dumps(e, ensure_ascii=False).encode()) for e in context.pending_events), 48 * 1024)
 
     def test_initial_current_tail_keeps_latest_messages_in_short_log(self):
         with tempfile.TemporaryDirectory() as folder:
