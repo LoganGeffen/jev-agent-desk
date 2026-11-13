@@ -1,0 +1,146 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from team_runtime.backfill import BackfillLedger, BackfillSource, plan
+from team_runtime.connected_sources import ConnectedSource
+from team_runtime.runtime import TeamRuntime
+from team_runtime.sources import SourceCoverageError
+from test_team_connected_content import Client
+
+
+class BackfillTests(unittest.TestCase):
+    def spec(self):
+        return plan({'scope': 'work', 'sources': [{'id': 'mail', 'kind': 'gmail',
+            'link_id': 'test', 'account_email': 'owner@test', 'continuous_since': 10000}]}, 100, 200)
+
+    def test_fixed_window_continues_pages_without_fresh_head_or_live_cursor(self):
+        queries = []
+        def handler(tool, args):
+            if tool == 'gmail.search_emails':
+                queries.append(args)
+                token = args.get('next_page_token', 'first')
+                return {'emails': [], 'next_page_token': {'first': 'two', 'two': 'three', 'three': None}[token]}
+            self.fail(tool)
+        source = ConnectedSource('historical:mail', 'work', self.spec()['tasks'][0]['config'], Client(handler))
+        first = source.poll(None)
+        self.assertEqual(json.loads(first.cursor)['scan']['cursor'], 'three')
+        second = source.poll(first.cursor)
+        self.assertEqual(json.loads(second.cursor)['covered_until'], 200)
+        self.assertEqual([q.get('next_page_token') for q in queries], [None, 'two', 'three'])
+        self.assertTrue(all('after:99 before:200' in q['query'] for q in queries))
+        self.assertNotIn('continuous_since', source.config)
+
+    def test_resumable_spool_atomic_idempotent_ingest_and_immutable_bounds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spec = self.spec(); path = Path(directory)/'backfill.sqlite'
+            client = Client(lambda tool, args: {'emails': [], 'next_page_token': None})
+            ledger = BackfillLedger(path, spec)
+            ledger.step(client)
+            with self.assertRaises(RuntimeError): BackfillLedger(path, spec)
+            ledger.close()
+            ledger = BackfillLedger(path, spec); self.addCleanup(ledger.close)
+            while ledger.step(client): pass
+            self.assertTrue(all(t['status']=='complete' for t in ledger.status()['tasks']))
+            reader = BackfillSource('history:job', 'work', path)
+            runtime = TeamRuntime(Path(directory)/'team.sqlite'); self.addCleanup(runtime.close)
+            cursor = None
+            while batch := reader.poll(cursor):
+                self.assertEqual(runtime.accept_batch('work', reader.source_id, cursor, batch.cursor, batch.events), 1)
+                self.assertEqual(runtime.accept_batch('work', reader.source_id, cursor, batch.cursor, batch.events), 0)
+                cursor = batch.cursor
+            self.assertIsNone(runtime.current_cursor('work', 'mail'))
+            self.assertIsNone(reader.poll(cursor))
+            self.assertIsNone(runtime.current_cursor('work', 'slack-dms'))
+
+    def test_drafts_are_current_inventory_and_keep_provider_labels_and_dates(self):
+        calls=[]
+        def handler(tool,args):
+            calls.append((tool,args))
+            if tool == 'gmail.search_emails':
+                return {'emails':[{'id':'draft-msg','thread_id':'thread','labels':['DRAFT'],'email_ts':'2026-11-02T10:00:00Z'}]}
+            return {'responses':[{'id':'thread','messages':[{'id':'draft-msg','labels':['DRAFT'],
+                'payload':{'mime_type':'text/plain','headers':[{'name':'Date','value':'Mon, 02 Nov 2026 10:00:00 +0000'}],
+                           'body':{'content':'Unsent quote draft'}}}]}]}
+        task=self.spec()['tasks'][1]
+        source=ConnectedSource('historical:drafts','work',task['config'],Client(handler))
+        batch=source.poll(None);payload=batch.events[0].payload
+        self.assertEqual(calls[0][1]['query'],'in:drafts')
+        self.assertEqual(payload['messages'][0]['labels'],['DRAFT'])
+        self.assertIn('02 Nov',payload['threads'][0]['messages'][0]['headers']['date'])
+        self.assertEqual(payload['threads'][0]['messages'][0]['labels'],['DRAFT'])
+
+    def test_exact_manny_requests_distinct_original_timestamps_and_missing_coverage(self):
+        config={'scope':'work','sources':[{'id':'dms','kind':'slack_dms','link_id':'test'}]}
+        specification=plan(config,1793332800,1794571200)
+        # Separate exact reads are grounded by returned provider message timestamps, never intake time.
+        with tempfile.TemporaryDirectory() as directory:
+            ledger=BackfillLedger(Path(directory)/'backfill.sqlite',specification);self.addCleanup(ledger.close)
+            def handler(tool,args):
+                ts=args.get('message_ts')
+                if ts:
+                    return {'messages':f'=== Message from Manny ===\nMessage TS: {ts}\nExplore schema' if ts.endswith('204359') else 'Unavailable',
+                            'pagination_info':'End of results'}
+                return {'messages':'','pagination_info':'End of results'}
+            client=Client(handler)
+            while ledger.step(client):pass
+            status=ledger.status()['tasks']
+            missing=next(x for x in status if x['source_id'].endswith('920619'))
+            self.assertIn('exact_message_not_confirmed',missing['coverage']['content_gaps'])
+            events=[json.loads(r[0]) for r in ledger.db.execute('SELECT event FROM spool')]
+            units=[u for e in events for u in e['payload'].get('followup_evidence',[])]
+            self.assertEqual(units[0]['source_at'],1793720459.204359)
+            self.assertEqual(units[0]['ref'],'slack:D07JN4WBWL9:1793720459.204359')
+            self.assertTrue(all('historical_reconciliation' in e['payload'] for e in events if e['payload']['kind']!='historical_coverage'))
+
+    def test_failed_read_does_not_advance_cursor_and_records_coverage_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger=BackfillLedger(Path(directory)/'backfill.sqlite',self.spec());self.addCleanup(ledger.close)
+            def fail(tool,args):raise SourceCoverageError('read failed')
+            ledger.step(Client(fail))
+            row=ledger.db.execute('SELECT cursor,coverage FROM tasks WHERE attempts=1').fetchone()
+            self.assertIsNone(row[0]);self.assertEqual(json.loads(row[1])['last_error'],'SourceCoverageError')
+            self.assertEqual(ledger.db.execute('SELECT count(*) FROM spool').fetchone()[0],2)
+            event=json.loads(ledger.db.execute('SELECT event FROM spool ORDER BY seq DESC LIMIT 1').fetchone()[0])
+            self.assertEqual(event['payload']['backfill_coverage']['state'],'read_failed')
+
+    def test_fixed_slack_provider_page_limit_splits_without_claiming_complete(self):
+        config={'kind':'slack_dms','link_id':'test','historical_window':[100,200], 'include_content':True}
+        def fail(tool,args):raise SourceCoverageError('connected source page_limit_exceeded')
+        batch=ConnectedSource('history','work',config,Client(fail)).poll(None)
+        state=json.loads(batch.cursor)
+        self.assertEqual(state['scan']['end'],150)
+        self.assertFalse(batch.events[0].payload['window_complete'])
+        self.assertIn('coverage_gap',batch.events[0].payload)
+
+    def test_hydrated_label_only_change_emits_fresh_evidence(self):
+        label = ['DRAFT']
+        def handler(tool,args):
+            if tool == 'gmail.search_emails': return {'emails':[{'id':'m','thread_id':'t','labels':list(label)}]}
+            return {'responses':[{'id':'t','messages':[{'id':'m','labels':list(label),
+                'payload':{'mime_type':'text/plain','body':{'content':'same text'}}}]}]}
+        config={'kind':'gmail','link_id':'test','account_email':'owner@test','include_content':True,
+                'historical_inventory':True,'query':'in:drafts'}
+        source=ConnectedSource('drafts','work',config,Client(handler))
+        first=source.poll(None);label[:]=['SENT'];second=source.poll(first.cursor)
+        self.assertEqual(second.events[0].payload['threads'][0]['messages'][0]['labels'],['SENT'])
+
+    def test_draft_inventory_pagination_resumes_first_pending_page(self):
+        tokens=[]
+        def handler(tool,args):
+            token=args.get('next_page_token');tokens.append(token)
+            return {'emails':[], 'next_page_token':{None:'p2','p2':'p3','p3':None}[token]}
+        config={'kind':'gmail','link_id':'test','account_email':'owner@test','include_content':True,
+                'historical_inventory':True,'query':'in:drafts','pages_per_poll':2}
+        source=ConnectedSource('drafts','work',config,Client(handler))
+        first=source.poll(None);source.poll(first.cursor)
+        self.assertEqual(tokens,[None,'p2','p3'])
+
+    def test_ledger_rejects_changed_bounds_and_source_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'backfill.sqlite';spec=self.spec()
+            ledger=BackfillLedger(path,spec);ledger.close()
+            with self.assertRaises(ValueError):BackfillLedger(path,{**spec,'end':201})
+            with self.assertRaises(SourceCoverageError):BackfillSource('history','personal',path).poll(None)

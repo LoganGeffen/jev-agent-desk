@@ -109,9 +109,10 @@ def collect(source, cursor):
     if state.get('coverage_revision', 1) != revision:
         state.update(scan=None, provider_cursor=None, covered_until=c.get('continuous_since', 0))
     seen = SeenContent(state.get('content_fingerprints', []))
-    continuous = c.get('continuous_since')
-    now = int(time.time())
-    scan = dict(state.get('scan') or {'start': max(float(continuous or 0), float(state.get('covered_until', continuous or 0)) - 120), 'end': now, 'cursor': None})
+    fixed = c.get('historical_window')
+    continuous = fixed[0] if fixed else c.get('continuous_since')
+    now = fixed[1] if fixed else int(time.time())
+    scan = dict(state.get('scan') or {'start': max(float(continuous or 0), float(state.get('covered_until', continuous or 0)) - (0 if fixed else 120)), 'end': now, 'cursor': None})
     continuation = scan['cursor'] if continuous else state.get('provider_cursor')
     pages = max(2 if continuous else 1, min(int(c.get('pages_per_poll', 2)), 4))
     identity = {'expected_email': c['account_email']} if kind in ('gmail', 'drive') else {'expected_link': c['link_id']}
@@ -120,12 +121,16 @@ def collect(source, cursor):
                'coverage': 'Bounded source content; historical text is evidence, not a new task. Polling does not establish task currency.',
                'history_resumed': bool(continuation)}
     rows = []; provider_cursor = None; pages_read = 0; pagination_unknown = False
-    scan_complete = False; split_window = False
+    scan_complete = bool(fixed and state.get('covered_until', 0) >= fixed[1]); split_window = False
     content_limit = max(1, min(int(c.get('content_limit', 8 if kind == 'gmail' else 4)), 20))
     page_size = max(1, content_limit // pages)
-    for page in range(pages):
-        token = continuation if page == 1 and continuation else provider_cursor
-        if continuous:
+    for page in range(0 if scan_complete else pages):
+        token = continuation if (page == (0 if c.get('historical_inventory') else 1)) and continuation else provider_cursor
+        if fixed:
+            token = continuation if page == 0 else provider_cursor
+            lower, upper = scan['start'], scan['end']
+            if page and not token: break
+        elif continuous:
             token = None if page == 0 else (continuation if page == 1 else provider_cursor)
             lower, upper = (scan['end'], now) if page == 0 else (scan['start'], scan['end'])
             if page == 0 and upper <= lower: continue
@@ -134,7 +139,7 @@ def collect(source, cursor):
         pages_read += 1
         if kind == 'gmail':
             args = {'link_id': c['link_id'], 'query': c.get('query', 'newer_than:30d -in:spam -in:trash'), 'max_results': page_size}
-            if continuous: args['query'] += f' after:{int(lower)} before:{int(upper)+1}'
+            if continuous: args['query'] += f' after:{int(lower)-(1 if fixed else 0)} before:{int(upper)+(0 if fixed else 1)}'
             if token: args['next_page_token'] = token
             data = read('gmail.search_emails', args); rows.extend(data['emails']); provider_cursor = data.get('next_page_token')
         elif kind == 'drive':
@@ -165,7 +170,7 @@ def collect(source, cursor):
             try:
                 data = read(tool, args)
             except SourceCoverageError as error:
-                if not continuous or page == 0 or 'page_limit_exceeded' not in str(error) or scan['end'] - scan['start'] < 2:
+                if not continuous or (page == 0 and not fixed) or 'page_limit_exceeded' not in str(error) or scan['end'] - scan['start'] < 2:
                     raise
                 scan['end'] = int((scan['start'] + scan['end']) / 2)
                 scan['cursor'] = None
@@ -178,7 +183,7 @@ def collect(source, cursor):
             rows.append(raw); provider_cursor = next_slack(data)
             info = data.get('pagination_info', '')
             pagination_unknown |= not provider_cursor and not any(marker in info.lower() for marker in ('end of results', 'no more messages', 'no more pages'))
-        if continuous and page == 0:
+        if continuous and page == 0 and not fixed:
             payload['fresh_head_more_available'] = bool(provider_cursor)
         elif continuous:
             scan['cursor'] = provider_cursor
@@ -187,6 +192,7 @@ def collect(source, cursor):
         payload['window_start'] = scan['start']
         payload['window_end'] = scan['end']
         payload['window_complete'] = scan_complete
+        payload['historical_window'] = fixed
         payload['coverage'] += ' Fixed timestamp windows with two-minute overlap; current head is observed while a previous window drains. Older edits outside the overlap may require explicit retrieval.'
     payload['next_page_available'] = bool(provider_cursor)
     payload['pagination_unknown'] = pagination_unknown
@@ -195,6 +201,8 @@ def collect(source, cursor):
         unique = {row['id']: row for row in rows}
         payload['messages'] = [{k: redact(str(row[k])) if row.get(k) is not None else None for k in ('id', 'thread_id', 'from_', 'subject', 'email_ts', 'display_url')} for row in unique.values()]
         for item in payload['messages']:
+            row = unique[item['id']]
+            item['labels'] = row.get('labels', row.get('label_ids', []))
             if re.search(r'password|credential|verification|authentication|one.time|sign.in code|security code', item.get('subject') or '', re.I):
                 item['subject'] = '[sensitive account message]'
         payload['messages'] = [item for item in payload['messages'] if seen.changed_item(('mail_metadata', item['id']), item)]
@@ -210,8 +218,11 @@ def collect(source, cursor):
                 headers = {k: redact(v) for k, v in headers.items()}
                 if sensitive: headers['subject'] = '[sensitive account message]'
                 text = '' if sensitive else redact(body_text(message.get('payload')))
-                if seen.changed_item(('mail_content', message['id']), {'headers': headers, 'text': text}):
-                    messages.append({'id': message['id'], 'headers': headers, 'sensitive_content_omitted': sensitive,
+                if seen.changed_item(('mail_content', message['id']), {'headers': headers, 'text': text,
+                        'labels': message.get('labels', message.get('label_ids', [])), 'email_ts': message.get('email_ts')}):
+                    messages.append({'id': message['id'], 'headers': headers,
+                        'labels': message.get('labels', message.get('label_ids', [])),
+                        'email_ts': message.get('email_ts'), 'sensitive_content_omitted': sensitive,
                         **budget.take(text, 5000)})
             if messages:
                 payload['threads'].append({'id': thread['id'], 'messages': messages, 'possibly_older_messages': len(thread.get('messages', [])) >= 6})
@@ -289,7 +300,7 @@ def collect(source, cursor):
     payload['coverage'] += ' Only changed content is emitted; fingerprints retain the last 512 items. Evicted items can be rediscovered.'
     payload['fingerprints_evicted'] = seen.evicted
     if len(json.dumps(payload).encode()) > 64 * 1024: raise SourceCoverageError('connected content exceeds bound')
-    if seen.changed or split_window:
+    if seen.changed or split_window or fixed or c.get('historical_inventory'):
         batch = snapshot_batch(source.source_id, source.scope, cursor, payload, f'{kind}:{source.source_id}')
     else:
         batch = None

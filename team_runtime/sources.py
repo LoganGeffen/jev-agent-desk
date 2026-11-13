@@ -148,7 +148,10 @@ def sources_from_config(config):
     for item in config['sources']:
         if not isinstance(item.get('id'), str) or not item['id']:
             raise ValueError('source requires an id')
-        if item['kind'] == 'context_file':
+        if item['kind'] == 'historical_backfill':
+            from .backfill import BackfillSource
+            sources.append(BackfillSource(item['id'], scope, item['path']))
+        elif item['kind'] == 'context_file':
             sources.append(ContextFileSource(item['id'], scope, item['path']))
         elif item['kind'] == 'local_sessions':
             from .session_sources import LocalSessionSource
