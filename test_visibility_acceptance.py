@@ -55,6 +55,16 @@ class VisibilityAcceptanceTests(unittest.TestCase):
         history=self.db.execute('select outcome from followup_history order by rowid desc').fetchone()[0]
         self.assertEqual(history,'ignored_older_or_undated')
 
+    def test_document_modification_time_is_not_new_ownership_evidence(self):
+        current=self.unit('current-owner',300)
+        document=self.unit('document-copy',500)
+        document['date_basis']='document_modified_time_not_request_date'
+        followups.apply(self.db,'work','new',[self.update('quote','current-owner',owner='Mira')],[current],1000)
+        followups.apply(self.db,'work','doc',[self.update('quote','document-copy',owner='Logan')],[document],2000)
+        row=dict(self.db.execute('select * from followups').fetchone())
+        self.assertEqual(row['owner'],'Mira')
+        self.assertEqual(row['source_at'],300)
+
     def test_late_request_does_not_reopen_closed_work(self):
         completed=self.unit('completion',300)
         request=self.unit('old-request',100)
