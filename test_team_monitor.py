@@ -52,6 +52,7 @@ class RecordingProvider:
             raise RuntimeError('private provider detail')
         return RoleResult(
             f'{role} processed {len(context.pending_events)} events.',
+            followup_reviewed_refs=[unit['ref'] for unit in context.followup_evidence],
             findings=(Finding(f'{role} observed evidence.', tuple(
                 event['evidence_ref'] for event in context.pending_events
             )),),
@@ -71,12 +72,12 @@ class BlockingProvider(RecordingProvider):
                 self.entered.set()
         if not self.release.wait(5):
             raise TimeoutError('test release was not signaled')
-        return RoleResult(f'{role} complete.')
+        return RoleResult(f'{role} complete.', followup_reviewed_refs=[unit['ref'] for unit in context.followup_evidence])
 
 
 class EmptyProvider:
     def run(self, role, context):
-        return RoleResult(f'{role} complete.')
+        return RoleResult(f'{role} complete.', followup_reviewed_refs=[unit['ref'] for unit in context.followup_evidence])
 
 
 class EmptySource:

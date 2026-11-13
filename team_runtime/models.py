@@ -39,6 +39,8 @@ class RoleResult:
     findings: Sequence[Finding] = ()
     holes: Sequence[Hole] = ()
     proposals: Sequence[DecisionProposal] = ()
+    followups: Sequence[Mapping[str, Any]] = ()
+    followup_reviewed_refs: Sequence[str] = ()
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,8 @@ class RoleContext:
     findings: Sequence[Mapping[str, Any]]
     holes: Sequence[Mapping[str, Any]]
     context_window: Mapping[str, Any] = field(default_factory=dict)
+    followups: Sequence[Mapping[str, Any]] = ()
+    followup_evidence: Sequence[Mapping[str, Any]] = ()
 
 
 class Provider(Protocol):

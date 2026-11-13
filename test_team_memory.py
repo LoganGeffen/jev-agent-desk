@@ -154,20 +154,22 @@ class MemoryTests(unittest.TestCase):
         class Provider:
             def run(self,role,context):
                 seen.append(context)
-                return RoleResult('bounded observation')
+                return RoleResult('bounded observation', followup_reviewed_refs=[unit['ref'] for unit in context.followup_evidence])
         scheduler=TeamScheduler(self.runtime,Provider())
         self.addCleanup(scheduler.close)
         result=scheduler.run_due(1)[0]
         self.assertEqual(len(seen[0].pending_events),2)
         self.assertLess(len(json.dumps(seen[0].__dict__,ensure_ascii=False).encode()),150000)
         self.assertEqual(result['status'],'partial')
-        self.assertEqual(result['consumed_events'],2)
-        self.assertEqual(len(self.runtime.pending_events('work')),10)
+        self.assertEqual(result['consumed_events'],len(seen[0].followup_evidence))
+        self.assertEqual(len(self.runtime.pending_events('work')),12-result['consumed_events'])
         self.assertIn('full review remains outstanding',self.runtime.holes('work')[0]['description'])
         self.assertTrue(all(r['content_omitted'] for r in seen[0].pending_events))
-        for now in range(2,7):
+        for now in range(2,13):
+            if not self.runtime.pending_events('work'):
+                break
             next_result=scheduler.run_due(now)[0]
-            self.assertEqual(next_result['consumed_events'],2)
+            self.assertGreater(next_result['consumed_events'],0)
         self.assertEqual(len(self.runtime.pending_events('work')),0)
 
     def test_socket_recall_is_scoped_and_rejects_forged_arguments(self):

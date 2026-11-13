@@ -7,10 +7,10 @@ import hashlib
 COLLECTIONS = {'user_intents': 'user_intents', 'decisions': 'decisions',
                'commitments': 'commitments', 'pending_events': 'source_events',
                'findings': 'findings', 'holes': 'holes', 'tasks': 'tasks',
-               'effects': 'effect_attempts'}
+               'effects': 'effect_attempts', 'followups': 'followups', 'followup_history': 'followup_history', 'followup_coverage': 'followup_coverage'}
 PAGE_BYTES = 12 * 1024
 ROW_BYTES = 3 * 1024
-DECODE_FIELDS = {'payload', 'value', 'evidence_refs'}
+DECODE_FIELDS = {'payload', 'value', 'evidence_refs', 'closure_evidence', 'source_record_refs'}
 READ_SCHEMAS = {
     'team_recall': {'type': 'object', 'properties': {
         'collection': {'type': 'string', 'enum': list(COLLECTIONS)},
@@ -75,6 +75,8 @@ def unpack(row):
     for key in DECODE_FIELDS & result.keys():
         if result[key] is not None:
             result[key] = json.loads(result[key])
+    if 'source_key' in result and 'origin_ref' in result:
+        result['key'] = result['source_key'][len(result['origin_ref'])+1:]
     if 'decision_key' in result:
         result['key'] = result['decision_key']
     return classify_authority(result)
@@ -136,6 +138,7 @@ def page(connection, scope, collection, *, query='', before=None, limit=8, curre
         size += item_size
     more = len(rows) > len(records)
     return {'collection': collection, 'records': records, 'total_matching': total,
+            **({'registry_revision': connection.execute('SELECT coalesce(sum(revision),0) FROM followups WHERE scope=?', (scope,)).fetchone()[0]} if collection == 'followups' else {}),
             'next_before': records[-1]['record_id'] if more and records else None,
             'content_omitted': any(row.get('content_omitted') for row in records)}
 
@@ -164,7 +167,7 @@ def record(connection, scope, collection, record_id, *, offset=0, version=None):
 
 def working_context(connection, scope):
     values, windows = {}, {}
-    for collection in ('user_intents', 'decisions', 'commitments', 'pending_events', 'findings', 'holes'):
+    for collection in ('user_intents', 'decisions', 'commitments', 'pending_events', 'findings', 'holes', 'followups'):
         result = page(connection, scope, collection, current_only=True)
         values[collection] = result['records']
         windows[collection] = {key: value for key, value in result.items() if key != 'records'}

@@ -15,6 +15,7 @@ class SyntheticProvider:
             role,
             RoleResult(
                 summary=f'{role} inspected current shared state.',
+                followup_reviewed_refs=tuple(unit['ref'] for unit in context.followup_evidence),
                 findings=(Finding(f'{role} saw {len(context.pending_events)} pending source events.'),),
             ),
         )

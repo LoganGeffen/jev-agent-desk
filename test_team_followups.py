@@ -1,0 +1,99 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from team_runtime import TeamRuntime, SourceEvent
+from team_runtime.models import RoleResult
+from team_runtime.followups import evidence_units
+
+
+def delta(unit, **changes):
+    return {'key': 'packet-review', 'origin_ref': unit['origin_ref'], 'title': 'Review received packet',
+        'owner': None, 'owner_confidence': 'unknown', 'status': 'unknown', 'next_check': 'Review supplied evidence',
+        'evidence_refs': [unit['ref']], 'state_ref': unit['ref'], 'closure_evidence': [], 'supersedes': None, 'reopen': False, **changes}
+
+
+class FollowupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.runtime = TeamRuntime(Path(self.temp.name)/'test.sqlite'); self.addCleanup(self.runtime.close)
+        self.runtime.ensure_responsibility('aware', 'work', 'awareness', 0, 0)
+
+    def ingest(self, identifier, units):
+        self.runtime.accept_batch('work', identifier, None, '1', [SourceEvent(identifier, identifier, 1,
+            {'followup_evidence': units}, 'original:'+identifier)])
+
+    def scheduled(self, now):
+        task = self.runtime.schedule_due(now)[0]
+        return task, self.runtime.role_context(task['task_id'])
+
+    def finish(self, task, result):
+        return self.runtime.commit_role_result(task['task_id'], task['owner_id'], task['owner_generation'], result, consume_events=True)
+
+    def test_unit_budget_defers_event_consumption_and_duplicates_are_not_reanalysed(self):
+        units = [{'ref': 'message:'+str(i), 'origin_ref': 'thread:'+str(i), 'source_at': 1700000000+i, 'text': 'Received evidence'} for i in range(30)]
+        self.ingest('batch', units)
+        task, context = self.scheduled(1)
+        self.assertEqual(len(context.followup_evidence), 24)
+        self.assertEqual(context.context_window['followup_evidence']['omitted'], 6)
+        result = self.finish(task, RoleResult('reviewed first portion', followup_reviewed_refs=[u['ref'] for u in context.followup_evidence]))
+        self.assertEqual(result['consumed_events'], 0)
+        task, context = self.scheduled(2)
+        self.assertEqual(len(context.followup_evidence), 6)
+        result = self.finish(task, RoleResult('remaining', followup_reviewed_refs=[u['ref'] for u in context.followup_evidence]))
+        self.assertEqual(result['consumed_events'], 1)
+        self.ingest('duplicate-provider-snapshot', units)
+        task, context = self.scheduled(3)
+        self.assertEqual(context.followup_evidence, [])
+        self.finish(task, RoleResult('already reviewed'))
+        self.assertEqual(self.runtime.context('work')['followup_registry']['coverage']['reviewed_original_units'], 30)
+
+    def test_acknowledgment_required_and_unrelated_updates_preserve_candidate(self):
+        unit = {'ref': 'mail:packet', 'origin_ref': 'thread:packet', 'source_at': 1700000000, 'text': 'Review packet'}
+        self.ingest('packet', [unit])
+        task, context = self.scheduled(1)
+        result = self.finish(task, RoleResult('retained', followups=[delta(unit)]))
+        self.assertEqual(result['consumed_events'], 0)
+        task, context = self.scheduled(2)
+        self.assertEqual(context.followups[0]['key'], 'packet-review')
+        self.finish(task, RoleResult('fully considered', followup_reviewed_refs=[unit['ref']]))
+        self.ingest('unrelated', [{'ref': 'mail:other', 'origin_ref': 'thread:other', 'source_at': 1700000010, 'text': 'Unrelated news'}])
+        task, context = self.scheduled(3)
+        self.finish(task, RoleResult('new brief without old packet', followup_reviewed_refs=['mail:other']))
+        self.assertEqual(self.runtime.memory_page('work', 'followups')['records'][0]['title'], 'Review received packet')
+        self.assertEqual(self.runtime.commitments('work'), [])
+
+    def test_native_gmail_slack_document_shapes_preserve_dates_labels_and_omissions(self):
+        events = [{'record_id': 5, 'payload': {'messages': [{'id': 'm', 'thread_id': 't', 'email_ts': '2026-11-12T15:40:50-05:00', 'labels': ['DRAFT']}],
+            'threads': [{'id': 't', 'messages': [{'id': 'm', 'headers': {'subject': 'Quote'}, 'text': 'Attached quotation', 'truncated': True}]}]}}]
+        mail = evidence_units(events)[0]
+        self.assertIn('DRAFT', mail['text']); self.assertTrue(mail['content_omitted'])
+        self.assertEqual(mail['source_record_ref'], 'source_events:5')
+        self.assertEqual(mail['source_at'], 1794516050)
+        slack = evidence_units([{'record_id': 6, 'payload': {'threads': [{'channel_id': 'D123', 'thread_ts': '1700000000.000001',
+            'text': 'Channel: DM (ID: D123)\nMessage_ts: 1700000010.000001\nReply received', 'truncated': True}]}}])[0]
+        self.assertEqual(slack['origin_ref'], 'slack:D123:1700000000.000001')
+        self.assertTrue(slack['content_omitted'])
+        replay = evidence_units([{'record_id': 99, 'payload': {'followup_evidence': [mail]}}])[0]
+        self.assertEqual(replay['source_record_ref'], 'source_events:5')
+        doc = evidence_units([{'evidence_ref': 'file:context', 'payload': {'kind': 'document_content', 'path': '/fixture/context.md', 'text': 'Historic request', 'truncated': True}}])[0]
+        self.assertIsNone(doc['source_at']); self.assertTrue(doc['content_omitted'])
+
+    def test_interval_progress_is_separate_from_analyst_review(self):
+        self.runtime.accept_batch('work', 'backfill', None, '1', [SourceEvent('progress', 'progress', 1,
+            {'kind': 'reconciliation_progress', 'reconciliation_progress': {'job_id': 'two-weeks', 'start': '2026-10-30', 'end': '2026-11-13', 'total_staged': 12, 'consumed_through': 2, 'remaining_staged': 10, 'content_gap_count': 1}}, 'backfill:progress')])
+        coverage = self.runtime.context('work')['followup_registry']['coverage']
+        self.assertEqual(coverage['windows'][0]['remaining_staged'], 10)
+        self.assertEqual(coverage['windows'][0]['start'], '2026-10-30')
+        self.assertEqual(coverage['reviewed_original_units'], 0)
+        self.assertEqual(self.runtime.memory_page('work', 'followup_coverage')['total_matching'], 1)
+
+    def test_assistant_claim_cannot_supply_closure_proof(self):
+        self.runtime.accept_batch('work', 'assistant', None, '1', [SourceEvent('claim','claim',1,
+            {'text': 'I completed the work', 'role': 'assistant', 'timestamp': '2026-11-12T12:00:00Z'}, 'session:claim')])
+        task, context = self.scheduled(1)
+        unit = context.followup_evidence[0]
+        with self.assertRaisesRegex(ValueError, 'not closure proof'):
+            self.finish(task, RoleResult('closure', followups=[delta(unit, status='closed', closure_evidence=[unit['ref']])]))
+        self.assertEqual(self.runtime.context('work')['followup_registry']['total'], 0)

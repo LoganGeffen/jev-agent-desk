@@ -111,7 +111,7 @@ class PollingRepairTests(unittest.TestCase):
             class Provider:
                 def run(self, role, context):
                     assert context.pending_events[0]['content_omitted']
-                    return RoleResult('Partial observation')
+                    return RoleResult('Partial observation', followup_reviewed_refs=[unit['ref'] for unit in context.followup_evidence])
             scheduler = TeamScheduler(runtime, Provider()); self.addCleanup(scheduler.close)
             result = scheduler.run_due(1)[0]
             self.assertEqual(result['status'], 'partial')

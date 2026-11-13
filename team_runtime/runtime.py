@@ -309,6 +309,8 @@ class TeamRuntime:
         ''')
         from .supervision import install_schema
         install_schema(self.connection)
+        from .followups import create_schema
+        create_schema(self.connection)
         self.connection.commit()
 
     @contextmanager
@@ -411,6 +413,8 @@ class TeamRuntime:
                     )
                 except sqlite3.IntegrityError as error:
                     raise IntakeConflict(str(error)) from error
+                from .followups import admit
+                admit(connection, scope, source_id, event, now)
                 if _user_principal is not None:
                     text = event.payload.get('text')
                     if event.payload.get('kind') != 'native_user_text' or not isinstance(text, str):
@@ -897,6 +901,16 @@ class TeamRuntime:
             else:
                 pending_events = self.memory_page(task['scope'], 'pending_events', current_only=True)['records']
             working = memory.working_context(self.connection, task['scope'])
+            from .followups import evidence_units, related, unreviewed
+            all_units = unreviewed(self.connection, task['scope'], evidence_units(pending_events)) if task['role'] == 'awareness' else []
+            followup_evidence = []
+            for unit in all_units[:24]:
+                if len(_json(followup_evidence+[unit]).encode()) > 48*1024:
+                    break
+                followup_evidence.append(unit)
+            working['context_window']['followup_evidence'] = {'included': len(followup_evidence), 'total_matching': len(all_units), 'omitted': len(all_units)-len(followup_evidence), 'content_omitted': len(all_units)>len(followup_evidence) or any(unit['content_omitted'] for unit in all_units), 'upstream_content_omitted': sum(unit['content_omitted'] for unit in all_units)}
+            candidates, candidate_window = related(self.connection, task['scope'], followup_evidence)
+            working['context_window']['followups'] = candidate_window
             event_budget = 48 * 1024
             pending_events = [memory.preview(event, budget=event_budget) for event in pending_events]
             working['context_window']['pending_events'] = {
@@ -915,6 +929,7 @@ class TeamRuntime:
                 findings=working['findings'],
                 holes=working['holes'],
                 context_window=working['context_window'],
+                followups=candidates, followup_evidence=followup_evidence,
             )
 
     def commit_role_result(
@@ -964,6 +979,11 @@ class TeamRuntime:
                     (_id('hole'), commit_id, task_id, task['scope'], hole.description,
                      _json(list(hole.evidence_refs)), current, now),
                 )
+            if current and task['role'] == 'awareness':
+                from .followups import apply, mark_reviewed
+                supplied = self.role_context(task_id).followup_evidence
+                apply(connection, task['scope'], commit_id, result.followups, supplied, now)
+                mark_reviewed(connection, task['scope'], task_id, result.followup_reviewed_refs, supplied, now)
             for proposal in result.proposals:
                 connection.execute(
                     'INSERT INTO decision_proposals VALUES (?,?,?,?,?,?,?,?,?,?)',
@@ -987,6 +1007,11 @@ class TeamRuntime:
                         (task_id,),
                     ).fetchall()
                     for event in events:
+                        if task['role'] == 'awareness':
+                            from .followups import evidence_units, unreviewed
+                            original = connection.execute('SELECT rowid AS record_id,* FROM source_events WHERE event_id=?', (event['event_id'],)).fetchone()
+                            if unreviewed(connection, task['scope'], evidence_units([dict(original)])):
+                                continue
                         cursor = connection.execute(
                             '''INSERT OR IGNORE INTO role_event_consumption
                                (responsibility_id,event_id,task_id,consumed_at) VALUES (?,?,?,?)''',
@@ -1304,5 +1329,6 @@ class TeamRuntime:
             context = memory.working_context(self.connection, scope)
             supervision = context_projection(self.connection, scope)
             context['context_window'].update(supervision.pop('context_window'))
+            from .followups import registry
             return {'scope': scope, 'mandate_revision': self.mandate_revision(scope),
-                    **context, **supervision}
+                    'followup_registry': registry(self.connection, scope), **context, **supervision}
