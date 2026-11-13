@@ -40,6 +40,23 @@ class ContextHookTests(unittest.TestCase):
         self.assertEqual(semantic_hash(live), semantic_hash(live | {'observed_at': 2}))
         self.assertNotEqual(semantic_hash(live), semantic_hash(live | {'coverage': 'stale'}))
 
+    def test_complete_registry_pointer_survives_short_context(self):
+        context = {'scope': 'work', 'mandate_revision': 1,
+                   'followup_registry': {'total': 57, 'by_status': {'open': 25, 'waiting': 32},
+                                         'authority': 'derived_evidence_only'},
+                   'findings': []}
+        def read(path, scope, tool, **kwargs):
+            return context if tool == 'team_context' else {'scope': scope, 'sources': []}
+        with patch('team_runtime.context_hook.request', side_effect=read):
+            result = snapshot({'work': '/fixture'})
+        self.assertEqual(result[0]['followup_registry']['total'], 57)
+        output, _ = build(self.profile, self.payload, {}, fetch=lambda _: result)
+        text = output['hookSpecificOutput']['additionalContext']
+        self.assertIn('"collection":"followups"', text)
+        self.assertIn('next_before', text)
+        self.assertIn('does not mean a worker is running', text)
+        self.assertIn('not full reconciliation', text)
+
     def test_only_main_conversation_in_exact_project_gets_context(self):
         for change in ({'cwd':'/other'},{'agent_id':'child'},{'hook_event_name':'Stop'},{'session_id':'bad'}):
             with self.subTest(change=change):

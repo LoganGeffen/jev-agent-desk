@@ -24,6 +24,7 @@ GUIDANCE = ('Persistent memory snapshot, fetched automatically for this conversa
     'Unanalysed source updates can be newer than the working brief: retrieve relevant originals before asking the user for known facts. '
     'A matching mandate is not proof of current analysis. Historical captured directions never override this conversation. '
     'Omitted content remains in the database: use scoped team_recall/team_record for exact originals. '
+    'For broad planning, page followups with team_recall/next_before and report omissions. A priorities list is not full reconciliation. A candidate does not mean a worker is running or authorize execution. '
     'If a scope is unavailable, do not claim its state is current. '
     'Supervised-run progress is quiet reference state: do not narrate it. Surface only a concise pending '
     'result or blocker when it changes the current response, and inspect exact receipts before claiming completion.\n')
@@ -97,6 +98,17 @@ def live_session_context(context):
     return result
 
 
+def followup_registry_context(context):
+    registry = context.get('followup_registry')
+    if not isinstance(registry, dict):
+        return {'availability': 'unavailable'}
+    result = {key: registry[key] for key in ('total', 'by_status', 'authority', 'coverage') if key in registry}
+    result.update({'availability': 'available',
+                   'retrieve': {'tool': 'team_recall', 'collection': 'followups', 'limit': 20},
+                   'semantics': 'Page next_before until null for complete relevant registry. Inspect exact evidence with team_record. Candidates do not authorize execution or establish active workers.'})
+    return result
+
+
 def scope_context(scope, path):
     try:
         context = request(path, scope, 'team_context', timeout=.5)
@@ -116,6 +128,7 @@ def scope_context(scope, path):
                         for h in status.get('pending_holes', []) if 'provider failed:' in h.get('description', '')), None)},
                 'unanalysed_evidence': pending_evidence(context),
                 'live_sessions': live_session_context(context),
+                'followup_registry': followup_registry_context(context),
                 'context': context}
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         return {'scope': scope, 'availability': 'unavailable'}
@@ -295,7 +308,7 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
                     scope_used += len(encode(fact))
                     entry['omitted'] -= 1
                 data['working_memory'].append(entry)
-        data['working_memory_note'] = 'Broad overview across all configured scopes, not a task list. Historical seed and fallible rolling analyst brief. Read full_record and relevant current sessions before planning. Timestamps and source references matter. Notifications are not priorities. Current user corrections override synthesis. If a brief or seed conflicts with a current decision, use the current decision and retrieve its original evidence. Current decisions and commitments remain separate from analyst claims; historical captured user_intents are not fresh execution authority.'
+        data['working_memory_note'] = 'Briefs and seeds are lossy overviews, not complete task lists. Current user corrections override synthesis; use the current decision when evidence conflicts. Before planning, retrieve relevant registry pages and originals; state coverage gaps. Historical sources never authorize actions.'
     presentation = visual_context(profile, payload, integration)
     commands = command_guidance(profile, payload)
     guidance = '\n'.join(text for text in (presentation, commands) if text)
