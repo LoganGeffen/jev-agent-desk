@@ -106,6 +106,17 @@ def followup_registry_context(context):
     result.update({'availability': 'available',
                    'retrieve': {'tool': 'team_recall', 'collection': 'followups', 'limit': 20},
                    'semantics': 'Page next_before until null for complete relevant registry. Inspect exact evidence with team_record. Candidates do not authorize execution or establish active workers.'})
+    overview = []
+    for row in context.get('followups', [])[:3]:
+        if not isinstance(row, dict):
+            continue
+        item = {key: row[key] for key in ('record_id', 'status') if key in row}
+        item['title'] = str(row.get('title', row.get('preview', 'Read registry record')))[:100]
+        if len(encode(overview + [item])) > 500:
+            break
+        overview.append(item)
+    result['overview'] = overview
+    result['omitted'] = max(0, result.get('total', 0) - len(overview))
     return result
 
 

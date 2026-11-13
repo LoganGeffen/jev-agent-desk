@@ -44,12 +44,15 @@ class ContextHookTests(unittest.TestCase):
         context = {'scope': 'work', 'mandate_revision': 1,
                    'followup_registry': {'total': 57, 'by_status': {'open': 25, 'waiting': 32},
                                          'authority': 'derived_evidence_only'},
+                   'followups': [{'record_id': 10, 'title': 'Review Sam packet', 'status': 'unknown'}],
                    'findings': []}
         def read(path, scope, tool, **kwargs):
             return context if tool == 'team_context' else {'scope': scope, 'sources': []}
         with patch('team_runtime.context_hook.request', side_effect=read):
             result = snapshot({'work': '/fixture'})
         self.assertEqual(result[0]['followup_registry']['total'], 57)
+        self.assertEqual(result[0]['followup_registry']['omitted'], 56)
+        self.assertEqual(result[0]['followup_registry']['overview'][0]['title'], 'Review Sam packet')
         output, _ = build(self.profile, self.payload, {}, fetch=lambda _: result)
         text = output['hookSpecificOutput']['additionalContext']
         self.assertIn('"collection":"followups"', text)
