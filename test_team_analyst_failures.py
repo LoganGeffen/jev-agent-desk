@@ -74,7 +74,7 @@ class AnalystFailureTests(unittest.TestCase):
 
     def test_schema_expresses_validator_limits_and_excludes_ineligible_closure(self):
         schema = result_schema({'ref'}, [{'ref':'ref','origin_ref':'origin','closure_eligible':False}])
-        props = schema['properties']['followups']['items']['properties']
+        props = schema['properties']['followups']['items']['anyOf'][0]['properties']
         self.assertEqual(props['title']['maxLength'], 600)
         self.assertEqual(props['origin_ref']['maxLength'], 500)
         self.assertEqual(props['closure_evidence']['maxItems'], 0)
