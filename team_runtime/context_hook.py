@@ -27,6 +27,7 @@ GUIDANCE = ('Persistent memory snapshot, fetched automatically for this conversa
     'Omitted content remains in the database: use scoped team_recall/team_record for exact originals. '
     "If cached MCP schemas reject a collection, use Python team_runtime.mcp.request(scope_socket, scope, 'team_recall', arguments) with read_only_retrieval_sockets. "
     'Use registry evidence for follow-up status; a narrative omission never closes an item. '
+    'Use current_only=true for the planning shortlist; current_only=false retains the full register including context-only and duplicate labels. Labels never close work; unreviewed or changed candidates stay visible. '
     'For broad planning, page followups with team_recall/next_before and report omissions. A priorities list is not full reconciliation. A candidate does not mean a worker is running or authorize execution. '
     'If a scope is unavailable, do not claim its state is current. '
     'Supervised-run progress is quiet reference state: do not narrate it. Surface only a concise pending '
