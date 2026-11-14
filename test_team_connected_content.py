@@ -47,6 +47,25 @@ class ContentTests(unittest.TestCase):
         batch = source('drive', Client(handler), all_file_types=True).poll(None)
         self.assertTrue(batch.events[0].payload['documents'][0]['content_omitted'])
 
+    def test_folder_metadata_is_complete_but_unreadable_document_remains_gap(self):
+        from team_runtime.sources import SourceCoverageError
+        def handler(tool, args):
+            if tool == 'google_drive.search':
+                return {'results': [
+                    {'id': 'folder', 'mime_type': 'application/vnd.google-apps.folder', 'url': 'https://example.test/folder'},
+                    {'id': 'doc', 'mime_type': 'application/vnd.google-apps.document', 'url': 'https://example.test/doc'}]}
+            self.assertEqual(args['url'], 'https://example.test/doc')
+            raise SourceCoverageError('not readable')
+        previous = json.dumps({'digest': 'old', 'sequence': 1, 'unreadable_files': {'folder': 'metadata_only'}})
+        batch = source('drive', Client(handler), all_file_types=True).poll(previous)
+        state = json.loads(batch.cursor)
+        self.assertEqual(state['unreadable_files'], {'doc': 'provider_content_unavailable'})
+        self.assertEqual(state['unreadable_file_count'], 1)
+        docs = {item['id']: item for item in batch.events[0].payload['documents']}
+        self.assertNotIn('content_omitted', docs['folder'])
+        self.assertIn('children', docs['folder']['content_status'])
+        self.assertTrue(docs['doc']['content_omitted'])
+
     def test_gmail_pages_continue_and_bodies_are_evidence(self):
         def handler(tool, args):
             if tool == 'gmail.search_emails':

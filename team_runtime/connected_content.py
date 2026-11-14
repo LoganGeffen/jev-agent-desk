@@ -236,7 +236,13 @@ def collect(source, cursor):
         for index, row in enumerate(unique.values()):
             item = {k: row.get(k) for k in ('id', 'title', 'url', 'mime_type', 'updated_at')}
             mime = row.get('mime_type') or ''
-            readable = not (mime.startswith(('image/', 'audio/', 'video/')) or mime == 'application/vnd.google-apps.folder')
+            if mime == 'application/vnd.google-apps.folder':
+                unreadable.pop(item['id'], None)
+                item['content_status'] = 'folder_metadata_complete; children covered by separate file listing'
+                if seen.changed_item(('document_metadata', item['id']), {k: v for k, v in item.items() if k != 'updated_at'}):
+                    payload['documents'].append(item)
+                continue
+            readable = not mime.startswith(('image/', 'audio/', 'video/'))
             if index < limit and row.get('url') and readable:
                 try:
                     data = read('google_drive.fetch', {'link_id': c['link_id'], 'url': row['url']})
@@ -258,7 +264,7 @@ def collect(source, cursor):
                 payload['documents'].append(item)
                 unreadable[item['id']] = 'metadata_only'
         state['unreadable_files'] = unreadable
-        payload['coverage'] += ' Paginated file search with bounded readable content. Binary/folder contents and unreadable files are metadata only; no deletion feed.'
+        payload['coverage'] += ' Paginated file search with bounded readable content. Folder metadata is complete; child files require separate listing. Binary contents and unreadable files are metadata only; no deletion feed.'
     else:
         joined = '\n\n'.join(rows)
         changed_blocks = [text for raw in rows for key, text in slack_blocks(redact(raw)) if seen.changed_item(('slack_message', key), text)]
