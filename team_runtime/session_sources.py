@@ -140,7 +140,9 @@ class LocalNativeUserSource(NativeUserSource):
                             raise SourceCoverageError('native user text exceeds bound')
                         identity = f"{thread}/{payload['turn_id']}/{item['id']}/{index}"
                         events.append(SourceEvent(hashlib.sha256(identity.encode()).hexdigest(), identity, 1,
-                            {'kind': 'native_user_text', 'text': text}, 'native-user:' + identity))
+                            {'kind': 'native_user_text', 'text': text, 'timestamp': row.get('timestamp'),
+                             'role': 'user', 'thread_id': thread, 'thread_ref': 'native-thread:' + thread},
+                            'native-user:' + identity))
             if not found:
                 raise SourceCoverageError('native capture anchor missing in retained shards')
             updated[thread] = json.dumps({'thread_id': thread, 'anchor': last_turn, 'files': positions}, sort_keys=True)

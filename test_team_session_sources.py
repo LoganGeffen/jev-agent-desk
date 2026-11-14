@@ -44,6 +44,27 @@ class SessionSourcesTests(unittest.TestCase):
         self.assertEqual([x.payload['text'] for x in following.events],['next'])
         self.assertIn(f'{THREAD}/c/c-item/0',following.events[0].evidence_ref)
 
+    def test_native_original_time_and_thread_survive_evidence_extraction(self):
+        from team_runtime.followups import evidence_units
+        first = user('a', 'Please reconcile this request.')
+        first['timestamp'] = '2026-11-13T13:29:04.123Z'
+        second = user('b', 'Correction: it is already done.')
+        second['timestamp'] = '2026-11-13T13:31:00Z'
+        self.write(self.path, [meta(), first, second, user('c', 'Undated original')])
+        batch = LocalNativeUserSource('native', 'work', self.config).poll(None)
+        for event in batch.events:
+            self.assertEqual(event.payload['role'], 'user')
+            self.assertEqual(event.payload['thread_id'], THREAD)
+            self.assertEqual(event.payload['thread_ref'], 'native-thread:' + THREAD)
+        self.assertEqual(batch.events[0].payload['timestamp'], first['timestamp'])
+        self.assertIsNone(batch.events[2].payload['timestamp'])
+        units = evidence_units([{'payload': event.payload, 'evidence_ref': event.evidence_ref,
+                                 'event_ref': str(i)} for i, event in enumerate(batch.events)])
+        self.assertEqual(len({unit['origin_ref'] for unit in units}), 1)
+        self.assertEqual(len({unit['ref'] for unit in units}), 3)
+        self.assertLess(units[0]['source_at'], units[1]['source_at'])
+        self.assertIsNone(units[2]['source_at'])
+
     def test_missing_anchor_does_not_replay_history(self):
         self.write(self.path,[meta(),user('b','correction')])
         with self.assertRaises(SourceCoverageError):LocalNativeUserSource('native','work',self.config).poll(None)
