@@ -41,6 +41,49 @@ def schema(candidates, units):
         'items': {'type':'object','properties':properties,'required':sorted(FIELDS),'additionalProperties':False}}
 
 
+def compact_schema(candidates, units):
+    eligible_keys = schema(candidates, units)['items']['properties']['source_key'].get('enum', [])
+    ids = [item['record_id'] for item in candidates if item['source_key'] in eligible_keys]
+    properties = {'id': {'type':'integer'}, 'label': {'type':'string','enum':list(LABELS)},
+        'duplicate_id': {'type':['integer','null']},
+        'evidence': {'type':'array','items':{'type':'integer'},'minItems':1,'maxItems':8},
+        'reason': {'type':'string','minLength':1,'maxLength':180}}
+    if ids:
+        properties['id']['enum'] = ids
+        properties['duplicate_id']['enum'] = [None, *ids]
+    if units:
+        properties['evidence']['items']['enum'] = list(range(len(units)))
+    return {'type':'array','maxItems':min(24,len(ids)) if units else 0,
+        'items':{'type':'object','properties':properties,'required':list(properties),'additionalProperties':False}}
+
+
+def expand_compact(reviews, candidates, units):
+    indexed = {item['record_id']:item for item in candidates}
+    if len(indexed) != len(candidates) or any(type(key) is not int for key in indexed):
+        raise ValueError('ambiguous frozen candidate IDs')
+    if not isinstance(reviews, list) or len(reviews) > 24:
+        raise ValueError('invalid compact candidate review batch')
+    expanded = []
+    for review in reviews:
+        if not isinstance(review, dict) or set(review) != {'id','label','duplicate_id','evidence','reason'}:
+            raise ValueError('invalid compact candidate review fields')
+        identifier, duplicate = review['id'], review['duplicate_id']
+        if type(identifier) is not int or identifier not in indexed:
+            raise ValueError('unknown compact candidate ID')
+        if duplicate is not None and (type(duplicate) is not int or duplicate not in indexed):
+            raise ValueError('unknown compact canonical ID')
+        indexes = review['evidence']
+        if not isinstance(indexes, list) or not 1 <= len(indexes) <= 8 or any(type(index) is not int or not 0 <= index < len(units) for index in indexes):
+            raise ValueError('unknown compact original evidence index')
+        if not isinstance(review['reason'], str) or not 1 <= len(review['reason']) <= 180:
+            raise ValueError('invalid compact review reason')
+        candidate = indexed[identifier]
+        expanded.append({'source_key':candidate['source_key'],'revision':candidate['revision'],
+            'classification':review['label'],'duplicate_of':indexed[duplicate]['source_key'] if duplicate is not None else None,
+            'evidence_refs':[units[index]['ref'] for index in indexes],'reason':review['reason']})
+    return validate(expanded, candidates, units)
+
+
 def validate(reviews, candidates, units):
     indexed = {item['source_key']: item for item in candidates}
     refs = {unit['ref'] for unit in units}
