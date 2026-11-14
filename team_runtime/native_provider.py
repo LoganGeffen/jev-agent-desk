@@ -67,6 +67,19 @@ def result_schema(references, units=(), candidates=()):
         else:
             props['closure_evidence']['maxItems'] = 0
             props['status']['enum'] = [state for state in STATES if state != 'closed']
+        alternatives = []
+        for origin in sorted({unit['origin_ref'] for unit in units}):
+            item = json.loads(json.dumps(schema['properties']['followups']['items']))
+            item['properties']['origin_ref']['enum'] = [origin]
+            item['properties']['state_ref']['enum'] = sorted(unit['ref'] for unit in units if unit['origin_ref'] == origin)
+            alternatives.append(item)
+        for origin in sorted({item['origin_ref'] for item in candidates}):
+            item = json.loads(json.dumps(schema['properties']['followups']['items']))
+            item['properties']['origin_ref']['enum'] = [origin]
+            item['properties']['key']['enum'] = sorted({candidate['source_key'][len(origin)+1:]
+                for candidate in candidates if candidate['origin_ref'] == origin})
+            alternatives.append(item)
+        schema['properties']['followups']['items'] = {'anyOf': alternatives}
     return schema
 
 
