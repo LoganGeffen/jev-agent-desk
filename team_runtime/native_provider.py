@@ -235,6 +235,9 @@ class CodexProvider:
                 if isinstance(refs, str):
                     refs = json.loads(refs)
                 candidate['original_evidence_indexes'] = [index for index, unit in enumerate(data['followup_evidence']) if unit['ref'] in refs]
+            for candidate in data['followups']:
+                candidate['shared_original_candidate_ids'] = [other['record_id'] for other in data['followups']
+                    if other['record_id'] != candidate['record_id'] and set(candidate['original_evidence_indexes']) & set(other['original_evidence_indexes'])]
         if role == 'awareness':
             slim_awareness(data)
         data['as_of_utc'] = datetime.now(timezone.utc).isoformat()
@@ -300,7 +303,7 @@ class CodexProvider:
             prompt = prompt.replace('CONTEXT_JSON:\n', classification_instructions+'\nCONTEXT_JSON:\n', 1)
         if compact_classifications:
             prompt = prompt.replace('CONTEXT_JSON:\n',
-                'Use compact labels: id is the candidate record_id, label is candidate/context_only/duplicate, duplicate_id names a supplied canonical record_id or null, evidence lists supplied evidence_index integers and must include an index from that candidate original_evidence_indexes. Give one short reason up to180characters. The host restores exact frozen keys/revisions/references and validates them.\nCONTEXT_JSON:\n', 1)
+                'Use compact labels: id is the candidate record_id, label is candidate/context_only/duplicate, duplicate_id must name an ID from that candidate shared_original_candidate_ids or be null. A shared original still must describe the same concern; if none is shared, do not label duplicate. evidence lists supplied evidence_index integers and must include an index from that candidate original_evidence_indexes. Give one short reason up to180characters. The host restores exact frozen keys/revisions/references and validates them.\nCONTEXT_JSON:\n', 1)
         diagnostic['prompt_bytes'] = len(prompt.encode())
         if len(prompt.encode()) > 256 * 1024:
             raise ValueError('role context exceeds bound')
