@@ -12,7 +12,7 @@ class OriginSchemaTests(unittest.TestCase):
         branches = schema['properties']['followups']['items']['anyOf']
 
         def allowed(update):
-            return any(all(update[name] in prop['enum'] for name, prop in branch['properties'].items()
+            return any(set(update) == set(branch['required']) and all(update[name] in prop['enum'] for name, prop in branch['properties'].items()
                            if 'enum' in prop) for branch in branches)
 
         invalid = delta(units[0], origin_ref='thread:old')
@@ -20,7 +20,13 @@ class OriginSchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'origin is not evidenced'):
             decode_result(dict(summary='', findings=[], holes=[], followups=[invalid]), {'message:new'}, units, candidates)
         self.assertTrue(allowed(delta(units[0])))
-        self.assertTrue(allowed(delta(units[0], origin_ref='thread:old', key='contract')))
+        existing = delta(units[0])
+        del existing['key']; del existing['origin_ref']
+        existing['target_source_key'] = 'thread:old#contract'
+        self.assertTrue(allowed(existing))
+        result = decode_result(dict(summary='', findings=[], holes=[], followups=[existing]), {'message:new'}, units, candidates)
+        self.assertEqual(result.followups[0]['key'], 'contract')
+        self.assertEqual(result.followups[0]['origin_ref'], 'thread:old')
 
     def test_state_reference_must_match_origin_for_new_concerns(self):
         units = [dict(ref='message:'+x, origin_ref='thread:'+x) for x in ['a', 'b']]

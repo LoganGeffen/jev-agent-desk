@@ -67,17 +67,22 @@ def result_schema(references, units=(), candidates=()):
         else:
             props['closure_evidence']['maxItems'] = 0
             props['status']['enum'] = [state for state in STATES if state != 'closed']
+        schema['$defs'] = json.loads(json.dumps(props))
+        base = json.loads(json.dumps(schema['properties']['followups']['items']))
+        base['properties'] = {name: {'$ref': '#/$defs/'+name} for name in props}
         alternatives = []
         for origin in sorted({unit['origin_ref'] for unit in units}):
-            item = json.loads(json.dumps(schema['properties']['followups']['items']))
-            item['properties']['origin_ref']['enum'] = [origin]
-            item['properties']['state_ref']['enum'] = sorted(unit['ref'] for unit in units if unit['origin_ref'] == origin)
+            item = json.loads(json.dumps(base))
+            item['properties']['origin_ref'] = {**props['origin_ref'], 'enum': [origin]}
+            item['properties']['state_ref'] = {**props['state_ref'], 'enum': sorted(unit['ref'] for unit in units if unit['origin_ref'] == origin)}
             alternatives.append(item)
-        for origin in sorted({item['origin_ref'] for item in candidates}):
-            item = json.loads(json.dumps(schema['properties']['followups']['items']))
-            item['properties']['origin_ref']['enum'] = [origin]
-            item['properties']['key']['enum'] = sorted({candidate['source_key'][len(origin)+1:]
-                for candidate in candidates if candidate['origin_ref'] == origin})
+        if candidates:
+            item = json.loads(json.dumps(base))
+            for name in ('origin_ref', 'key'):
+                del item['properties'][name]
+                item['required'].remove(name)
+            item['properties']['target_source_key'] = {'type': 'string', 'enum': sorted({candidate['source_key'] for candidate in candidates})}
+            item['required'].append('target_source_key')
             alternatives.append(item)
         schema['properties']['followups']['items'] = {'anyOf': alternatives}
     return schema
@@ -103,14 +108,22 @@ def decode_result(value, references, units=(), candidates=()):
     updates = value.get('followups', [])
     if not isinstance(updates, list) or len(updates) > 24:
         raise ValueError('invalid follow-up deltas')
+    normalized = []
     for update in updates:
+        if isinstance(update, dict) and 'target_source_key' in update:
+            candidate = next((item for item in candidates if item['source_key'] == update['target_source_key']), None)
+            if candidate is None or 'key' in update or 'origin_ref' in update:
+                raise ValueError('unknown or ambiguous follow-up target')
+            update = {name: item for name, item in update.items() if name != 'target_source_key'}
+            update.update(origin_ref=candidate['origin_ref'], key=candidate['source_key'][len(candidate['origin_ref'])+1:])
+        normalized.append(update)
         validate_followup(update, {unit['ref']: unit for unit in units}, {item['source_key'] for item in candidates})
     reviewed = value.get('followup_reviewed_refs', [])
     if not isinstance(reviewed, list) or any(ref not in {unit['ref'] for unit in units} for ref in reviewed):
         raise ValueError('unknown reviewed follow-up evidence')
     return RoleResult(value['summary'],
                       tuple(Finding(item['text'], tuple(item['evidence_refs'])) for item in value['findings']),
-                      tuple(Hole(item['text'], tuple(item['evidence_refs'])) for item in value['holes']), followups=tuple(updates), followup_reviewed_refs=tuple(reviewed))
+                      tuple(Hole(item['text'], tuple(item['evidence_refs'])) for item in value['holes']), followups=tuple(normalized), followup_reviewed_refs=tuple(reviewed))
 
 
 def slim_awareness(data):
@@ -237,13 +250,13 @@ class CodexProvider:
                   'context_window lists omitted history and previews. Do not infer that omitted instructions, commitments or evidence were reviewed or resolved. '
                   + (
                   'For awareness your primary job is to extract and reconcile durable followup candidates from supplied original units; the short narrative is secondary. Maintain followups as deltas, never a replacement list or execution authority. '
-                  'Use followup_evidence original units and existing related followups. Reuse exact existing key field (short concern slug, never full source_key) and origin_ref for the same concern, including closed records; distinct concerns in one source require distinct stable keys. '
+                  'To update an existing concern, emit target_source_key with its exact existing source_key instead of key/origin_ref. For a new concern, use key and origin_ref matching the state_ref original unit. Never invent a new concern under an unrelated existing origin. Use followup_evidence original units and existing related followups. Reuse the existing target_source_key for the same concern, including closed records; new distinct concerns use a short stable key slug, never a full source_key. '
                   'Create a candidate only for a concrete unresolved request, pending commitment, or substantive received material needing consideration. Historical conversation, answered questions, reported completed microtasks, status receipts and routine notifications do not by themselves create work to review their disposition. Missing independent confirmation of an assistant completion claim is not a new review obligation; retain relevant uncertainty in findings or holes without manufacturing a candidate. Acknowledge context-only units as reviewed with no delta. '
-                  'Before creating a key, compare existing concern meaning and original evidence_refs, not just title wording or source representation. Repeated copies of the same original message and differently worded descriptions of the same concern reuse the exact existing key and origin_ref; emit no delta if unchanged. Never create a parallel review/disposition task merely to reconcile duplicates or missing coverage. '
+                  'Before creating a key, compare existing concern meaning and original evidence_refs, not just title wording or source representation. Repeated copies of the same original message and differently worded descriptions of the same concern reuse the exact existing target_source_key; emit no delta if unchanged. Never create a parallel review/disposition task merely to reconcile duplicates or missing coverage. '
                   'Keep packet review distinct from meeting preparation or contract work. Concrete received requests and uncertain ownership remain candidates (unknown), even without host authorization. '
                   'Substantive replies, work materials and reported meeting follow-ups must remain review/response candidates when disposition is unknown, even without an explicit assignment; use unknown status and ownership confidence rather than dropping them into narrative or holes only. Inbound replies advance correspondence evidence; they do not prove the substantive follow-up complete. Drafts remain unsent until a provider sent receipt or explicit cancellation. '
                   'Only explicit completion/cancellation evidence closes a concern; assistant claims and notifications do not. Ownership changes require newer original evidence, never presumed Logan ownership. '
-                  'state_ref is the one original unit that supports this state/owner change; supporting newer unrelated refs cannot date older claims. Host derives source_at; unknown dates cannot override dated state. A newer original source from another origin may revise an existing candidate only by retaining that candidate exact key/origin_ref and citing explicit relevance; never attach unrelated fresh evidence just to advance its date. '
+                  'state_ref is the one original unit that supports this state/owner change; supporting newer unrelated refs cannot date older claims. Host derives source_at; unknown dates cannot override dated state. A newer original source from another origin may revise an existing candidate only by selecting that exact candidate target_source_key and citing explicit relevance; never attach unrelated fresh evidence just to advance its date. '
                   'closure_evidence must cite proof and include state_ref for closed state. Set reopen only for explicit newer instruction reopening closed work, never mere rediscovery. '
                   'supersedes names the exact previous source_key only for evidenced replacement; otherwise null. Preserve unchanged candidates by emitting no delta. '
                   'document_modified_time_not_request_date does not establish a new request. Previously completed concerns stay closed; new materials or questions in the same workstream remain distinct concerns. '
