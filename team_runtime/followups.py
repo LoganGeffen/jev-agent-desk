@@ -71,9 +71,17 @@ def evidence_units(events):
                 continue
             from .connected_content import slack_blocks
             for key, text in slack_blocks(raw):
-                if not isinstance(key, tuple) or len(key) != 2 or not key[0]:
+                if not isinstance(key, tuple):
+                    if 'Message' in text or text.startswith('Context '):
+                        ref = 'slack-context:' + str(key)
+                        add(ref, ref, None, text, 'unattributed_slack_context', omitted=omitted)
+                        if ref in units:
+                            units[ref]['closure_eligible'] = False
                     continue
                 channel, ts = key
+                channel = channel or (parent.get('channel_id') if parent else None)
+                if not channel:
+                    continue
                 thread = re.search(r'Thread(?: TS|_ts| timestamp):\s*(\d+\.\d+)', text)
                 origin_ts = parent.get('thread_ts') if parent else None
                 add(f'slack:{channel}:{ts}', f'slack:{channel}:{origin_ts or (thread[1] if thread else ts)}', ts, text, omitted=omitted or bool(parent and parent.get('truncated')))

@@ -92,14 +92,19 @@ class SeenContent:
 
 
 def slack_blocks(raw):
-    blocks = re.split(r'(?=^=== Message from|^### Result \d+ of \d+)', raw, flags=re.M)
+    blocks = re.split(r'(?=^=== Message from|^### Result \d+ of \d+|^Channel:|^=== THREAD PARENT MESSAGE|^--- Reply \d+ of \d+ ---)', raw, flags=re.M)
     identified = []
     for block in blocks:
-        match = re.search(r'Message(?: TS|_ts):\s*(\d+\.\d+)', block)
-        if match:
-            clean = re.sub(r'^### Result \d+ of \d+\s*', '', block).strip()
-            channel = re.search(r'(?:Channel:.*?ID: |cid=)([CDG][A-Z0-9]+)', clean)
-            identified.append(((channel[1] if channel else '', match[1]), clean))
+        clean = re.sub(r'^### Result \d+ of \d+\s*', '', block).strip()
+        primary, *context = re.split(r'(?=^Context (?:before|after):)', clean, maxsplit=1, flags=re.M)
+        matches = re.findall(r'^Message(?: TS|_ts):\s*(\d+\.\d+)', primary, flags=re.M)
+        if len(matches) == 1:
+            channel = re.search(r'(?:^Channel:.*?ID: |cid=)([CDG][A-Z0-9]+)', primary, flags=re.M)
+            identified.append(((channel[1] if channel else '', matches[0]), primary.strip()))
+        elif primary.strip(' \n-'):
+            identified.append((content_fingerprint(primary), primary.strip()))
+        if context:
+            identified.append((content_fingerprint(context[0]), context[0].strip()))
     return identified or [(content_fingerprint(raw), raw)]
 
 def collect(source, cursor):
