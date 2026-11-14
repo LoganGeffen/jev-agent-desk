@@ -314,7 +314,11 @@ class CodexProvider:
                         diagnostic['resolved_model'] = match[1]
                 self._capture_output(output, diagnostic)
                 if process.returncode:
-                    raise RuntimeError(f'native role failed with exit {process.returncode}')
+                    from .connected_content import redact
+                    errors.seek(max(0, errors.seek(0, os.SEEK_END) - 8192))
+                    detail = ' '.join(line for line in errors.read().decode('utf-8', errors='replace').splitlines()
+                                      if line.startswith('ERROR:'))
+                    raise RuntimeError(f'native role failed with exit {process.returncode}: ' + redact(detail)[:1500])
             if not output.exists() or output.stat().st_size > 128 * 1024:
                 raise ValueError('native result missing or exceeds bound')
             result = decode_result(json.loads(output.read_text()), references, context.followup_evidence, context.followups)
