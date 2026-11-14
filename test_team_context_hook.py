@@ -24,6 +24,33 @@ class ContextHookTests(unittest.TestCase):
         (self.root/'integration.json').write_text('{}')
         self.payload={'session_id':SESSION,'cwd':str(self.root),'hook_event_name':'UserPromptSubmit'}
 
+    def test_slow_health_read_preserves_fresh_context_inside_shared_deadline(self):
+        from team_runtime import TeamRuntime
+        from team_runtime.monitor import ReadSocket
+        runtime = TeamRuntime(self.root/'team.sqlite')
+        self.addCleanup(runtime.close)
+        original_context = runtime.context
+        def delayed_context(scope):
+            time.sleep(.24)
+            return original_context(scope)
+        def delayed_status(scope):
+            time.sleep(.3)
+            return {'scope': scope, 'sources': []}
+        runtime.context = delayed_context
+        runtime.status = delayed_status
+        server = ReadSocket(runtime, self.root/'read.sock', 'work')
+        server.start()
+        self.addCleanup(server.stop)
+        started = time.monotonic()
+        result = scope_context('work', server.path)
+        self.assertLess(time.monotonic()-started, .55)
+        self.assertEqual(result['availability'], 'available')
+        self.assertEqual(result['context']['scope'], 'work')
+        self.assertEqual(result['status_availability'], 'unavailable')
+        self.assertIsNone(result['source_errors'])
+        self.assertFalse(result['source_health_complete'])
+        self.assertIsNone(result['oldest_success_at'])
+
     def test_live_session_observation_reaches_hook_and_timestamp_only_is_semantic_noop(self):
         from team_runtime.context_hook import semantic_hash
         live = {'coverage': 'observed', 'observed_at': 1, 'sessions': [{'thread_id': 'actual', 'activity': 'unknown'}]}

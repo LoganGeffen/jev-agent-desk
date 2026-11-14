@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import uuid
 
 from .mcp import request
@@ -133,15 +134,28 @@ def followup_registry_context(context):
 
 
 def scope_context(scope, path):
+    deadline = time.monotonic() + .4
     try:
-        context = request(path, scope, 'team_context', timeout=.5)
-        status = request(path, scope, 'team_status', timeout=.5)
-        if context['scope'] != scope or status['scope'] != scope:
+        context = request(path, scope, 'team_context', timeout=.4)
+        if context['scope'] != scope:
             raise ValueError('scope mismatch')
+        status_available = False
+        status = {'sources': []}
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('context read exhausted hook budget')
+            status = request(path, scope, 'team_status', timeout=remaining)
+            if status['scope'] != scope:
+                raise ValueError('scope mismatch')
+            status_available = True
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            status = {'sources': []}
         return {'scope': scope, 'availability': 'available', 'mandate_revision': context['mandate_revision'],
-                'source_errors': sum(bool(s.get('last_error')) for s in status['sources'] if s.get('polling_state') != 'retired'),
+                'status_availability': 'available' if status_available else 'unavailable',
+                'source_errors': sum(bool(s.get('last_error')) for s in status['sources'] if s.get('polling_state') != 'retired') if status_available else None,
                 'retired_sources': [s['source_id'] for s in status['sources'] if s.get('polling_state') == 'retired'],
-                'source_health_complete': len(status['sources']) == status.get('context_window', {}).get('sources_total', len(status['sources']))
+                'source_health_complete': status_available and len(status['sources']) == status.get('context_window', {}).get('sources_total', len(status['sources']))
                     and all('last_error' in s and 'last_success_at' in s for s in status['sources']),
                 'oldest_success_at': min((s.get('last_success_at') or 0 for s in status['sources'] if s.get('polling_state') != 'retired'), default=None),
                 'analysis': {

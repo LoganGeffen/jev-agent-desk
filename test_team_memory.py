@@ -71,6 +71,10 @@ class MemoryTests(unittest.TestCase):
             self.assertEqual(second['records'][0]['record_id'], 2)
             self.assertIsNone(second['next_before'])
             self.assertEqual(self.runtime.memory_page('work', collection)['total_matching'], 3)
+            exhausted = self.runtime.memory_page('work', collection, current_only=True, before=1)
+            self.assertEqual(exhausted['total_matching'], 2)
+            self.assertEqual(exhausted['records'], [])
+            self.assertNotIn('grouped_total', first['records'][0])
 
     def test_search_processed_evidence_and_read_exact_original_in_chunks(self):
         text = ' Preserve\n this exact! ' + '長'*12000

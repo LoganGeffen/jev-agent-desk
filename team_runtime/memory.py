@@ -113,7 +113,6 @@ def page(connection, scope, collection, *, query='', before=None, limit=8, curre
     grouped = current_only and collection in {'findings', 'holes'} and not query
     if grouped:
         latest = f'SELECT max(rowid) AS record_id FROM {table} WHERE scope=? AND current=1 GROUP BY {text_column},evidence_refs'
-        total = connection.execute(f'SELECT count(*) FROM ({latest})', (scope,)).fetchone()[0]
     else:
         total = connection.execute(f'SELECT count(*) FROM {table} m WHERE {where}', args).fetchone()[0]
     if before is not None:
@@ -123,9 +122,11 @@ def page(connection, scope, collection, *, query='', before=None, limit=8, curre
     extra = ',w.mandate_revision,w.status AS work_status' if join else ''
     if grouped:
         boundary = ' WHERE record_id<?' if before is not None else ''
-        selected = f'SELECT record_id FROM ({latest}){boundary} ORDER BY record_id DESC LIMIT ?'
+        selected = f'SELECT record_id FROM latest{boundary} ORDER BY record_id DESC LIMIT ?'
         selected_args = [scope] + ([before] if before is not None else []) + [limit + 1]
-        rows = connection.execute(f'SELECT m.rowid AS record_id,m.*{extra} FROM {table} m{join} WHERE m.rowid IN ({selected}) ORDER BY m.rowid DESC', selected_args).fetchall()
+        rows = connection.execute(f'WITH latest AS MATERIALIZED ({latest}) SELECT m.rowid AS record_id,m.*{extra},(SELECT count(*) FROM latest) AS grouped_total FROM {table} m{join} WHERE m.rowid IN ({selected}) ORDER BY m.rowid DESC', selected_args).fetchall()
+        total = rows[0]['grouped_total'] if rows else connection.execute(f'SELECT count(*) FROM ({latest})', (scope,)).fetchone()[0]
+        rows = [{key: row[key] for key in row.keys() if key != 'grouped_total'} for row in rows]
     else:
         rows = connection.execute(f'SELECT m.rowid AS record_id,m.*{extra} FROM {table} m{join} WHERE {where} ORDER BY m.rowid DESC LIMIT ?', args + [limit + 1]).fetchall()
     records, size = [], 0
