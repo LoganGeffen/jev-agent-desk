@@ -31,6 +31,20 @@ class FollowupTests(unittest.TestCase):
     def finish(self, task, result):
         return self.runtime.commit_role_result(task['task_id'], task['owner_id'], task['owner_generation'], result, consume_events=True)
 
+    def test_original_reference_survives_thread_identity_enrichment_and_related_limit(self):
+        from team_runtime.followups import apply, related
+        original = {'ref': 'original:user', 'origin_ref': 'legacy:item', 'source_at': 10,
+                    'date_basis': 'original_provider_time', 'source_record_ref': 'source_events:1', 'text': 'A request'}
+        apply(self.runtime.connection, 'work', 'first', [delta(original)], [original], 1)
+        for index in range(70):
+            other = dict(original, ref='other:'+str(index), origin_ref='native-thread:home')
+            apply(self.runtime.connection, 'work', str(index), [delta(other, key='other-'+str(index))], [other], 2+index)
+        enriched = dict(original, origin_ref='native-thread:home', source_at=20)
+        rows, window = related(self.runtime.connection, 'work', [enriched])
+        self.assertEqual(rows[0]['source_key'], 'legacy:item#packet-review')
+        self.assertEqual(len(rows), 64)
+        self.assertGreater(window['omitted'], 0)
+
     def test_unit_budget_defers_event_consumption_and_duplicates_are_not_reanalysed(self):
         units = [{'ref': 'message:'+str(i), 'origin_ref': 'thread:'+str(i), 'source_at': 1700000000+i, 'text': 'Received evidence'} for i in range(30)]
         self.ingest('batch', units)

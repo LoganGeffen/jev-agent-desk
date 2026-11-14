@@ -105,7 +105,9 @@ def followup_registry_context(context):
     registry = context.get('followup_registry')
     if not isinstance(registry, dict):
         return {'availability': 'unavailable'}
-    result = {key: registry[key] for key in ('total', 'by_status', 'registry_revision') if key in registry}
+    result = {key: registry[key] for key in ('total', 'by_status', 'registry_revision', 'candidate_review') if key in registry}
+    if isinstance(result.get('candidate_review'), dict):
+        result['candidate_review'] = {key: value for key, value in result['candidate_review'].items() if key != 'semantics'}
     result['retrieve'] = {'tool': 'team_recall', 'collection': 'followups', 'limit': 20}
     coverage = registry.get('coverage', {})
     result['coverage'] = {key: coverage[key] for key in (

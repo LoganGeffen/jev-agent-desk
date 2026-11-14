@@ -229,13 +229,15 @@ def registry(db, scope):
 
 def related(db, scope, units, limit=64):
     origins = {unit['origin_ref'] for unit in units}
+    refs = {unit['ref'] for unit in units}
     text = ' '.join(unit['text'] for unit in units).lower()
     words = set(re.findall(r'[a-z][a-z0-9]{2,}', text))
     stop = {'the','and','for','with','from','review','received','follow','request','unknown','work','packet'}
     scored = []
     for row in db.execute('SELECT * FROM followups WHERE scope=? ORDER BY updated_at DESC', (scope,)):
         terms = set(re.findall(r'[a-z][a-z0-9]{2,}', row['title'].lower())) - stop
-        score = 100 if row['origin_ref'] in origins else len(terms & words)
+        score = (1000 if refs & set(json.loads(row['evidence_refs'])) else
+                 100 if row['origin_ref'] in origins else len(terms & words))
         if row['owner'] and len(row['owner']) > 2 and row['owner'].lower() in text:
             score += 2
         if score >= 2:
@@ -246,8 +248,10 @@ def related(db, scope, units, limit=64):
         row['key'] = row['source_key'][len(row['origin_ref'])+1:]
         for key in ('evidence_refs', 'closure_evidence', 'source_record_refs'):
             row[key] = json.loads(row[key])
+        from .followup_classification import annotate
+        annotate(db, scope, row)
     return rows, {'included': len(rows), 'total_matching': len(scored), 'omitted': len(scored)-len(rows),
-        'content_omitted': len(scored)>len(rows), 'matching': 'exact source origin or bounded title/owner term overlap; matches are candidates, not proof of relevance'}
+        'content_omitted': len(scored)>len(rows), 'matching': 'exact original reference first, then source origin or bounded title/owner term overlap; matches are candidates, not proof of relevance'}
 
 
 def fingerprint(unit):

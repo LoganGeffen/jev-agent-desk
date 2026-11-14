@@ -7,7 +7,7 @@ from test_team_followups import delta
 class OriginSchemaTests(unittest.TestCase):
     def test_new_concern_cannot_borrow_an_existing_unrelated_origin(self):
         units = [dict(ref='message:new', origin_ref='thread:new', source_at=20, text='A new packet')]
-        candidates = [dict(source_key='thread:old#contract', origin_ref='thread:old')]
+        candidates = [dict(source_key='thread:old#contract', origin_ref='thread:old', evidence_refs=[], revision=1)]
         schema = result_schema({'message:new'}, units, candidates)
         branches = schema['properties']['followups']['items']['anyOf']
 
