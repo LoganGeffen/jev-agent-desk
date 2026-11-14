@@ -41,6 +41,7 @@ class RoleResult:
     proposals: Sequence[DecisionProposal] = ()
     followups: Sequence[Mapping[str, Any]] = ()
     followup_reviewed_refs: Sequence[str] = ()
+    followup_classifications: Sequence[Mapping[str, Any]] = ()
 
 
 @dataclass(frozen=True)

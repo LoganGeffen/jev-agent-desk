@@ -992,7 +992,10 @@ class TeamRuntime:
                 )
             if current and task['role'] == 'awareness':
                 from .followups import apply, mark_reviewed
-                supplied = self.role_context(task_id).followup_evidence
+                review_context = self.role_context(task_id)
+                supplied = review_context.followup_evidence
+                from .followup_classification import apply as apply_reviews
+                apply_reviews(connection, task['scope'], commit_id, result.followup_classifications, review_context.followups, supplied, now)
                 apply(connection, task['scope'], commit_id, result.followups, supplied, now)
                 mark_reviewed(connection, task['scope'], task_id, result.followup_reviewed_refs, supplied, now)
             for proposal in result.proposals:

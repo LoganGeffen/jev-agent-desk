@@ -113,6 +113,9 @@ def create_schema(db):
     ''')
 
 
+    from .followup_classification import create_schema as create_reviews
+    create_reviews(db)
+
 def validate(update, units, existing_keys=()):
     if not isinstance(update, dict) or set(update) != FIELDS:
         raise ValueError('invalid follow-up update fields')
@@ -203,6 +206,8 @@ def apply(db, scope, commit_id, updates, units, now):
 
 
 def registry(db, scope):
+    from .followup_classification import counts
+    review_counts = counts(db, scope)
     counts = {row['status']: row['n'] for row in db.execute('SELECT status,count(*) AS n FROM followups WHERE scope=? GROUP BY status', (scope,))}
     windows = []
     for row in db.execute('SELECT rowid AS record_id,* FROM followup_coverage WHERE scope=? ORDER BY observed_at DESC LIMIT 12', (scope,)):
@@ -217,7 +222,7 @@ def registry(db, scope):
     window_total = db.execute('SELECT count(*) FROM followup_coverage WHERE scope=?', (scope,)).fetchone()[0]
     pending = db.execute('SELECT count(*) FROM (SELECT DISTINCT u.ref,u.fingerprint FROM followup_event_units u WHERE u.scope=? AND NOT EXISTS (SELECT 1 FROM followup_unit_reviews r WHERE r.scope=u.scope AND r.ref=u.ref AND r.fingerprint=u.fingerprint))', (scope,)).fetchone()[0]
     reviews = db.execute('SELECT count(*) AS versions,count(DISTINCT ref) AS units,max(reviewed_at) AS latest FROM followup_unit_reviews WHERE scope=?', (scope,)).fetchone()
-    return {'registry_revision': db.execute('SELECT coalesce(sum(revision),0) FROM followups WHERE scope=?', (scope,)).fetchone()[0], 'coverage': {'windows': windows, 'windows_omitted': max(0,window_total-len(windows)), 'tracked_unit_versions_pending': pending, 'date_conflicts_pending': db.execute("SELECT count(*) FROM followup_history h JOIN followups f ON f.scope=h.scope AND f.source_key=h.source_key WHERE h.scope=? AND h.outcome='ignored_equal_date_conflict' AND h.created_at>=f.updated_at", (scope,)).fetchone()[0], 'reviewed_unit_versions': reviews['versions'], 'reviewed_original_units': reviews['units'], 'latest_review_at': reviews['latest'], 'coverage': 'Available supplied content only; pending counter indexes post-install admissions/replay, not untouched legacy archives. Source and extraction omissions remain gaps. Registry size is not proof the historical interval was fully reconciled.'}, 'total': sum(counts.values()), 'by_status': counts, 'authority': 'derived_evidence_only',
+    return {'candidate_review': review_counts, 'registry_revision': db.execute('SELECT coalesce(sum(revision),0)+(SELECT count(*) FROM followup_classifications WHERE scope=?) FROM followups WHERE scope=?', (scope,scope)).fetchone()[0], 'coverage': {'windows': windows, 'windows_omitted': max(0,window_total-len(windows)), 'tracked_unit_versions_pending': pending, 'date_conflicts_pending': db.execute("SELECT count(*) FROM followup_history h JOIN followups f ON f.scope=h.scope AND f.source_key=h.source_key WHERE h.scope=? AND h.outcome='ignored_equal_date_conflict' AND h.created_at>=f.updated_at", (scope,)).fetchone()[0], 'reviewed_unit_versions': reviews['versions'], 'reviewed_original_units': reviews['units'], 'latest_review_at': reviews['latest'], 'coverage': 'Available supplied content only; pending counter indexes post-install admissions/replay, not untouched legacy archives. Source and extraction omissions remain gaps. Registry size is not proof the historical interval was fully reconciled.'}, 'total': sum(counts.values()), 'by_status': counts, 'authority': 'derived_evidence_only',
         'retrieve': {'tool': 'team_recall', 'collection': 'followups'},
         'semantics': 'Retained planning candidates, not execution authority or proof a worker is running. Unknown ownership remains visible. Page all records with next_before for a complete register; inspect closure and supersession evidence.'}
 

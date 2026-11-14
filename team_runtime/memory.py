@@ -7,7 +7,7 @@ import hashlib
 COLLECTIONS = {'user_intents': 'user_intents', 'decisions': 'decisions',
                'commitments': 'commitments', 'pending_events': 'source_events',
                'findings': 'findings', 'holes': 'holes', 'tasks': 'tasks',
-               'effects': 'effect_attempts', 'followups': 'followups', 'followup_history': 'followup_history', 'followup_coverage': 'followup_coverage'}
+               'effects': 'effect_attempts', 'followups': 'followups', 'followup_history': 'followup_history', 'followup_coverage': 'followup_coverage', 'followup_classifications': 'followup_classifications'}
 PAGE_BYTES = 12 * 1024
 ROW_BYTES = 3 * 1024
 DECODE_FIELDS = {'payload', 'value', 'evidence_refs', 'closure_evidence', 'source_record_refs'}
@@ -94,6 +94,9 @@ def page(connection, scope, collection, *, query='', before=None, limit=8, curre
     table = COLLECTIONS[collection]
     clauses, args = ['m.scope=?'], [scope]
     if current_only:
+        if collection == 'followups':
+            from .followup_classification import VISIBLE
+            clauses.append(VISIBLE)
         filters = {'decisions': 'm.superseded_by IS NULL', 'commitments': "m.status='open'",
                    'pending_events': "m.disposition='pending'", 'findings': 'm.current=1', 'holes': 'm.current=1'}
         if collection in filters:
@@ -131,7 +134,11 @@ def page(connection, scope, collection, *, query='', before=None, limit=8, curre
         rows = connection.execute(f'SELECT m.rowid AS record_id,m.*{extra} FROM {table} m{join} WHERE {where} ORDER BY m.rowid DESC LIMIT ?', args + [limit + 1]).fetchall()
     records, size = [], 0
     for row in rows[:limit]:
-        item = preview(unpack(row))
+        item = unpack(row)
+        if collection == 'followups':
+            from .followup_classification import annotate
+            item = annotate(connection, scope, item)
+        item = preview(item)
         item_size = len(encoded(item).encode())
         if size + item_size > PAGE_BYTES:
             break
@@ -139,7 +146,7 @@ def page(connection, scope, collection, *, query='', before=None, limit=8, curre
         size += item_size
     more = len(rows) > len(records)
     return {'collection': collection, 'records': records, 'total_matching': total,
-            **({'registry_revision': connection.execute('SELECT coalesce(sum(revision),0) FROM followups WHERE scope=?', (scope,)).fetchone()[0]} if collection == 'followups' else {}),
+            **({'registry_revision': connection.execute('SELECT coalesce(sum(revision),0)+(SELECT count(*) FROM followup_classifications WHERE scope=?) FROM followups WHERE scope=?', (scope,scope)).fetchone()[0]} if collection == 'followups' else {}),
             'next_before': records[-1]['record_id'] if more and records else None,
             'content_omitted': any(row.get('content_omitted') for row in records)}
 
@@ -155,7 +162,11 @@ def record(connection, scope, collection, record_id, *, offset=0, version=None):
     row = connection.execute(f'SELECT m.rowid AS record_id,m.*{extra} FROM {table} m{join} WHERE m.scope=? AND m.rowid=?', (scope, record_id)).fetchone()
     if row is None:
         raise KeyError('memory record unavailable in this scope')
-    text = encoded(unpack(row))
+    value = unpack(row)
+    if collection == 'followups':
+        from .followup_classification import annotate
+        value = annotate(connection, scope, value)
+    text = encoded(value)
     current_version = hashlib.sha256(text.encode()).hexdigest()
     if (offset or version is not None) and version != current_version:
         raise ValueError('memory record changed; restart from offset zero')
