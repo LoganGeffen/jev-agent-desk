@@ -79,7 +79,12 @@ def main():
         context = RoleContext(batch['batch_id'],args.scope,'awareness',0,(),(),(),(),(),(),
             context_window={'classification_reconciliation_only':True},
             followups=batch['candidates'],followup_evidence=batch['units'])
-        result = CodexProvider(model=batch['requested_model']).run('awareness',context)
+        provider = CodexProvider(model=batch['requested_model'])
+        started = time.monotonic()
+        result = provider.run('awareness',context)
+        metadata = getattr(provider, 'last_run_metadata', None)
+        if isinstance(metadata, dict):
+            batch['provider_run'] = dict(metadata, seconds=time.monotonic()-started)
         batch['reviews'] = list(result.followup_classifications)
         validate(batch['reviews'],batch['candidates'],batch['units'])
         batch['coverage']['reviewed_candidates'] = len(batch['reviews'])

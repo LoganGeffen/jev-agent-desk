@@ -164,6 +164,8 @@ class CodexProvider:
         except Exception as error:
             self._capture_failure(role, context, diagnostic, error)
             raise
+        finally:
+            self.last_run_metadata = {key: diagnostic.get(key) for key in ('resolved_model', 'prompt_bytes', 'output_bytes')}
 
     def _capture_failure(self, role, context, diagnostic, error):
         if self.working_memory is None:
