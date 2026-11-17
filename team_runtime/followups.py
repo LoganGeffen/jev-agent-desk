@@ -167,9 +167,14 @@ def apply(db, scope, commit_id, updates, units, now):
         old = db.execute('SELECT * FROM followups WHERE scope=? AND source_key=?', (scope, key)).fetchone()
         outcome = 'applied'
         enrich = False
+        attach_supersession = False
         if old:
             if old['superseded_by']:
                 outcome = 'ignored_superseded'
+            elif (date is not None and date == old['source_at'] and update['supersedes']
+                  and update['state_ref'] in json.loads(old['evidence_refs']) and not update['reopen']
+                  and all(update[name] == old[name] for name in ('status', 'owner', 'owner_confidence'))):
+                attach_supersession = True
             elif (date is not None and date == old['source_at']
                   and update['state_ref'] in json.loads(old['evidence_refs'])
                   and set(refs) - set(json.loads(old['evidence_refs']))
@@ -189,7 +194,10 @@ def apply(db, scope, commit_id, updates, units, now):
                     outcome = 'ignored_undated_or_old_closure'
             if update['supersedes']:
                 previous = db.execute('SELECT * FROM followups WHERE scope=? AND source_key=?', (scope, update['supersedes'])).fetchone()
-                if previous is None or date is None or previous['source_at'] is not None and date <= previous['source_at'] or previous and previous['status'] == 'closed' and update['status'] != 'closed' and not update['reopen']:
+                if (previous is None or date is None
+                    or previous['source_at'] is not None and date <= previous['source_at']
+                    or previous['status'] == 'closed' and update['status'] != 'closed' and not update['reopen']
+                    or attach_supersession and (previous['source_at'] is None or previous['superseded_by'] or previous['status'] == 'closed')):
                     outcome = 'ignored_invalid_or_old_supersession'
         db.execute('INSERT INTO followup_history VALUES (?,?,?,?,?,?)',
             (scope, key, commit_id, json.dumps({**update, 'source_dates': {ref: {'source_at': evidence[ref]['source_at'], 'date_basis': evidence[ref]['date_basis']} for ref in refs}}), outcome, now))
@@ -208,6 +216,10 @@ def apply(db, scope, commit_id, updates, units, now):
         if update['supersedes']:
             db.execute("UPDATE followups SET superseded_by=?,status='closed',closure_evidence=?,source_at=?,revision=revision+1,updated_at=? WHERE scope=? AND source_key=?",
                 (key, json.dumps(refs), date, now, scope, update['supersedes']))
+        if attach_supersession:
+            db.execute('UPDATE followups SET revision=revision+1,updated_at=? WHERE scope=? AND source_key=?',
+                (now, scope, key))
+            continue
         values = (key, scope, update['origin_ref'], update['title'], update['owner'], update['owner_confidence'],
             update['status'], update['next_check'], json.dumps(refs), json.dumps(update['closure_evidence']),
             json.dumps([evidence[ref]['source_record_ref'] for ref in refs]), date,

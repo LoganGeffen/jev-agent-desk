@@ -58,6 +58,35 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(repair_unit_index(db, 'work')['indexed_events_repaired'], 0)
         self.assertEqual([event['event_id'] for event in self.runtime.pending_events('work')], ['pending'])
 
+    def test_same_evidence_can_attach_only_strictly_older_supersession(self):
+        from team_runtime.followups import apply
+        old = {'ref': 'old', 'origin_ref': 'thread', 'source_at': 10, 'text': 'Monday?', 'source_record_ref': 'source_events:1', 'date_basis': 'original_message_time'}
+        newer = dict(old, ref='new', source_at=20, text='Wednesday instead?')
+        db = self.runtime.connection
+        apply(db, 'work', 'old', [delta(old, key='proposal')], [old], 1)
+        current = delta(newer, key='current', owner='Logan', owner_confidence='explicit', status='open')
+        apply(db, 'work', 'new', [current], [newer], 2)
+        before = dict(db.execute("SELECT * FROM followups WHERE source_key='thread#current'").fetchone())
+        for change in [{'owner': 'Other'}, {'status': 'closed', 'closure_evidence': ['new']}, {'reopen': True}]:
+            apply(db, 'work', 'conflict', [dict(current, supersedes='thread#proposal', **change)], [newer], 3)
+            self.assertIsNone(db.execute("SELECT superseded_by FROM followups WHERE source_key='thread#proposal'").fetchone()[0])
+        for bad in [dict(newer, source_at=9), dict(newer, ref='uncited')]:
+            apply(db, 'work', 'bad', [delta(bad, key='current', owner='Logan', owner_confidence='explicit', status='open', supersedes='thread#proposal')], [bad], 3)
+            self.assertIsNone(db.execute("SELECT superseded_by FROM followups WHERE source_key='thread#proposal'").fetchone()[0])
+        for date, status in [(20, 'unknown'), (None, 'unknown'), (10, 'closed')]:
+            db.execute("UPDATE followups SET source_at=?,status=? WHERE source_key='thread#proposal'", (date, status))
+            apply(db, 'work', 'bad-predecessor', [dict(current, supersedes='thread#proposal')], [newer], 3)
+            self.assertIsNone(db.execute("SELECT superseded_by FROM followups WHERE source_key='thread#proposal'").fetchone()[0])
+        db.execute("UPDATE followups SET source_at=10,status='unknown' WHERE source_key='thread#proposal'")
+        apply(db, 'work', 'attach', [dict(current, supersedes='thread#proposal', title='Do not overwrite description')], [newer], 4)
+        after = dict(db.execute("SELECT * FROM followups WHERE source_key='thread#current'").fetchone())
+        self.assertEqual(after['revision'], before['revision']+1)
+        self.assertEqual({k:v for k,v in before.items() if k not in ('revision','updated_at')},
+                         {k:v for k,v in after.items() if k not in ('revision','updated_at')})
+        self.assertEqual(db.execute("SELECT superseded_by FROM followups WHERE source_key='thread#proposal'").fetchone()[0], 'thread#current')
+        apply(db, 'work', 'repeat', [dict(current, supersedes='thread#proposal')], [newer], 5)
+        self.assertEqual(db.execute("SELECT revision FROM followups WHERE source_key='thread#current'").fetchone()[0], after['revision'])
+
     def test_original_reference_survives_thread_identity_enrichment_and_related_limit(self):
         from team_runtime.followups import apply, related
         original = {'ref': 'original:user', 'origin_ref': 'legacy:item', 'source_at': 10,
