@@ -135,10 +135,10 @@ def followup_registry_context(context):
     return result
 
 
-def scope_context(scope, path):
-    deadline = time.monotonic() + .4
+def scope_context(scope, path, *, timeout=.8):
+    deadline = time.monotonic() + timeout
     try:
-        context = request(path, scope, 'team_context', timeout=.4)
+        context = request(path, scope, 'team_context', timeout=timeout)
         if context['scope'] != scope:
             raise ValueError('scope mismatch')
         status_available = False
@@ -316,6 +316,7 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
                         ((current.get('analysis', {}).get('latest_provider_failure') or {}).get('at') or 0) > (document.get('updated_at') or 0) else
                     'age_unknown' if not document.get('updated_at') else
                     'same_mandate_only; verify evidence dates and coverage')
+                fact_budget = min(850, scope_budget // max(1, min(8, len(document.get('facts', []))))) if not native and scope == 'work' else 320
                 for index, original in enumerate(document.get('facts', [])):
                     fact = {'text': original.get('summary', original['text']), 'record_index': index,
                             'evidence_refs': original['evidence_refs']}
@@ -331,9 +332,9 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
                         total_refs = len(fact['evidence_refs'])
                         fact['evidence_refs'] = fact['evidence_refs'][:1]
                         fact['evidence_refs_omitted'] = total_refs - len(fact['evidence_refs'])
-                        while len(encode(fact)) > (320 if native or scope != 'work' else 850) and len(fact['text_preview']) > 40:
+                        while len(encode(fact)) > fact_budget and len(fact['text_preview']) > 40:
                             fact['text_preview'] = fact['text_preview'][:-20]
-                        if len(encode(fact)) > (320 if native or scope != 'work' else 850):
+                        if len(encode(fact)) > fact_budget:
                             fact['evidence_refs'] = []
                             fact['evidence_refs_omitted'] = total_refs
                     if scope_used + len(encode(fact)) > scope_budget:
@@ -422,6 +423,14 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
                 scope['live_sessions'] = {key: live[key] for key in ('coverage', 'error', 'activity_coverage', 'omitted') if live.get(key) is not None}
         specific = render()
     while len(encode(specific).encode()) > limit:
+        secondary = [(scope, name, rows) for scope in data['scopes'] if scope['scope'] != 'work'
+                     for name, rows in scope.get('records', {}).items() if rows] if not native else []
+        if secondary:
+            scope, name, rows = max(secondary, key=lambda item: len(encode(item[2])))
+            rows.pop()
+            scope.setdefault('omitted', {})[name] = max(0, scope.get('totals', {}).get(name, 0) - len(rows))
+            specific = render()
+            continue
         entries = [entry for entry in data.get('working_memory', []) if entry['facts']]
         if not entries:
             sessions = [scope['live_sessions'] for scope in data['scopes'] if scope.get('live_sessions', {}).get('sessions')]
@@ -444,6 +453,15 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
             other['scope'] == entry['scope'] and other['kind'] == 'brief' for other in entries)]
         entry = max(seeds or ([entry for entry in entries if entry['scope'] != 'work' and len(entry['facts']) > 1] if not native else []) or entries,
                     key=lambda item: len(encode(item['facts'])))
+        if not native and entry['scope'] == 'work' and entry['kind'] == 'brief':
+            previews = [fact for fact in entry['facts'] if len(fact.get('text_preview', fact.get('text', ''))) > 220]
+            if previews:
+                fact = max(previews, key=lambda item: len(item.get('text_preview', item.get('text', ''))))
+                text = fact.pop('text', fact.get('text_preview', ''))
+                fact['text_preview'] = text[:max(220, len(text) - 40)]
+                fact['content_omitted'] = True
+                specific = render()
+                continue
         entry['facts'].pop()
         entry['omitted'] += 1
         specific = render()
