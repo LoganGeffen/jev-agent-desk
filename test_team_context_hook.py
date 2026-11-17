@@ -37,8 +37,8 @@ class ContextHookTests(unittest.TestCase):
                             memory_sockets={s: '/private/'+s+'/monitor.sock' for s in ('work', 'jev', 'personal')})
         for scope in self.profile['memory_sockets']:
             (memory/(scope+'-brief.json')).write_text(json.dumps({'scope': scope, 'updated_at': 100,
-                'mandate_revision': 1, 'facts': [{'text': 'Current '+scope+' obligation '+('detail '*40),
-                    'evidence_refs': ['source:'+scope]}]}))
+                'mandate_revision': 1, 'facts': [{'text': 'Current '+scope+' obligation '+str(index)+' '+('detail '*40),
+                    'evidence_refs': ['source:'+scope+':'+str(index)]} for index in range(5 if scope == 'work' else 1)]}))
         def read(path, scope, tool, **kwargs):
             if tool == 'team_status':
                 return {'scope': scope, 'sources': [], 'role_progress': [{'role':'awareness', 'pending_events':357}]}
@@ -52,13 +52,13 @@ class ContextHookTests(unittest.TestCase):
         with patch('team_runtime.context_hook.request', side_effect=read):
             scopes = snapshot(self.profile['memory_sockets'])
         original = copy.deepcopy(scopes)
-        with patch('team_runtime.context_hook.visual_context', return_value='presentation '*250):
+        with patch('team_runtime.context_hook.visual_context', return_value='presentation '*60):
             output, receipt = build(self.profile, self.payload, {}, fetch=lambda _: scopes)
         text = output['hookSpecificOutput']['additionalContext']
         self.assertLessEqual(receipt['bytes'],12000)
         self.assertIn('tracked_unit_versions_pending', text)
         self.assertIn('357', text)
-        self.assertIn('source:work', text)
+        self.assertIn('source:work:4', text)
         self.assertIn('team_recall', text)
         self.assertEqual(scopes, original)
 
