@@ -158,6 +158,32 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(self.runtime.connection.execute('SELECT count(*) FROM followups').fetchone()[0], 0)
         self.assertEqual(self.runtime.connection.execute('SELECT count(*) FROM followup_unit_reviews').fetchone()[0], 0)
 
+    def test_undated_condition_enrichment_cannot_promote_state_or_owner(self):
+        from team_runtime.followups import apply
+        old = {'ref': 'drive:file:notes', 'origin_ref': 'drive:file:notes', 'source_at': 10,
+               'date_basis': 'document_modified_time_not_request_date', 'text': 'Confirm travel',
+               'source_record_ref': 'source_events:1'}
+        new = dict(old, ref='drive:file:transcript#chunk', origin_ref='drive:file:transcript',
+                   source_at=20, text='Return Wednesday or Thursday depending on training days')
+        initial = delta(old, owner='Logan', owner_confidence='explicit')
+        db = self.runtime.connection
+        apply(db, 'work', 'old', [initial], [old], 1)
+        update = dict(initial, evidence_refs=[new['ref']], state_ref=new['ref'],
+            next_check='Wait for training days before deciding Wednesday or Thursday return')
+        for change in [{'status': 'open'}, {'owner': 'Manny'}, {'reopen': True},
+                       {'status': 'closed', 'closure_evidence': [new['ref']]}]:
+            apply(db, 'work', 'reject', [dict(update, **change)], [new], 2)
+            self.assertEqual(db.execute('SELECT revision FROM followups').fetchone()[0], 1)
+        apply(db, 'work', 'enrich', [update], [new], 3)
+        row = dict(db.execute('SELECT * FROM followups').fetchone())
+        self.assertEqual(row['status'], 'unknown')
+        self.assertIsNone(row['source_at'])
+        self.assertEqual(row['owner'], 'Logan')
+        self.assertEqual(row['next_check'], update['next_check'])
+        self.assertEqual(set(json.loads(row['evidence_refs'])), {old['ref'], new['ref']})
+        apply(db, 'work', 'repeat', [update], [new], 4)
+        self.assertEqual(db.execute('SELECT revision FROM followups').fetchone()[0], row['revision'])
+
     def test_original_reference_survives_thread_identity_enrichment_and_related_limit(self):
         from team_runtime.followups import apply, related
         original = {'ref': 'original:user', 'origin_ref': 'legacy:item', 'source_at': 10,

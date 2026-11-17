@@ -171,6 +171,12 @@ def apply(db, scope, commit_id, updates, units, now):
         if old:
             if old['superseded_by']:
                 outcome = 'ignored_superseded'
+            elif (date is None and old['source_at'] is None and old['status'] == 'unknown'
+                  and not update['supersedes'] and not update['reopen'] and not update['closure_evidence']
+                  and all(update[name] == old[name] for name in ('status', 'owner', 'owner_confidence'))
+                  and set(refs) - set(json.loads(old['evidence_refs']))):
+                enrich = True
+                outcome = 'enriched_context'
             elif (date is not None and date == old['source_at'] and update['supersedes']
                   and update['state_ref'] in json.loads(old['evidence_refs']) and not update['reopen']
                   and all(update[name] == old[name] for name in ('status', 'owner', 'owner_confidence'))):
