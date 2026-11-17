@@ -279,7 +279,7 @@ def mark_reviewed(db, scope, task_id, refs, units, now):
 
 
 def admit(db, scope, source_id, event, now):
-    payload = event.payload
+    payload = json.loads(json.dumps(event.payload, sort_keys=True))
     for unit in evidence_units([{'event_id': event.event_id, 'evidence_ref': event.evidence_ref, 'payload': payload}]):
         db.execute('INSERT OR IGNORE INTO followup_event_units VALUES (?,?,?,?)', (event.event_id, scope, unit['ref'], fingerprint(unit)))
     historical = payload.get('historical_reconciliation', {})
@@ -296,3 +296,22 @@ def admit(db, scope, source_id, event, now):
         value = json.loads(old['payload']) | value
     db.execute('INSERT INTO followup_coverage VALUES (?,?,?,?,?) ON CONFLICT(scope,job_id,source_id) DO UPDATE SET payload=excluded.payload,observed_at=excluded.observed_at',
         (scope, job, source_id, json.dumps(value), now))
+
+
+def repair_unit_index(db, scope):
+    changed = 0
+    events = db.execute('''SELECT DISTINCT u.event_id FROM followup_event_units u WHERE u.scope=?
+        AND NOT EXISTS (SELECT 1 FROM followup_unit_reviews r
+            WHERE r.scope=u.scope AND r.ref=u.ref AND r.fingerprint=u.fingerprint)''', (scope,)).fetchall()
+    for (event_id,) in events:
+        event = db.execute('SELECT rowid AS record_id,* FROM source_events WHERE event_id=?', (event_id,)).fetchone()
+        expected = {unit['ref']: fingerprint(unit) for unit in evidence_units([dict(event)])}
+        actual = dict(db.execute('SELECT ref,fingerprint FROM followup_event_units WHERE event_id=?', (event['event_id'],)).fetchall())
+        if expected == actual:
+            continue
+        db.execute('DELETE FROM followup_event_units WHERE event_id=?', (event['event_id'],))
+        db.executemany('INSERT INTO followup_event_units VALUES (?,?,?,?)',
+            [(event['event_id'], scope, ref, digest) for ref, digest in expected.items()])
+        changed += 1
+    return {'indexed_events_checked': len(events), 'indexed_events_repaired': changed,
+            'review_acknowledgments_changed': 0}

@@ -31,6 +31,33 @@ class FollowupTests(unittest.TestCase):
     def finish(self, task, result):
         return self.runtime.commit_role_result(task['task_id'], task['owner_id'], task['owner_generation'], result, consume_events=True)
 
+    def test_admitted_email_fingerprint_matches_persisted_review(self):
+        payload = {'threads': [{'id': 'thread', 'messages': [{'id': 'reply',
+            'headers': {'from': 'Patrick', 'date': 'Tue, 17 Nov 2026 09:47:05 -0500',
+                        'subject': 'Training', 'to': 'Logan'}, 'text': 'Tomorrow at 10 or 12?'}]}]}
+        self.runtime.accept_batch('work', 'mail', None, '1', [SourceEvent('mail', 'mail', 1, payload, 'original:mail')])
+        task, context = self.scheduled(1)
+        self.assertEqual(self.runtime.context('work')['followup_registry']['coverage']['tracked_unit_versions_pending'], 1)
+        self.finish(task, RoleResult('reviewed', followup_reviewed_refs=[unit['ref'] for unit in context.followup_evidence]))
+        self.assertEqual(self.runtime.context('work')['followup_registry']['coverage']['tracked_unit_versions_pending'], 0)
+
+    def test_index_repair_preserves_real_backlog_and_review_acknowledgments(self):
+        from team_runtime.followups import repair_unit_index
+        self.ingest('reviewed', [{'ref': 'one', 'origin_ref': 'thread:one', 'source_at': 10, 'text': 'First'}])
+        task, context = self.scheduled(1)
+        self.finish(task, RoleResult('reviewed', followup_reviewed_refs=['one']))
+        self.ingest('pending', [{'ref': 'two', 'origin_ref': 'thread:two', 'source_at': 20, 'text': 'Second'}])
+        db = self.runtime.connection
+        reviews = db.execute('SELECT * FROM followup_unit_reviews').fetchall()
+        db.execute("UPDATE followup_event_units SET fingerprint='wrong-order' WHERE ref='one'")
+        self.assertEqual(self.runtime.context('work')['followup_registry']['coverage']['tracked_unit_versions_pending'], 2)
+        result = repair_unit_index(db, 'work')
+        self.assertEqual(result['indexed_events_repaired'], 1)
+        self.assertEqual(self.runtime.context('work')['followup_registry']['coverage']['tracked_unit_versions_pending'], 1)
+        self.assertEqual(db.execute('SELECT * FROM followup_unit_reviews').fetchall(), reviews)
+        self.assertEqual(repair_unit_index(db, 'work')['indexed_events_repaired'], 0)
+        self.assertEqual([event['event_id'] for event in self.runtime.pending_events('work')], ['pending'])
+
     def test_original_reference_survives_thread_identity_enrichment_and_related_limit(self):
         from team_runtime.followups import apply, related
         original = {'ref': 'original:user', 'origin_ref': 'legacy:item', 'source_at': 10,
