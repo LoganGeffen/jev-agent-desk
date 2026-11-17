@@ -320,57 +320,60 @@ class CodexProvider:
                 if compact_classifications:
                     diagnostic['schema']['properties']['followup_classifications'] = followup_classification.compact_schema(context.followups, context.followup_evidence)
             schema.write_text(json.dumps(diagnostic['schema']))
-            command = [shutil.which('codex') or 'codex', 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check',
-                       '--sandbox', 'read-only', '--output-schema', str(schema), '--output-last-message', str(output)]
-            if self.model:
-                command += ['--model', self.model]
-            settings = {'features.apps': False, 'features.plugins': False, 'features.hooks': False,
-                        'features.shell_tool': False, 'features.unified_exec': False,
-                        'features.multi_agent': False, 'features.multi_agent_v2': False,
-                        'features.skill_search': False, 'features.skip_host_skill_discovery': True,
-                        'features.shell_snapshot': False, 'web_search': 'disabled',
-                        'project_doc_max_bytes': 0, 'notify': [], 'model_reasoning_effort': 'low'}
-            wsl = 'microsoft' in platform.release().lower()
-            if wsl:
-                settings['features.use_legacy_landlock'] = True
-            for key, value in settings.items():
-                command += ['-c', key + '=' + json.dumps(value)]
-            command += ['-']
-            environment = {key: value for key, value in os.environ.items()
-                           if key not in {'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'TYPESAFE_API_KEY', 'ELEVENLABS_API_KEY'}}
-            if wsl:
-                # The system-bwrap startup probe blocks in rtnl_lock on this WSL host.
-                # Tool-free inference retains read-only policy and no command search path.
-                search_path = Path(temporary) / 'executables'
-                search_path.mkdir()
-                environment['PATH'] = str(search_path)
-            with tempfile.TemporaryFile() as errors:
-                process = subprocess.Popen(command, cwd=temporary, env=environment, stdin=subprocess.PIPE,
-                                           stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True)
-                try:
-                    process.communicate(prompt.encode(), timeout=self.timeout)
-                except BaseException:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-                    self._capture_output(output, diagnostic)
-                    raise
-                finally:
-                    errors.seek(0)
-                    heading = errors.read(16384).decode('utf-8', errors='replace')
-                    match = re.search(r'(?m)^model:\s*([A-Za-z0-9_.:-]+)', heading)
-                    if match:
-                        diagnostic['resolved_model'] = match[1]
-                self._capture_output(output, diagnostic)
-                if process.returncode:
-                    from .connected_content import redact
-                    errors.seek(max(0, errors.seek(0, os.SEEK_END) - 8192))
-                    detail = ' '.join(line for line in errors.read().decode('utf-8', errors='replace').splitlines()
-                                      if line.startswith('ERROR:'))
-                    raise RuntimeError(f'native role failed with exit {process.returncode}: ' + redact(detail)[:1500])
+            self._invoke(prompt, diagnostic['schema'], schema, output, temporary, diagnostic)
             if not output.exists() or output.stat().st_size > 128 * 1024:
                 raise ValueError('native result missing or exceeds bound')
             result = decode_result(json.loads(output.read_text()), references, context.followup_evidence, context.followups, compact_classifications=compact_classifications)
             return result
+
+    def _invoke(self, prompt, schema_value, schema, output, temporary, diagnostic):
+        command = [shutil.which('codex') or 'codex', 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check',
+                   '--sandbox', 'read-only', '--output-schema', str(schema), '--output-last-message', str(output)]
+        if self.model:
+            command += ['--model', self.model]
+        settings = {'features.apps': False, 'features.plugins': False, 'features.hooks': False,
+                    'features.shell_tool': False, 'features.unified_exec': False,
+                    'features.multi_agent': False, 'features.multi_agent_v2': False,
+                    'features.skill_search': False, 'features.skip_host_skill_discovery': True,
+                    'features.shell_snapshot': False, 'web_search': 'disabled',
+                    'project_doc_max_bytes': 0, 'notify': [], 'model_reasoning_effort': 'low'}
+        wsl = 'microsoft' in platform.release().lower()
+        if wsl:
+            settings['features.use_legacy_landlock'] = True
+        for key, value in settings.items():
+            command += ['-c', key + '=' + json.dumps(value)]
+        command += ['-']
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in {'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'TYPESAFE_API_KEY', 'ELEVENLABS_API_KEY'}}
+        if wsl:
+            # The system-bwrap startup probe blocks in rtnl_lock on this WSL host.
+            # Tool-free inference retains read-only policy and no command search path.
+            search_path = Path(temporary) / 'executables'
+            search_path.mkdir()
+            environment['PATH'] = str(search_path)
+        with tempfile.TemporaryFile() as errors:
+            process = subprocess.Popen(command, cwd=temporary, env=environment, stdin=subprocess.PIPE,
+                                       stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True)
+            try:
+                process.communicate(prompt.encode(), timeout=self.timeout)
+            except BaseException:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                self._capture_output(output, diagnostic)
+                raise
+            finally:
+                errors.seek(0)
+                heading = errors.read(16384).decode('utf-8', errors='replace')
+                match = re.search(r'(?m)^model:\s*([A-Za-z0-9_.:-]+)', heading)
+                if match:
+                    diagnostic['resolved_model'] = match[1]
+            self._capture_output(output, diagnostic)
+            if process.returncode:
+                from .connected_content import redact
+                errors.seek(max(0, errors.seek(0, os.SEEK_END) - 8192))
+                detail = ' '.join(line for line in errors.read().decode('utf-8', errors='replace').splitlines()
+                                  if line.startswith('ERROR:'))
+                raise RuntimeError(f'native role failed with exit {process.returncode}: ' + redact(detail)[:1500])
 
     def publish(self, task, result, outcome):
         if not result.findings or not self.working_memory or task['role'] != 'awareness' or outcome['status'] not in {'complete', 'partial'}:
@@ -380,3 +383,64 @@ class CodexProvider:
             {'scope': task['scope'], 'updated_at': time.time(), 'mandate_revision': task['mandate_revision'],
              'commit_id': outcome['commit_id'], 'authority': 'fallible analyst synthesis; verify before action',
              'facts': [asdict(f) for f in result.findings], 'gaps': [asdict(h) for h in result.holes]})
+
+
+class ClaudeProvider(CodexProvider):
+    """Same prompt, schema and decoder as CodexProvider; inference runs through the Claude subscription CLI."""
+
+    def __init__(self, timeout=120, model='sonnet', working_memory=None, effort='low'):
+        super().__init__(timeout=timeout, model=model, working_memory=working_memory)
+        self.effort = effort
+
+    def _invoke(self, prompt, schema_value, schema, output, temporary, diagnostic):
+        encoded_schema = json.dumps(schema_value)
+        if len(encoded_schema.encode()) > 120 * 1024:
+            raise ValueError('role schema exceeds command argument bound')
+        # --bare would force API-key billing; isolation instead comes from empty setting sources,
+        # disabled hooks, no tools, no MCP servers and no session persistence.
+        command = [shutil.which('claude') or 'claude', '-p', '--output-format', 'json', '--json-schema', encoded_schema,
+                   '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+                   '--setting-sources', '', '--settings', '{"disableAllHooks":true}',
+                   '--disable-slash-commands', '--no-session-persistence', '--effort', self.effort,
+                   '--system-prompt', 'You are a read-only background analyst. Respond only through the structured output.']
+        if self.model:
+            command += ['--model', self.model]
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in {'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'TYPESAFE_API_KEY', 'ELEVENLABS_API_KEY'}
+                       and not key.startswith('CLAUDE_CODE_') and key != 'CLAUDECODE'}
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as errors:
+            process = subprocess.Popen(command, cwd=temporary, env=environment, stdin=subprocess.PIPE,
+                                       stdout=stdout, stderr=errors, start_new_session=True)
+            try:
+                process.communicate(prompt.encode(), timeout=self.timeout)
+            except BaseException:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                raise
+            stdout.seek(0)
+            raw = stdout.read(4 * 1024 * 1024)
+        from .connected_content import redact
+        try:
+            envelope = json.loads(raw)
+        except ValueError:
+            raise RuntimeError(f'native role failed with exit {process.returncode}: unreadable Claude envelope') from None
+        usage = envelope.get('modelUsage') if isinstance(envelope, dict) else None
+        if isinstance(usage, dict) and usage:
+            diagnostic['resolved_model'] = ','.join(sorted(usage))
+        if not isinstance(envelope, dict) or envelope.get('is_error') or envelope.get('subtype') != 'success' or process.returncode:
+            detail = envelope.get('result') if isinstance(envelope, dict) else ''
+            raise RuntimeError(f'native role failed with exit {process.returncode}: '
+                               + redact(str(envelope.get('subtype')) + ' ' + str(detail))[:1500])
+        structured = envelope.get('structured_output')
+        if structured is None:
+            raise ValueError('native result missing structured output')
+        output.write_text(json.dumps(structured, ensure_ascii=False))
+        self._capture_output(output, diagnostic)
+
+
+def provider_from_config(analyst, timeout, working_memory=None):
+    analyst = analyst or {}
+    if analyst.get('engine', 'codex') == 'claude':
+        return ClaudeProvider(timeout=timeout, model=analyst.get('model', 'sonnet'), working_memory=working_memory,
+                              effort=analyst.get('effort', 'low'))
+    return CodexProvider(timeout=timeout, model=analyst.get('model'), working_memory=working_memory)

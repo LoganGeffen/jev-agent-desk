@@ -26,7 +26,7 @@ def load_service_config(path: Path) -> dict[str, Any]:
     required = {
         'db', 'socket', 'scope', 'poll_seconds', 'role_seconds', 'provider_timeout', 'sources'
     }
-    allowed = required | {'working_memory', 'supervision', 'assistant'}
+    allowed = required | {'working_memory', 'supervision', 'assistant', 'analyst'}
     if set(config) - allowed or required - set(config):
         raise ValueError(f'service config fields must include {sorted(required)}')
     if not isinstance(config['scope'], str) or not config['scope'].strip():
@@ -50,6 +50,11 @@ def load_service_config(path: Path) -> dict[str, Any]:
         config[field] = str(resolved.resolve())
     if config['db'] == config['socket']:
         raise ValueError('db and socket paths must differ')
+    analyst = config.get('analyst')
+    if analyst is not None and (not isinstance(analyst, dict) or set(analyst) - {'engine', 'model', 'effort'}
+                                or analyst.get('engine', 'codex') not in {'codex', 'claude'}
+                                or any(not isinstance(analyst[key], str) or not analyst[key] for key in analyst)):
+        raise ValueError('invalid analyst configuration')
     assistant = config.get('assistant')
     if assistant is not None:
         if not isinstance(assistant, dict) or set(assistant) - {'socket', 'principal_id', 'model', 'worker_profiles', 'delegation', 'delegation_profiles', 'native', 'native_support_config'}:
@@ -164,8 +169,8 @@ def run_service(
         from .sources import sources_from_config
         source_factory = sources_from_config
     if provider_factory is None:
-        from .native_provider import CodexProvider
-        provider_factory = lambda timeout: CodexProvider(timeout=timeout, working_memory=config.get('working_memory'))
+        from .native_provider import provider_from_config
+        provider_factory = lambda timeout: provider_from_config(config.get('analyst'), timeout, config.get('working_memory'))
     runtime = TeamRuntime(config['db'])
     try:
         supervisor = None
