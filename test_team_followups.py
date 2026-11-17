@@ -87,6 +87,77 @@ class FollowupTests(unittest.TestCase):
         apply(db, 'work', 'repeat', [dict(current, supersedes='thread#proposal')], [newer], 5)
         self.assertEqual(db.execute("SELECT revision FROM followups WHERE source_key='thread#current'").fetchone()[0], after['revision'])
 
+    def test_unrelated_chat_does_not_discard_external_reply_reconciliation(self):
+        from team_runtime import UserPrincipal, Finding, DecisionProposal
+        unit = {'ref': 'gmail:message:reply', 'origin_ref': 'gmail:thread:meeting', 'source_at': 20,
+                'text': 'Can we meet Wednesday at 10?'}
+        self.ingest('reply', [unit])
+        task, context = self.scheduled(1)
+        self.runtime.record_user_intent(UserPrincipal('logan', True, frozenset({'work'})), 'work',
+            'Switch the UI to dark mode', 'native:unrelated')
+        outcome = self.finish(task, RoleResult('old working brief', findings=[Finding('old narrative')],
+            proposals=[DecisionProposal('plan', 'old plan', unit['ref'])],
+            followups=[delta(context.followup_evidence[0], status='open')], followup_reviewed_refs=[unit['ref']]))
+        self.assertEqual(outcome['status'], 'stale_mandate')
+        self.assertTrue(outcome['source_evidence_reconciled'])
+        self.assertEqual(outcome['consumed_events'], 1)
+        self.assertEqual(self.runtime.connection.execute('SELECT status FROM followups').fetchone()[0], 'open')
+        self.assertEqual(self.runtime.connection.execute('SELECT status FROM decision_proposals').fetchone()[0], 'stale')
+        self.assertEqual(self.runtime.findings('work')[0]['work_status'], 'stale_mandate')
+        self.assertEqual(len(self.runtime.findings('work', include_stale=True)), 1)
+        from team_runtime.native_provider import CodexProvider
+        memory = Path(self.temp.name)/'working-memory'
+        memory.mkdir()
+        (memory/'work-brief.json').write_text('existing current brief')
+        CodexProvider(working_memory=memory).publish(task, RoleResult('stale', findings=[Finding('stale')]), outcome)
+        self.assertEqual((memory/'work-brief.json').read_text(), 'existing current brief')
+
+    def test_stale_source_reconciliation_cannot_override_newer_cancellation_or_owner(self):
+        from team_runtime import UserPrincipal
+        from team_runtime.followups import apply
+        unit = {'ref': 'gmail:message:reply', 'origin_ref': 'gmail:thread:meeting', 'source_at': 20,
+                'text': 'Can we meet Wednesday at 10?'}
+        self.ingest('reply', [unit])
+        task, context = self.scheduled(1)
+        supplied = context.followup_evidence[0]
+        correction = dict(supplied, ref='native-user:correction', source_at=30, text='Cancel this; Manny owns it now')
+        self.runtime.record_user_intent(UserPrincipal('logan', True, frozenset({'work'})), 'work', correction['text'], correction['ref'])
+        apply(self.runtime.connection, 'work', 'prior', [delta(supplied, status='open')], [supplied], 1)
+        apply(self.runtime.connection, 'work', 'correction', [delta(correction, status='closed', owner='Manny',
+            owner_confidence='explicit', closure_evidence=[correction['ref']])], [correction], 2)
+        self.runtime.connection.commit()
+        self.finish(task, RoleResult('old result', followups=[delta(supplied, status='open', owner='Logan')],
+            followup_reviewed_refs=[unit['ref']]))
+        row = self.runtime.connection.execute('SELECT status,owner,source_at FROM followups').fetchone()
+        self.assertEqual(tuple(row), ('closed', 'Manny', 30))
+
+    def test_stale_owner_cannot_acknowledge_or_change_external_evidence(self):
+        unit = {'ref': 'gmail:message:reply', 'origin_ref': 'gmail:thread:meeting', 'source_at': 20, 'text': 'Wednesday?'}
+        self.ingest('reply', [unit])
+        task, context = self.scheduled(1)
+        self.runtime.connection.execute('UPDATE tasks SET owner_generation=owner_generation+1 WHERE task_id=?', (task['task_id'],))
+        self.runtime.connection.commit()
+        outcome = self.finish(task, RoleResult('old owner', followups=[delta(context.followup_evidence[0])], followup_reviewed_refs=[unit['ref']]))
+        self.assertEqual(outcome['status'], 'stale_owner')
+        self.assertFalse(outcome['source_evidence_reconciled'])
+        self.assertEqual(outcome['consumed_events'], 0)
+        self.assertEqual(self.runtime.connection.execute('SELECT count(*) FROM followups').fetchone()[0], 0)
+        self.assertEqual(self.runtime.connection.execute('SELECT count(*) FROM followup_unit_reviews').fetchone()[0], 0)
+
+    def test_stale_mandate_holds_session_dependent_deltas_and_excerpt_reviews(self):
+        from team_runtime import UserPrincipal
+        units = [{'ref': 'gmail:message:reply', 'origin_ref': 'gmail:thread:meeting', 'source_at': 20, 'text': 'Wednesday?'},
+                 {'ref': 'native-user:instruction', 'origin_ref': 'native-thread:root', 'source_at': 21, 'text': 'Book the meeting'}]
+        self.ingest('mixed', units)
+        task, context = self.scheduled(1)
+        self.runtime.record_user_intent(UserPrincipal('logan', True, frozenset({'work'})), 'work', 'Wait', 'native:new')
+        update = delta(context.followup_evidence[0], evidence_refs=[unit['ref'] for unit in units])
+        outcome = self.finish(task, RoleResult('old', followups=[update], followup_reviewed_refs=[unit['ref'] for unit in units]))
+        self.assertFalse(outcome['source_evidence_reconciled'])
+        self.assertEqual(outcome['consumed_events'], 0)
+        self.assertEqual(self.runtime.connection.execute('SELECT count(*) FROM followups').fetchone()[0], 0)
+        self.assertEqual(self.runtime.connection.execute('SELECT count(*) FROM followup_unit_reviews').fetchone()[0], 0)
+
     def test_original_reference_survives_thread_identity_enrichment_and_related_limit(self):
         from team_runtime.followups import apply, related
         original = {'ref': 'original:user', 'origin_ref': 'legacy:item', 'source_at': 10,

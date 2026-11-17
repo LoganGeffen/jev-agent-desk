@@ -330,3 +330,28 @@ def repair_unit_index(db, scope):
         changed += 1
     return {'indexed_events_checked': len(events), 'indexed_events_repaired': changed,
             'review_acknowledgments_changed': 0}
+
+
+def source_only_reconciliation(db, scope, updates, reviewed_refs, units):
+    def external_ref(ref):
+        return isinstance(ref, str) and (ref.startswith(('gmail:message:', 'drive:file:'))
+            or re.fullmatch(r'slack:[CDG][A-Z0-9]+:\d+\.\d+', ref))
+
+    def external_origin(origin):
+        return origin.startswith(('gmail:thread:', 'drive:file:')) or external_ref(origin)
+
+    supplied = {unit['ref'] for unit in units
+        if external_ref(unit['ref']) and unit.get('source_role') == 'external_evidence'}
+    accepted, held = [], set()
+    for update in updates:
+        key = update['origin_ref']+'#'+update['key']
+        concerns = [row for target in (key, update['supersedes']) if target
+            for row in db.execute('SELECT origin_ref,evidence_refs FROM followups WHERE scope=? AND source_key=?', (scope, target))]
+        eligible = (external_origin(update['origin_ref']) and set(update['evidence_refs']) <= supplied
+            and all(external_origin(candidate['origin_ref'])
+                and all(external_ref(ref) for ref in json.loads(candidate['evidence_refs'])) for candidate in concerns))
+        if eligible:
+            accepted.append(update)
+        else:
+            held.update(update['evidence_refs'])
+    return accepted, [ref for ref in reviewed_refs if ref in supplied and ref not in held]

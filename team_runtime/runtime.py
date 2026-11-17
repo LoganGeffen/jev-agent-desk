@@ -978,6 +978,8 @@ class TeamRuntime:
                  task['mandate_revision'], status, result.summary, now),
             )
             current = int(status in {'complete', 'partial'})
+            source_reconciliation = owner_current and status == 'stale_mandate' and task['role'] == 'awareness'
+            source_updates = source_reviews = []
             for finding in result.findings:
                 connection.execute(
                     'INSERT INTO findings VALUES (?,?,?,?,?,?,?,?)',
@@ -990,14 +992,20 @@ class TeamRuntime:
                     (_id('hole'), commit_id, task_id, task['scope'], hole.description,
                      _json(list(hole.evidence_refs)), current, now),
                 )
-            if current and task['role'] == 'awareness':
+            if (current or source_reconciliation) and task['role'] == 'awareness':
                 from .followups import apply, mark_reviewed
                 review_context = self.role_context(task_id)
                 supplied = review_context.followup_evidence
                 from .followup_classification import apply as apply_reviews
-                apply_reviews(connection, task['scope'], commit_id, result.followup_classifications, review_context.followups, supplied, now)
-                apply(connection, task['scope'], commit_id, result.followups, supplied, now)
-                mark_reviewed(connection, task['scope'], task_id, result.followup_reviewed_refs, supplied, now)
+                source_updates, source_reviews = result.followups, result.followup_reviewed_refs
+                if source_reconciliation:
+                    from .followups import source_only_reconciliation
+                    source_updates, source_reviews = source_only_reconciliation(
+                        connection, task['scope'], source_updates, source_reviews, supplied)
+                else:
+                    apply_reviews(connection, task['scope'], commit_id, result.followup_classifications, review_context.followups, supplied, now)
+                apply(connection, task['scope'], commit_id, source_updates, supplied, now)
+                mark_reviewed(connection, task['scope'], task_id, source_reviews, supplied, now)
             for proposal in result.proposals:
                 connection.execute(
                     'INSERT INTO decision_proposals VALUES (?,?,?,?,?,?,?,?,?,?)',
@@ -1011,7 +1019,7 @@ class TeamRuntime:
                     (status, now, task_id),
                 )
             consumed_events = 0
-            if consume_events and status in {'complete', 'partial'}:
+            if consume_events and (status in {'complete', 'partial'} or source_reconciliation):
                 run = connection.execute(
                     'SELECT responsibility_id FROM responsibility_runs WHERE task_id=?', (task_id,)
                 ).fetchone()
@@ -1024,7 +1032,13 @@ class TeamRuntime:
                         if task['role'] == 'awareness':
                             from .followups import evidence_units, unreviewed
                             original = connection.execute('SELECT rowid AS record_id,* FROM source_events WHERE event_id=?', (event['event_id'],)).fetchone()
-                            if unreviewed(connection, task['scope'], evidence_units([dict(original)])):
+                            original_units = evidence_units([dict(original)])
+                            if source_reconciliation:
+                                _, external_refs = source_only_reconciliation(connection, task['scope'], [],
+                                    [unit['ref'] for unit in original_units], original_units)
+                                if not original_units or len(external_refs) != len(original_units):
+                                    continue
+                            if unreviewed(connection, task['scope'], original_units):
                                 continue
                         cursor = connection.execute(
                             '''INSERT OR IGNORE INTO role_event_consumption
@@ -1064,6 +1078,7 @@ class TeamRuntime:
             'version': version,
             'status': status,
             'consumed_events': consumed_events,
+            'source_evidence_reconciled': bool(source_reconciliation and (source_updates or source_reviews)),
         }
 
     def fail_task(
