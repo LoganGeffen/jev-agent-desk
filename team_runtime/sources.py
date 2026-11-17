@@ -141,10 +141,30 @@ class ContextFileSource:
         return snapshot_batch(self.source_id, self.scope, cursor, payload, str(self.path))
 
 
+def direct_connectors_for(config):
+    from .direct_connectors import DirectConnectors
+    accounts, teams = {}, {}
+    for item in config['sources']:
+        if not isinstance(item.get('link_id'), str):
+            continue
+        email = item.get('account_email') if item['kind'] in ('gmail', 'drive') else (
+            item.get('primary_calendar_id') if item['kind'] == 'calendar' else None)
+        if email:
+            accounts[item['link_id']] = email
+        if item['kind'] in ('slack', 'slack_dms', 'slack_search') and item.get('slack_team_id'):
+            if teams.setdefault(item['link_id'], item['slack_team_id']) != item['slack_team_id']:
+                raise ValueError('conflicting slack_team_id for one link')
+    return DirectConnectors(accounts=accounts, slack_team_ids=teams)
+
+
 def sources_from_config(config):
     scope = config['scope']
     sources = []
     native_client = None
+    transport = config.get('connector_transport', 'native')
+    if transport not in ('native', 'direct'):
+        raise ValueError('connector_transport must be native or direct')
+    connected_client = None
     for item in config['sources']:
         if not isinstance(item.get('id'), str) or not item['id']:
             raise ValueError('source requires an id')
@@ -164,14 +184,20 @@ def sources_from_config(config):
             sources.append(LocalNativeUserSource(item['id'], scope, item))
         elif item['kind'] in {'gmail', 'drive', 'slack', 'slack_dms', 'slack_search', 'native_user', 'calendar'}:
             from .connected_sources import ConnectedSource, NativeApps, NativeUserSource
-            if native_client is None:
-                native_client = NativeApps()
+            if item['kind'] == 'native_user' or transport == 'native':
+                if native_client is None:
+                    native_client = NativeApps()
+                client = native_client
+            else:
+                if connected_client is None:
+                    connected_client = direct_connectors_for(config)
+                client = connected_client
             if item['kind'] == 'calendar':
                 from .calendar_source import CalendarSource
                 source_type = CalendarSource
             else:
                 source_type = NativeUserSource if item['kind'] == 'native_user' else ConnectedSource
-            sources.append(source_type(item['id'], scope, item, native_client))
+            sources.append(source_type(item['id'], scope, item, client))
         elif item['kind'] == 'git':
             sources.append(GitSource(item['id'], scope, item['path']))
         elif item['kind'] == 'continuity':

@@ -161,6 +161,12 @@ execution environments. Its fixed read allowlist uses existing connector auth an
 checks Gmail/Drive account metadata and Slack link identity. The account's token
 never enters application configuration or source records. The work monitor keeps
 its state separate from the project monitor and scopes all reads accordingly.
+With `connector_transport: direct`, `DirectConnectors` answers the same allowlist
+from first-party APIs with standard-library HTTP. It verifies the Google account
+(Gmail profile, Drive user, primary calendar) or Slack team/user before reads,
+keeps access tokens in memory, renders Slack history in the connector's text layout,
+and maps provider failures to the same coverage error codes. Drive search pages
+across all drives, so it can return files the connector's first page omitted.
 The personal monitor has a third database and scope. Activation-filtered Gmail and
 Drive snapshots avoid a bulk history import. A workspace-wide Slack DM search
 includes future DM/group-DM conversations without maintaining a channel inventory.
