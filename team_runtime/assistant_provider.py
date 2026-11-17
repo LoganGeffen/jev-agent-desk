@@ -87,6 +87,18 @@ class NativeConversationProvider:
     def _execute(self, prompt, schema_value):
         if len(prompt.encode()) > 256 * 1024:
             raise ValueError('Conversation context exceeds native request bound')
+        if self.executable == 'claude':
+            from .native_provider import claude_structured
+            try:
+                result, observed = claude_structured(prompt, schema_value, model=self.model or 'sonnet', effort=self.effort,
+                                                     timeout=self.timeout, system='You are the backing reasoner for Logan\'s assistant. Respond only through the structured output.')
+            except subprocess.TimeoutExpired:
+                raise TimeoutError('Backing reasoning timed out; no change accepted') from None
+            except (RuntimeError, ValueError):
+                self._local.last_run = {'requested_model': self.model, 'observed_model': None, 'effort': self.effort, 'exit_code': 1}
+                raise RuntimeError('Native backing reasoning failed; no change accepted') from None
+            self._local.last_run = {'requested_model': self.model, 'observed_model': observed, 'effort': self.effort, 'exit_code': 0}
+            return result
         with tempfile.TemporaryDirectory(prefix='assistant-reasoning-') as directory:
             root = Path(directory)
             schema, output = root / 'schema.json', root / 'reply.json'

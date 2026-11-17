@@ -188,7 +188,8 @@ class AssistantHost:
             for row in db.execute('SELECT * FROM assistant_host_launches WHERE scope=? AND binding IS NOT NULL', (self.scope,)):
                 self.workers[row['profile']] = json.loads(row['binding'])
         self.awareness = AwarenessService(runtime, scope=self.scope)
-        provider = provider or NativeConversationProvider(model=config.get('model'), awareness=self.awareness)
+        provider = provider or NativeConversationProvider(model=config.get('model'), awareness=self.awareness,
+                                                                executable=config.get('engine', 'codex'))
         self.service = AssistantService(runtime, provider, gateway=gateway)
         self.control = AssistantControl(self.service, principal, config['socket'], self.scope,
                                         workers=self.workers, awareness=self.awareness, host=self)

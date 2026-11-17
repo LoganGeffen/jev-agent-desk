@@ -393,49 +393,71 @@ class ClaudeProvider(CodexProvider):
         self.effort = effort
 
     def _invoke(self, prompt, schema_value, schema, output, temporary, diagnostic):
-        encoded_schema = json.dumps(schema_value)
-        if len(encoded_schema.encode()) > 120 * 1024:
-            raise ValueError('role schema exceeds command argument bound')
-        # --bare would force API-key billing; isolation instead comes from empty setting sources,
-        # disabled hooks, no tools, no MCP servers and no session persistence.
-        command = [shutil.which('claude') or 'claude', '-p', '--output-format', 'json', '--json-schema', encoded_schema,
-                   '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-                   '--setting-sources', '', '--settings', '{"disableAllHooks":true}',
-                   '--disable-slash-commands', '--no-session-persistence', '--effort', self.effort,
-                   '--system-prompt', 'You are a read-only background analyst. Respond only through the structured output.']
-        if self.model:
-            command += ['--model', self.model]
-        environment = {key: value for key, value in os.environ.items()
-                       if key not in {'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'TYPESAFE_API_KEY', 'ELEVENLABS_API_KEY'}
-                       and not key.startswith('CLAUDE_CODE_') and key != 'CLAUDECODE'}
-        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as errors:
-            process = subprocess.Popen(command, cwd=temporary, env=environment, stdin=subprocess.PIPE,
-                                       stdout=stdout, stderr=errors, start_new_session=True)
-            try:
-                process.communicate(prompt.encode(), timeout=self.timeout)
-            except BaseException:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-                raise
-            stdout.seek(0)
-            raw = stdout.read(4 * 1024 * 1024)
-        from .connected_content import redact
-        try:
-            envelope = json.loads(raw)
-        except ValueError:
-            raise RuntimeError(f'native role failed with exit {process.returncode}: unreadable Claude envelope') from None
-        usage = envelope.get('modelUsage') if isinstance(envelope, dict) else None
-        if isinstance(usage, dict) and usage:
-            diagnostic['resolved_model'] = ','.join(sorted(usage))
-        if not isinstance(envelope, dict) or envelope.get('is_error') or envelope.get('subtype') != 'success' or process.returncode:
-            detail = envelope.get('result') if isinstance(envelope, dict) else ''
-            raise RuntimeError(f'native role failed with exit {process.returncode}: '
-                               + redact(str(envelope.get('subtype')) + ' ' + str(detail))[:1500])
-        structured = envelope.get('structured_output')
-        if structured is None:
-            raise ValueError('native result missing structured output')
+        structured, resolved = claude_structured(prompt, schema_value, model=self.model, effort=self.effort,
+                                                 timeout=self.timeout, cwd=temporary)
+        if resolved:
+            diagnostic['resolved_model'] = resolved
         output.write_text(json.dumps(structured, ensure_ascii=False))
         self._capture_output(output, diagnostic)
+
+
+def _unique_enums(value):
+    # Claude rejects schemas with repeated enum members; Codex accepted them.
+    if isinstance(value, dict):
+        return {key: [json.loads(v) for v in dict.fromkeys(json.dumps(member, sort_keys=True) for member in item)]
+                if key == 'enum' and isinstance(item, list) else _unique_enums(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_unique_enums(item) for item in value]
+    return value
+
+
+def claude_structured(prompt, schema_value, *, model=None, effort='low', timeout=120, cwd=None,
+                      system='You are a read-only background analyst. Respond only through the structured output.'):
+    """Run one tool-free `claude -p` turn on subscription auth and return (structured_output, resolved_models)."""
+    encoded_schema = json.dumps(_unique_enums(schema_value))
+    if len(encoded_schema.encode()) > 120 * 1024:
+        raise ValueError('role schema exceeds command argument bound')
+    # --bare would force API-key billing; isolation instead comes from empty setting sources,
+    # disabled hooks, no tools, no MCP servers and no session persistence.
+    command = [shutil.which('claude') or 'claude', '-p', '--output-format', 'json', '--json-schema', encoded_schema,
+               '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+               '--setting-sources', '', '--settings', '{"disableAllHooks":true}',
+               '--disable-slash-commands', '--no-session-persistence', '--effort', effort, '--system-prompt', system]
+    if model:
+        command += ['--model', model]
+    environment = {key: value for key, value in os.environ.items()
+                   if key not in {'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'TYPESAFE_API_KEY', 'ELEVENLABS_API_KEY'}
+                   and not key.startswith('CLAUDE_CODE_') and key != 'CLAUDECODE'}
+    with tempfile.TemporaryDirectory(prefix='claude-structured-') as scratch, \
+            tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(command, cwd=cwd or scratch, env=environment, stdin=subprocess.PIPE,
+                                   stdout=stdout, stderr=errors, start_new_session=True)
+        try:
+            process.communicate(prompt.encode(), timeout=timeout)
+        except BaseException:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise
+        stdout.seek(0)
+        raw = stdout.read(4 * 1024 * 1024)
+        errors.seek(max(0, errors.seek(0, os.SEEK_END) - 4096))
+        detail = errors.read().decode('utf-8', errors='replace')
+    from .connected_content import redact
+    try:
+        envelope = json.loads(raw)
+    except ValueError:
+        raise RuntimeError(f'native role failed with exit {process.returncode}: unreadable Claude envelope '
+                           + redact((detail or raw[:1000].decode('utf-8', errors='replace')).strip())[:1500]) from None
+    usage = envelope.get('modelUsage') if isinstance(envelope, dict) else None
+    resolved = ','.join(sorted(usage)) if isinstance(usage, dict) and usage else None
+    if not isinstance(envelope, dict) or envelope.get('is_error') or envelope.get('subtype') != 'success' or process.returncode:
+        detail = envelope.get('result') if isinstance(envelope, dict) else ''
+        raise RuntimeError(f'native role failed with exit {process.returncode}: '
+                           + redact(str(envelope.get('subtype')) + ' ' + str(detail))[:1500])
+    structured = envelope.get('structured_output')
+    if structured is None:
+        raise ValueError('native result missing structured output')
+    return structured, resolved
 
 
 def provider_from_config(analyst, timeout, working_memory=None):

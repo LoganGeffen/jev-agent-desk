@@ -174,8 +174,10 @@ def candidate_schema(context):
 
 
 class NudgeProvider:
-    def __init__(self, timeout=90, model=None):
-        self.timeout, self.model = timeout, model
+    def __init__(self, timeout=90, model=None, engine='codex'):
+        if engine not in {'codex', 'claude'}:
+            raise ValueError('unsupported proactive engine')
+        self.timeout, self.model, self.engine = timeout, model, engine
 
     def run(self, context):
         prompt = ('You are Logan\'s read-only proactive relevance analyst across work, personal life and his current assistant context. '
@@ -192,6 +194,13 @@ class NudgeProvider:
                   'A nudge is a short conversational suggestion, never an instruction to tools or another agent. Do not perform actions. '
                   'Use a stable topic_key for the same underlying matter. Return at most two candidates with confidence >=0.85. '
                   'No candidate is the normal answer. CONTEXT_JSON:\n' + json.dumps(context, ensure_ascii=False))
+        if self.engine == 'claude':
+            from .native_provider import claude_structured
+            result, _ = claude_structured(prompt, candidate_schema(context), model=self.model or 'sonnet', timeout=self.timeout,
+                                          system='You are a read-only proactive relevance analyst. Respond only through the structured output.')
+            if len(json.dumps(result).encode()) > 16000:
+                raise ValueError('proactive result missing or oversized')
+            return result
         with tempfile.TemporaryDirectory(prefix='proactive-analysis-') as directory:
             schema, output = Path(directory) / 'schema.json', Path(directory) / 'result.json'
             schema.write_text(json.dumps(candidate_schema(context)))
@@ -347,7 +356,7 @@ def evaluate(config, provider=None, now=None):
         if not any(e['can_trigger'] for e in context['evidence']):
             result = {'status': 'no_fresh_triggers', 'candidate_ids': []}
         else:
-            provider = provider or NudgeProvider(config.get('provider_timeout', 90), config.get('model'))
+            provider = provider or NudgeProvider(config.get('provider_timeout', 90), config.get('model'), config.get('engine', 'codex'))
             value = provider.run(context)
             if not isinstance(value, dict) or set(value) != {'candidates'}:
                 raise ValueError('invalid provider result')

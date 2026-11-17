@@ -57,8 +57,10 @@ def load_service_config(path: Path) -> dict[str, Any]:
         raise ValueError('invalid analyst configuration')
     assistant = config.get('assistant')
     if assistant is not None:
-        if not isinstance(assistant, dict) or set(assistant) - {'socket', 'principal_id', 'model', 'worker_profiles', 'delegation', 'delegation_profiles', 'native', 'native_support_config'}:
+        if not isinstance(assistant, dict) or set(assistant) - {'socket', 'principal_id', 'model', 'engine', 'worker_profiles', 'delegation', 'delegation_profiles', 'native', 'native_support_config'}:
             raise ValueError('invalid assistant configuration')
+        if assistant.get('engine', 'codex') not in {'codex', 'claude'}:
+            raise ValueError('invalid assistant engine')
         for field in ('socket', 'principal_id'):
             if not isinstance(assistant.get(field), str) or not assistant[field].strip():
                 raise ValueError(f'assistant {field} required')

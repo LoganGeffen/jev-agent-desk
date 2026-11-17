@@ -10,6 +10,8 @@ from unittest.mock import patch
 from team_runtime.cli import load_service_config
 from team_runtime.models import RoleContext
 from team_runtime.native_provider import ClaudeProvider, CodexProvider, provider_from_config
+from team_runtime.proactive import NudgeProvider
+from team_runtime.assistant_provider import NativeConversationProvider
 
 
 def fake_claude(envelope, record):
@@ -107,6 +109,28 @@ class ClaudeProviderTests(unittest.TestCase):
                 path.write_text(json.dumps({**base, 'analyst': invalid}))
                 with self.assertRaises(ValueError):
                     load_service_config(path)
+
+    def test_proactive_and_assistant_claude_engines_share_isolated_call(self):
+        record = {}
+        envelope = {'type': 'result', 'subtype': 'success', 'is_error': False, 'structured_output': {'candidates': []},
+                    'modelUsage': {'claude-sonnet-fixture': {}}}
+        with patch('team_runtime.native_provider.subprocess.Popen', fake_claude(envelope, record)), \
+             patch('team_runtime.proactive.candidate_schema', return_value={'type': 'object'}):
+            self.assertEqual(NudgeProvider(30, None, 'claude').run({'fresh': []}), {'candidates': []})
+        self.assertEqual(record['command'][record['command'].index('--model')+1], 'sonnet')
+        self.assertIn('proactive relevance analyst', record['command'][record['command'].index('--system-prompt')+1])
+        with self.assertRaises(ValueError):
+            NudgeProvider(30, None, 'gpt')
+        provider = NativeConversationProvider(executable='claude', model='opus', effort='medium')
+        envelope['structured_output'] = {'reply': 'ok'}
+        with patch('team_runtime.native_provider.subprocess.Popen', fake_claude(envelope, record)):
+            self.assertEqual(provider._execute('prompt', {'type': 'object'}), {'reply': 'ok'})
+        self.assertEqual(provider._local.last_run['observed_model'], 'claude-sonnet-fixture')
+        self.assertEqual(record['command'][record['command'].index('--effort')+1], 'medium')
+        envelope.update(is_error=True, subtype='error_during_execution')
+        with patch('team_runtime.native_provider.subprocess.Popen', fake_claude(envelope, record)):
+            with self.assertRaisesRegex(RuntimeError, 'no change accepted'):
+                provider._execute('prompt', {'type': 'object'})
 
 
 if __name__ == '__main__':
