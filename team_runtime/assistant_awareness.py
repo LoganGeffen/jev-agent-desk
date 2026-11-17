@@ -32,9 +32,9 @@ DATA_STATES = ('fresh', 'partial', 'stale', 'unavailable', 'unobserved')
 TERMINAL_TASK_STATES = {'complete', 'completed', 'done', 'failed', 'cancelled', 'rejected'}
 TERMINAL_RUN_STATES = {'blocked', 'review_failed', 'complete'}
 COVERAGE_KEYS = ('observation_started_at', 'covered_until', 'sessions_discovered', 'record_gap_count',
-                 'calendars_discovered', 'calendars_pending', 'threads_pending', 'unreadable_file_count',
+                 'calendars_discovered', 'calendars_pending', 'threads_pending', 'document_contents_pending', 'unreadable_file_count',
                  'coverage_revision')
-PARTIAL_KEYS = ('record_gap_count', 'calendars_pending', 'threads_pending', 'unreadable_file_count',
+PARTIAL_KEYS = ('record_gap_count', 'calendars_pending', 'threads_pending', 'document_contents_pending', 'unreadable_file_count',
                 'pending_window', 'historical_pending_bytes', 'current_pending_bytes')
 DEFAULT_FRESHNESS_SECONDS = 600
 DEFAULT_NOTICE_TTL_SECONDS = 6 * 3600

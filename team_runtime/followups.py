@@ -92,7 +92,10 @@ def evidence_units(events):
             content = document.get('content', document.get('text', ''))
             content = content.get('text', '') if isinstance(content, dict) else content
             if isinstance(content, str) and content:
-                add('drive:file:'+document['id'], 'drive:file:'+document['id'],
+                ref = 'drive:file:' + document['id']
+                if document.get('content_offset') or document.get('truncated') and 'content_offset' in document:
+                    ref += '#sha256=' + document['content_sha256'] + ':offset=' + str(document['content_offset'])
+                add(ref, 'drive:file:'+document['id'],
                     document.get('updated_at') or document.get('modifiedTime') or document.get('modified_time') or files.get(document['id'], {}).get('modifiedTime'), content, 'document_modified_time_not_request_date', document.get('truncated', False))
         if isinstance(payload.get('text'), str):
             ref = event.get('evidence_ref')

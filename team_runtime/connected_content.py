@@ -236,7 +236,9 @@ def collect(source, cursor):
     elif kind == 'drive':
         payload['documents'] = []
         unreadable = dict(state.get('unreadable_files', {}))
-        unique = {row['id']: row for row in rows}
+        pending = dict(state.get('pending_documents', {}))
+        unique = {key: value['row'] for key, value in pending.items()}
+        unique.update({row['id']: row for row in rows})
         limit = max(1, min(int(c.get('content_limit', 4)), 10))
         for index, row in enumerate(unique.values()):
             item = {k: row.get(k) for k in ('id', 'title', 'url', 'mime_type', 'updated_at')}
@@ -261,14 +263,32 @@ def collect(source, cursor):
                 if not isinstance(content, str): raise SourceCoverageError('Drive fetch did not return text')
                 unreadable.pop(item['id'], None)
                 fingerprint = {k: v for k, v in item.items() if k != 'updated_at'} | {'text': redact(content)}
-                if seen.changed_item(('document', item['id']), fingerprint):
-                    item.update(budget.take(content))
+                changed = seen.changed_item(('document', item['id']), fingerprint)
+                continuation = pending.get(item['id'])
+                if changed or continuation:
+                    content = redact(content)
+                    digest = hashlib.sha256(content.encode()).hexdigest()
+                    offset = continuation['offset'] if continuation and continuation['digest'] == digest else 0
+                    chunk = budget.take(content[offset:])
+                    end = offset + len(chunk['text'])
+                    if chunk['text'] or not content:
+                        item.update(chunk, content_sha256=digest, source_chars=len(content),
+                                    content_offset=offset, content_end=end, truncated=end < len(content))
+                        payload['documents'].append(item)
+                    if end < len(content):
+                        pending[item['id']] = {'row': row, 'digest': digest, 'offset': max(offset + 1, end - 500) if end > offset else offset}
+                    else:
+                        pending.pop(item['id'], None)
+            else:
+                if row.get('url') and readable:
+                    pending.setdefault(item['id'], {'row': row, 'digest': None, 'offset': 0})
+                if seen.changed_item(('document_metadata', item['id']), {k: v for k, v in item.items() if k != 'updated_at'}):
+                    item['content_omitted'] = True
                     payload['documents'].append(item)
-            elif seen.changed_item(('document_metadata', item['id']), {k: v for k, v in item.items() if k != 'updated_at'}):
-                item['content_omitted'] = True
-                payload['documents'].append(item)
-                unreadable[item['id']] = 'metadata_only'
+                    unreadable[item['id']] = 'metadata_only'
         state['unreadable_files'] = unreadable
+        state['pending_documents'] = pending
+        payload['document_contents_pending'] = len(pending)
         payload['coverage'] += ' Paginated file search with bounded readable content. Folder metadata is complete; child files require separate listing. Binary contents and unreadable files are metadata only; no deletion feed.'
     else:
         joined = '\n\n'.join(rows)
@@ -311,12 +331,15 @@ def collect(source, cursor):
     payload['coverage'] += ' Only changed content is emitted; fingerprints retain the last 512 items. Evicted items can be rediscovered.'
     payload['fingerprints_evicted'] = seen.evicted
     if len(json.dumps(payload).encode()) > 64 * 1024: raise SourceCoverageError('connected content exceeds bound')
-    if seen.changed or split_window or fixed or c.get('historical_inventory'):
+    if seen.changed or payload.get('documents') or split_window or fixed or c.get('historical_inventory'):
         batch = snapshot_batch(source.source_id, source.scope, cursor, payload, f'{kind}:{source.source_id}')
     else:
         batch = None
     next_state = json.loads(batch.cursor) if batch else dict(state)
     next_state['coverage_revision'] = revision
+    if 'pending_documents' in state:
+        next_state['pending_documents'] = state['pending_documents']
+        next_state['document_contents_pending'] = len(state['pending_documents'])
     if 'pending_threads' in state:
         next_state['pending_threads'] = state['pending_threads']
         next_state['threads_pending'] = len(state['pending_threads'])

@@ -18,6 +18,98 @@ def source(kind, client, **extra):
 
 
 class ContentTests(unittest.TestCase):
+    def test_drive_queues_fresh_document_while_old_continuation_uses_fetch_limit(self):
+        phase = [0]
+        def handler(tool, args):
+            if tool == 'google_drive.search':
+                ids = ['old'] if phase[0] == 0 else ['fresh'] if phase[0] == 1 else []
+                return {'results': [{'id': key, 'url': 'https://example.test/' + key} for key in ids]}
+            return {'content': 'a' * 20000 if args['url'].endswith('old') else 'Reply supersedes waiting.'}
+        client = Client(handler)
+        s = source('drive', client, content_limit=1)
+        cursor = None
+        documents = []
+        for i in range(20):
+            phase[0] = i
+            batch = s.poll(cursor)
+            if batch is None:
+                break
+            cursor = batch.cursor
+            documents.extend(doc for event in batch.events for doc in event.payload.get('documents', []))
+        fresh = [doc for doc in documents if doc['id'] == 'fresh' and doc.get('text')]
+        self.assertEqual([doc['text'] for doc in fresh], ['Reply supersedes waiting.'])
+        self.assertFalse(json.loads(cursor)['pending_documents'])
+
+    def test_drive_budget_overflow_keeps_all_documents_for_later_polls(self):
+        listed = [True]
+        expected = {str(i): str(i) * 10000 for i in range(6)}
+        def handler(tool, args):
+            if tool == 'google_drive.search':
+                return {'results': [{'id': key, 'url': 'https://example.test/' + key} for key in expected] if listed[0] else []}
+            return {'content': expected[args['url'].rsplit('/', 1)[1]]}
+        s = source('drive', Client(handler), content_limit=6)
+        recovered = {key: [''] * len(value) for key, value in expected.items()}
+        cursor = None
+        for _ in range(30):
+            batch = s.poll(cursor)
+            self.assertIsNotNone(batch)
+            cursor = batch.cursor
+            listed[0] = False
+            for event in batch.events:
+                self.assertLess(len(json.dumps(event.payload).encode()), 65536)
+                for doc in event.payload.get('documents', []):
+                    if 'text' in doc:
+                        recovered[doc['id']][doc['content_offset']:doc['content_end']] = doc['text']
+            if not json.loads(cursor)['document_contents_pending']:
+                break
+        self.assertEqual({key: ''.join(value) for key, value in recovered.items()}, expected)
+        self.assertFalse(json.loads(cursor)['document_contents_pending'])
+
+    def test_drive_continues_long_document_after_it_leaves_search_window(self):
+        from team_runtime.followups import evidence_units
+        text = ('Meeting discussion. ' * 3000) + 'Travel depends on training dates; do not book yet.'
+        listed = [True]
+        def handler(tool, args):
+            if tool == 'google_drive.search':
+                return {'results': [{'id': 'meeting', 'url': 'https://example.test/doc', 'title': 'Meeting'}] if listed[0] else []}
+            return {'content': text}
+        client = Client(handler)
+        cursor = None
+        recovered = [''] * len(text)
+        refs = set()
+        for _ in range(30):
+            batch = source('drive', client).poll(cursor)
+            cursor = batch.cursor
+            listed[0] = False
+            for event in batch.events:
+                self.assertLess(len(json.dumps(event.payload).encode()), 65536)
+                for doc in event.payload.get('documents', []):
+                    recovered[doc['content_offset']:doc['content_end']] = doc['text']
+                units = evidence_units([{'payload': event.payload, 'record_id': 1}])
+                for unit in units:
+                    self.assertNotIn(unit['ref'], refs)
+                    refs.add(unit['ref'])
+                    self.assertEqual(unit['origin_ref'], 'drive:file:meeting')
+            if not json.loads(cursor)['document_contents_pending']:
+                break
+        self.assertEqual(''.join(recovered), text)
+        self.assertGreater(len(refs), 2)
+        self.assertIsNone(source('drive', client).poll(cursor))
+
+    def test_drive_changed_document_restarts_continuation(self):
+        text = ['a' * 20000]
+        def handler(tool, args):
+            if tool == 'google_drive.search':
+                return {'results': [{'id': 'meeting', 'url': 'https://example.test/doc'}]}
+            return {'content': text[0]}
+        s = source('drive', Client(handler))
+        first = s.poll(None)
+        text[0] = 'Corrected condition.' + 'b' * 20000
+        second = s.poll(first.cursor)
+        doc = second.events[0].payload['documents'][0]
+        self.assertEqual(doc['content_offset'], 0)
+        self.assertTrue(doc['text'].startswith('Corrected condition.'))
+
     def test_expanded_coverage_rescans_previous_window(self):
         client = Client(lambda tool, args: {'emails': [], 'next_page_token': None})
         s = source('gmail', client, continuous_since=1000, coverage_revision=2)

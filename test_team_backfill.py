@@ -12,6 +12,41 @@ from test_team_connected_content import Client
 
 
 class BackfillTests(unittest.TestCase):
+    def test_drive_backfill_drains_document_beyond_completed_listing(self):
+        from team_runtime.followups import evidence_units
+        text = 'Earlier discussion. ' * 3000 + 'Return on 17th or 18th depending on training days.'
+        config = {'scope': 'work', 'sources': [{'id': 'meeting', 'kind': 'drive',
+                  'link_id': 'test', 'account_email': 'owner@test', 'content_limit': 1}]}
+        def handler(tool, args):
+            if tool == 'google_drive.search':
+                return {'results': [{'id': 'meeting', 'url': 'https://example.test/meeting'}]}
+            return {'content': text}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'drive.sqlite'
+            ledger = BackfillLedger(path, plan(config, 100, 200))
+            self.addCleanup(ledger.close)
+            client = Client(handler)
+            ledger.step(client)
+            first = ledger.status()['tasks'][0]
+            self.assertEqual(first['status'], 'pending')
+            self.assertFalse(first['coverage']['listing_complete'])
+            self.assertTrue(first['coverage']['content_gaps'])
+            for _ in range(30):
+                if not ledger.step(client):
+                    break
+            self.assertEqual(ledger.status()['tasks'][0]['status'], 'complete')
+            events = [json.loads(row[0]) for row in ledger.db.execute('SELECT event FROM spool')]
+            documents = [doc for event in events for doc in event['payload'].get('documents', [])]
+            recovered = [''] * len(text)
+            for doc in documents:
+                recovered[doc['content_offset']:doc['content_end']] = doc['text']
+            self.assertEqual(''.join(recovered), text)
+            units = evidence_units([{'record_id': i + 1, 'payload': event['payload']} for i, event in enumerate(events)])
+            self.assertGreater(len(units), 2)
+            self.assertEqual(len(units), len({unit['ref'] for unit in units}))
+            self.assertTrue(units[0]['content_omitted'])
+            self.assertTrue(any('depending on training days' in unit['text'] for unit in units))
+
     def spec(self):
         return plan({'scope': 'work', 'sources': [{'id': 'mail', 'kind': 'gmail',
             'link_id': 'test', 'account_email': 'owner@test', 'continuous_since': 10000}]}, 100, 200)

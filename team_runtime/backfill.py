@@ -156,7 +156,7 @@ class BackfillLedger:
             state = json.loads(batch.cursor)
             payload = batch.events[-1].payload if batch.events else {}
             if task['mode'] == 'window':
-                complete = state.get('covered_until', 0) >= self.spec['end'] and not state.get('threads_pending')
+                complete = state.get('covered_until', 0) >= self.spec['end'] and not state.get('threads_pending') and not state.get('document_contents_pending')
             elif task['mode'] == 'exact_slack':
                 complete = state.get('complete', False)
             else:
