@@ -156,6 +156,9 @@ def sources_from_config(config):
         elif item['kind'] == 'local_sessions':
             from .session_sources import LocalSessionSource
             sources.append(LocalSessionSource(item['id'], scope, item))
+        elif item['kind'] == 'native_user' and item.get('provider') == 'claude':
+            from .session_sources import LocalClaudeUserSource
+            sources.append(LocalClaudeUserSource(item['id'], scope, item))
         elif item['kind'] == 'native_user' and item.get('local_rollouts'):
             from .session_sources import LocalNativeUserSource
             sources.append(LocalNativeUserSource(item['id'], scope, item))

@@ -317,3 +317,57 @@ class LocalSessionSource:
         result = json.dumps({'files': positions, 'live_files': live, 'sessions_discovered': len(sessions),
                              'record_gaps': gaps, 'record_gap_count': len(gaps)}, sort_keys=True)
         return None if result == cursor else SourceBatch(result, tuple({e.event_id: e for e in events}.values()))
+
+
+class LocalClaudeUserSource(NativeUserSource):
+    """Captures typed user turns from one Claude Code transcript as user authority."""
+
+    def __init__(self, source_id, scope, config):
+        super().__init__(source_id, scope, config, None)
+        if not re.fullmatch(r'[0-9a-f-]{36}', config.get('session_id', '')):
+            raise ValueError('claude native capture requires a session_id')
+
+    def close(self):
+        pass
+
+    def poll(self, cursor):
+        session = self.config['session_id']
+        root = Path(self.config.get('claude_projects', Path.home() / '.claude/projects')).resolve()
+        files = list(root.glob(f'*/{session}.jsonl'))
+        if len(files) != 1:
+            raise SourceCoverageError('claude transcript unavailable or ambiguous')
+        previous = json.loads(cursor) if cursor else {}
+        if previous.get('session_id', session) != session:
+            raise SourceCoverageError('native cursor belongs to another session')
+        floor = self.config.get('after_uuid')
+        found = previous.get('found', not floor)
+        offset, events = previous.get('offset', 0), []
+        if files[0].stat().st_size - offset > 32 * 1024 * 1024:
+            raise SourceCoverageError('native backlog exceeds per-file bound')
+        for _, end, row in records(files[0], offset, budget=32 * 1024 * 1024):
+            offset = end
+            if row.get('sessionId', session) != session:
+                raise SourceCoverageError('cross-session claude record')
+            if not found:
+                found = row.get('uuid') == floor
+                continue
+            if row.get('type') != 'user' or row.get('isMeta') or row.get('isSidechain') or row.get('isCompactSummary'):
+                continue
+            if not Path(row.get('cwd', self.config['project'])).resolve().is_relative_to(Path(self.config['project']).resolve()):
+                raise SourceCoverageError('claude session project changed')
+            content = (row.get('message') or {}).get('content')
+            parts = [content] if isinstance(content, str) else [p.get('text') for p in content or [] if isinstance(p, dict) and p.get('type') == 'text']
+            for index, text in enumerate(parts):
+                if not isinstance(text, str) or not text.strip() or text.lstrip().startswith(('<command-', '<local-command', '[Request interrupted')):
+                    continue
+                if len(text.encode()) > 64 * 1024:
+                    raise SourceCoverageError('native user text exceeds bound')
+                identity = f"{session}/{row['uuid']}/{index}"
+                events.append(SourceEvent(hashlib.sha256(identity.encode()).hexdigest(), identity, 1,
+                    {'kind': 'native_user_text', 'text': text, 'timestamp': row.get('timestamp'), 'role': 'user',
+                     'provider': 'claude', 'thread_id': session, 'thread_ref': 'native-thread:' + session},
+                    'native-user:' + identity))
+        if not found:
+            raise SourceCoverageError('native capture anchor missing in transcript')
+        result = json.dumps({'session_id': session, 'offset': offset, 'found': found}, sort_keys=True)
+        return None if result == cursor else SourceBatch(result, tuple(events))
