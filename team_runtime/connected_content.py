@@ -91,6 +91,7 @@ class SeenContent:
         return changed
 
 
+
 def slack_blocks(raw):
     blocks = re.split(r'(?=^=== Message from|^### Result \d+ of \d+|^Channel:|^=== THREAD PARENT MESSAGE|^--- Reply \d+ of \d+ ---)', raw, flags=re.M)
     identified = []
@@ -235,6 +236,11 @@ def collect(source, cursor):
         payload['coverage'] += ' Search pages plus up to six recent messages per hydrated thread; no attachments. Text omissions explicit.'
     elif kind == 'drive':
         payload['documents'] = []
+        # Auto-updating files (e.g. a Gantt sheet rewritten every few minutes) re-emit at most once per cooldown;
+        # a deferred document waits in pending_documents (not fetched) and its latest version is emitted after the cooldown.
+        cooldown = float(c.get('document_cooldown_seconds', 0))
+        emitted = {k: v for k, v in state.get('document_emitted_at', {}).items() if now - v < max(cooldown, 1)}
+        deferred = 0
         unreadable = dict(state.get('unreadable_files', {}))
         pending = dict(state.get('pending_documents', {}))
         unique = {key: value['row'] for key, value in pending.items()}
@@ -250,6 +256,13 @@ def collect(source, cursor):
                     payload['documents'].append(item)
                 continue
             readable = not mime.startswith(('image/', 'audio/', 'video/'))
+            waiting = pending.get(item['id'], {})
+            if readable and row.get('url') and (waiting.get('deferred_until', 0) > now or
+                                                (not waiting and now - emitted.get(item['id'], -cooldown) < cooldown)):
+                pending[item['id']] = {'row': row, 'digest': None, 'offset': 0,
+                                       'deferred_until': waiting.get('deferred_until') or emitted[item['id']] + cooldown}
+                deferred += 1
+                continue
             if index < limit and row.get('url') and readable:
                 try:
                     data = read('google_drive.fetch', {'link_id': c['link_id'], 'url': row['url']})
@@ -275,6 +288,7 @@ def collect(source, cursor):
                         item.update(chunk, content_sha256=digest, source_chars=len(content),
                                     content_offset=offset, content_end=end, truncated=end < len(content))
                         payload['documents'].append(item)
+                        emitted[item['id']] = now
                     if end < len(content):
                         pending[item['id']] = {'row': row, 'digest': digest, 'offset': max(offset + 1, end - 500) if end > offset else offset}
                     else:
@@ -288,6 +302,8 @@ def collect(source, cursor):
                     unreadable[item['id']] = 'metadata_only'
         state['unreadable_files'] = unreadable
         state['pending_documents'] = pending
+        state['document_emitted_at'] = emitted
+        payload['documents_deferred_by_cooldown'] = deferred
         payload['document_contents_pending'] = len(pending)
         payload['coverage'] += ' Paginated file search with bounded readable content. Folder metadata is complete; child files require separate listing. Binary contents and unreadable files are metadata only; no deletion feed.'
     else:
@@ -343,6 +359,8 @@ def collect(source, cursor):
     if 'pending_threads' in state:
         next_state['pending_threads'] = state['pending_threads']
         next_state['threads_pending'] = len(state['pending_threads'])
+    if 'document_emitted_at' in state:
+        next_state['document_emitted_at'] = state['document_emitted_at']
     if 'unreadable_files' in state:
         next_state['unreadable_files'] = state['unreadable_files']
         next_state['unreadable_file_count'] = len(state['unreadable_files'])

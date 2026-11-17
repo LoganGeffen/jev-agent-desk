@@ -204,6 +204,12 @@ class TeamRuntime:
                 version INTEGER NOT NULL,
                 last_task_id TEXT
             );
+            CREATE TABLE IF NOT EXISTS responsibility_backoff (
+                responsibility_id TEXT PRIMARY KEY,
+                failures INTEGER NOT NULL,
+                until REAL NOT NULL,
+                last_error TEXT
+            );
             CREATE TABLE IF NOT EXISTS responsibility_runs (
                 task_id TEXT PRIMARY KEY,
                 responsibility_id TEXT NOT NULL,
@@ -333,6 +339,8 @@ class TeamRuntime:
 
     def recover(self) -> int:
         with self._transaction() as connection:
+            # A restart is the operator's retry signal (for example after switching engines).
+            connection.execute('DELETE FROM responsibility_backoff')
             cursor = connection.execute(
                 "UPDATE effect_attempts SET status='uncertain', updated_at=? WHERE status='attempting'",
                 (time.time(),),
@@ -810,8 +818,12 @@ class TeamRuntime:
                        JOIN tasks t ON t.task_id=rr.task_id
                        WHERE rr.responsibility_id=r.responsibility_id AND t.status='running'
                      )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM responsibility_backoff b
+                       WHERE b.responsibility_id=r.responsibility_id AND b.until>?
+                     )
                    ORDER BY r.next_run_at,r.responsibility_id LIMIT ?''',
-                (now, limit),
+                (now, now, limit),
             ).fetchall()
             for responsibility in due:
                 lanes = []
@@ -1024,6 +1036,7 @@ class TeamRuntime:
                     'SELECT responsibility_id FROM responsibility_runs WHERE task_id=?', (task_id,)
                 ).fetchone()
                 if run:
+                    connection.execute('DELETE FROM responsibility_backoff WHERE responsibility_id=?', (run['responsibility_id'],))
                     events = connection.execute(
                         'SELECT event_id FROM task_source_events WHERE task_id=? ORDER BY position',
                         (task_id,),
@@ -1084,12 +1097,27 @@ class TeamRuntime:
     def fail_task(
         self, task_id: str, owner_id: str, owner_generation: int, description: str
     ) -> dict[str, Any]:
-        return self.commit_role_result(
+        outcome = self.commit_role_result(
             task_id,
             owner_id,
             owner_generation,
             RoleResult(summary='Role failed before completing its result.', holes=(Hole(description),)),
         )
+        # Back off instead of re-running the same pending events every poll while a provider is down.
+        now = time.time()
+        with self._transaction() as connection:
+            run = connection.execute('SELECT responsibility_id FROM responsibility_runs WHERE task_id=?', (task_id,)).fetchone()
+            if run:
+                previous = connection.execute('SELECT failures FROM responsibility_backoff WHERE responsibility_id=?',
+                                              (run['responsibility_id'],)).fetchone()
+                failures = (previous['failures'] if previous else 0) + 1
+                connection.execute(
+                    '''INSERT INTO responsibility_backoff VALUES (?,?,?,?)
+                       ON CONFLICT(responsibility_id) DO UPDATE SET failures=excluded.failures,until=excluded.until,last_error=excluded.last_error''',
+                    (run['responsibility_id'], failures, now + min(900, 60 * 2 ** (failures - 1)), description[:300]))
+                connection.execute('UPDATE responsibilities SET next_run_at=MIN(next_run_at,?) WHERE responsibility_id=?',
+                                   (now + min(900, 60 * 2 ** (failures - 1)), run['responsibility_id']))
+        return outcome
 
     def findings(self, scope: str, include_stale: bool = False) -> list[dict[str, Any]]:
         with self.lock:
