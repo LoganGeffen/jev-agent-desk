@@ -14,6 +14,7 @@ import sys
 import time
 import uuid
 
+from . import proactive_hook
 from .mcp import request
 from .working_memory import load_memory
 from .rollover import atomic_json
@@ -530,10 +531,24 @@ def main(profile_path):
         return 0
     output, receipt = built
     try:
+        claimed = proactive_hook.claim(profile, payload)
+    except Exception:
+        claimed = None
+    if claimed:
+        nudge, store = claimed
+        output['hookSpecificOutput']['additionalContext'] += '\n' + proactive_hook.context_text(nudge)
+        receipt['proactive_nudge_id'] = nudge['id']
+    try:
         print(json.dumps(output), flush=True)
     except OSError:
+        if claimed:
+            store.settle(nudge['id'], 'uncertain', note='Hook output failed after claiming Claude delivery; no automatic retry')
+            store.close()
         atomic_json(receipt_path, {'session_id': session_id, 'status': 'failed'})
         return 1
+    if claimed:
+        store.settle(nudge['id'], 'delivered', note='Emitted in the Claude orchestrator prompt hook; surfacing is the model\'s judgment')
+        store.close()
     atomic_json(receipt_path, receipt)
     if event := receipt.get('source'):
         if event in {'startup', 'resume', 'clear', 'compact', 'fork'}:

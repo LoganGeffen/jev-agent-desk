@@ -29,6 +29,13 @@ def sources_healthy(config, candidate):
     return True
 
 
+def nudge_valid(config, nudge):
+    hour = datetime.now(ZoneInfo(config.get('timezone', 'America/New_York'))).hour
+    start, end = config.get('quiet_start', 22), config.get('quiet_end', 8)
+    quiet = (hour >= start or hour < end) if start > end else start <= hour < end
+    return not quiet and time.time() < nudge['expires_at'] and current_mandates(config) == nudge['mandates'] and current_sources(config) == nudge['sources'] and sources_healthy(config, nudge)
+
+
 def tick_delivery(config, connect=CodexConnection):
     client = None
     store = ProactiveStore(config['db'])
@@ -45,14 +52,7 @@ def tick_delivery(config, connect=CodexConnection):
             cooldown_seconds=config.get('cooldown_seconds', 3600))
         if not candidate:
             return {'status': 'no_eligible_nudge'}
-
-        def valid(nudge):
-            hour = datetime.now(ZoneInfo(config.get('timezone', 'America/New_York'))).hour
-            start, end = config.get('quiet_start', 22), config.get('quiet_end', 8)
-            quiet = (hour >= start or hour < end) if start > end else start <= hour < end
-            return not quiet and time.time() < nudge['expires_at'] and current_mandates(config) == nudge['mandates'] and current_sources(config) == nudge['sources'] and sources_healthy(config, nudge)
-
-        outcome, note = deliver(client, journal, config, candidate, valid)
+        outcome, note = deliver(client, journal, config, candidate, lambda nudge: nudge_valid(config, nudge))
         store.settle(candidate['id'], outcome, note=note)
         return {'status': outcome, 'candidate_id': candidate['id'], 'note': note}
     finally:
