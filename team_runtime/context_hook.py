@@ -41,6 +41,7 @@ COLLECTIONS = {'decisions': ('decision_id', 'key', 'value', 'revision', 'authori
     'findings': ('finding_id', 'text', 'evidence_refs', 'mandate_revision', 'work_status'),
     'pending_events': ('event_id', 'source_id', 'evidence_ref', 'payload')}
 CURRENT_COLLECTIONS = ('decisions', 'user_intents', 'commitments', 'result_inbox', 'supervised_runs')
+SCAFFOLDING = ('followup_registry', 'live_sessions', 'unanalysed_evidence')
 
 
 def encode(value):
@@ -397,7 +398,7 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
             current = {**scope,
                        'totals': {key: value for key, value in scope.get('totals', {}).items() if value},
                        'omitted': {key: value for key, value in scope.get('omitted', {}).items() if value}}
-            if pending := scope.get('unanalysed_evidence'):
+            if (pending := scope.get('unanalysed_evidence')) and 'records' in pending:
                 records = sorted(pending['records'], key=lambda item: not bool(item.get('messages')))[:2]
                 current['unanalysed_evidence'] = {**pending, 'records': records,
                                                 'omitted': max(0, pending['total'] - len(records))}
@@ -457,12 +458,27 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
             if live and not live.get('sessions'):
                 scope['live_sessions'] = {key: live[key] for key in ('coverage', 'error', 'activity_coverage', 'omitted') if live.get(key) is not None}
         specific = render()
+    # Scopes cut below their normal projection are not recorded as delivered, so the next prompt resends them.
+    trimmed = set()
     while len(encode(specific).encode()) > limit:
-        secondary = [(scope, name, rows) for scope in data['scopes'] if scope['scope'] != 'work'
+        bulky = [scope for scope in data['scopes'] if not scope.get('detail_omitted_from_hook')
+                 and any(scope.get(key) for key in SCAFFOLDING)] if not native else []
+        if bulky:
+            for scope in bulky:
+                for key in SCAFFOLDING:
+                    if value := scope.get(key):
+                        scope[key] = {'total': value['total']} if isinstance(value.get('total'), int) else {}
+                for key in ('analysis', 'retired_sources', 'oldest_success_at', 'status_availability', 'source_health_complete'):
+                    scope.pop(key, None)
+                scope['detail_omitted_from_hook'] = 'Retrieve follow-ups, live sessions, unanalysed evidence and source health with team_context/team_status.'
+            specific = render()
+            continue
+        secondary = [(scope, name, rows) for scope in data['scopes']
                      for name, rows in scope.get('records', {}).items() if rows] if not native else []
         if secondary:
-            scope, name, rows = max(secondary, key=lambda item: len(encode(item[2])))
+            scope, name, rows = max(secondary, key=lambda item: (len(encode(item[2])), item[0]['scope'] != 'work'))
             rows.pop()
+            trimmed.add(scope['scope'])
             scope.setdefault('omitted', {})[name] = max(0, scope.get('totals', {}).get(name, 0) - len(rows))
             specific = render()
             continue
@@ -480,6 +496,7 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
             if rows:
                 scope, name, values = max(rows, key=lambda item: len(encode(item[2])))
                 values.pop()
+                trimmed.add(scope['scope'])
                 scope.setdefault('omitted', {})[name] = max(0, scope.get('totals', {}).get(name, 0) - len(values))
                 specific = render()
                 continue
@@ -495,10 +512,12 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
                 text = fact.pop('text', fact.get('text_preview', ''))
                 fact['text_preview'] = text[:max(220, len(text) - 40)]
                 fact['content_omitted'] = True
+                trimmed.add(entry['scope'])
                 specific = render()
                 continue
         entry['facts'].pop()
         entry['omitted'] += 1
+        trimmed.add(entry['scope'])
         specific = render()
     digest = semantic_hash({'guidance': GUIDANCE, 'projection': data})
     generations = dict(previous.get('projection_generations', {}))
@@ -519,7 +538,8 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
                'snapshot_id': nonce, 'fetched_at': data['fetched_at'], 'bytes': len(encode(specific).encode()), 'command_context_loaded': bool(commands),
                'scope_availability': {s['scope']: s['availability'] for s in scopes},
                'semantic_sha256': digest, 'projection_generations': generations,
-               'scope_hashes': scope_hashes, 'unchanged_scopes': unchanged, 'emitted_projection_keys': emitted,
+               'scope_hashes': {name: value for name, value in scope_hashes.items() if name not in trimmed},
+               'trimmed_scopes': sorted(trimmed), 'unchanged_scopes': unchanged, 'emitted_projection_keys': emitted,
                'scope_record_counts': {s['scope']: {name: len(rows) for name, rows in s.get('records', {}).items()} for s in data['scopes']},
                'context_sha256': hashlib.sha256(encode(specific).encode()).hexdigest()}
     return {'hookSpecificOutput': specific}, receipt

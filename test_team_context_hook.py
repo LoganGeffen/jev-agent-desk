@@ -316,6 +316,28 @@ class ContextHookTests(unittest.TestCase):
         elsewhere,_=build(self.profile,other,{},fetch=lambda _:copy.deepcopy(scopes))
         self.assertNotIn('migration verification',elsewhere['hookSpecificOutput']['additionalContext'])
 
+    def test_crowded_start_degrades_instead_of_failing_and_resends_trimmed_scopes(self):
+        self.profile.update(memory_sockets={'work':'/work','personal':'/personal'}, hook_context_limit=6000,
+                            command_context={'config':str(self.root/'command.json')},
+                            ledger={'path':str(self.root/'ledger.md'),'max_chars':1500})
+        (self.root/'command.json').write_text(json.dumps({'thread_id':'desk:claude:'+SESSION}))
+        (self.root/'ledger.md').write_text('Active work. '+'y'*1500)
+        scaffolding={'followup_registry':{'total':9,'coverage':{'note':'c'*400}},
+                     'unanalysed_evidence':{'total':3,'records':[{'messages':['m'*300]}]}}
+        scopes=[{'scope':'work','availability':'available','mandate_revision':1,'records':{'decisions':[{'value':'d'*900} for _ in range(4)]},**scaffolding},
+                {'scope':'personal','availability':'available','mandate_revision':0,'records':{'commitments':[{'text':'Appointment 3pm'}]},**scaffolding}]
+        start=dict(self.payload,hook_event_name='SessionStart',source='compact')
+        first,receipt=build(self.profile,start,{},fetch=lambda _:copy.deepcopy(scopes))
+        self.assertLessEqual(receipt["bytes"],6000)
+        self.assertIn('Active work',first['hookSpecificOutput']['additionalContext'])
+        self.assertIn('detail_omitted_from_hook',first['hookSpecificOutput']['additionalContext'])
+        self.assertIn('Appointment 3pm',first['hookSpecificOutput']['additionalContext'])
+        self.assertEqual(receipt['trimmed_scopes'],['work'])
+        self.assertNotIn('work',receipt['scope_hashes'])
+        later,receipt=build(self.profile,self.payload,{},fetch=lambda _:copy.deepcopy(scopes),previous=receipt)
+        self.assertEqual(receipt['unchanged_scopes'],['personal'])
+        self.assertIn('"scope":"work"',later['hookSpecificOutput']['additionalContext'])
+
     def test_native_fragments_are_separate_and_revision_changes_only_own_scope(self):
         self.profile.update(native_context_projections_v1=True,memory_sockets={'work':'/work','personal':'/personal'})
         scopes=[{'scope':'work','availability':'available','mandate_revision':1,'oldest_success_at':10,
