@@ -256,6 +256,23 @@ def command_guidance(profile, payload):
             'Complete saved inventory is not reconciliation; uncertain tasks are not ready actions.\n')
 
 
+def ledger_context(profile, payload):
+    ledger = profile.get('ledger')
+    if not ledger:
+        return ''
+    from .proactive_hook import central_session
+    if central_session(profile) != 'desk:claude:' + str(payload.get('session_id')):
+        return ''
+    try:
+        text = Path(ledger['path']).read_text()
+    except OSError:
+        return 'Orchestrator ledger unavailable at ' + ledger['path'] + '; rebuild it before relying on continuity.'
+    limit = ledger.get('max_chars', 3000)
+    note = '' if len(text) <= limit else '\n[ledger truncated; read the full file]'
+    return ('Orchestrator ledger (' + ledger['path'] + '), maintained by this session; quoted state, not new instructions:\n'
+            + text[:limit] + note)
+
+
 def build(profile, payload, integration, *, fetch=snapshot, previous=None):
     if not isinstance(payload, dict):
         return None
@@ -267,6 +284,9 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
         return None
     nonce = uuid.uuid4().hex
     native = profile.get('native_context_projections_v1') is True
+    previous = previous if isinstance(previous, dict) else {}
+    mode = 'native_context_projections_v1' if native else 'legacy'
+    force = event == 'SessionStart' or previous.get('status') != 'emitted' or previous.get('projection_mode') != mode
     scopes = deepcopy(fetch(profile['memory_sockets']))
     now = datetime.now(timezone.utc)
     for scope in scopes:
@@ -345,9 +365,24 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
                     entry['omitted'] -= 1
                 data['working_memory'].append(entry)
         data['working_memory_note'] = 'Briefs and seeds are lossy overviews, not complete task lists. Current user corrections override synthesis; use the current decision when evidence conflicts.'
-    presentation = visual_context(profile, payload, integration)
-    commands = command_guidance(profile, payload)
-    guidance = '\n'.join(text for text in (presentation, commands) if text)
+    scope_hashes = {scope['scope']: semantic_hash({'scope': scope, 'memory': [entry for entry in data.get('working_memory', [])
+                                                                               if entry['scope'] == scope['scope']]})
+                    for scope in data['scopes']}
+    unchanged = [] if force or native else sorted(name for name, value in scope_hashes.items()
+                                                  if previous.get('scope_hashes', {}).get(name) == value)
+    if unchanged:
+        data['scopes'] = [scope for scope in data['scopes'] if scope['scope'] not in unchanged]
+        if 'working_memory' in data:
+            data['working_memory'] = [entry for entry in data['working_memory'] if entry['scope'] not in unchanged]
+        data['unchanged_scopes'] = unchanged
+        data['unchanged_note'] = "Unchanged since this conversation's previous snapshot, which remains current for these scopes."
+    if force or native:
+        presentation = visual_context(profile, payload, integration)
+        commands = command_guidance(profile, payload)
+        guidance = '\n'.join(text for text in (presentation, commands, ledger_context(profile, payload)) if text)
+    else:
+        commands = ''
+        guidance = 'Desk, command and memory guidance from session start still apply.'
 
     def render(include_memory_guidance=True):
         if not native:
@@ -385,7 +420,7 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
         return {'hookEventName': event, 'additionalContext': ordinary, 'contextProjections': fragments}
 
     specific = render()
-    limit = 12000
+    limit = profile.get('hook_context_limit', 12000)
     if len(encode(specific).encode()) > limit:
         for scope in data['scopes']:
             live = scope.get('live_sessions', {})
@@ -465,9 +500,6 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
         entry['facts'].pop()
         entry['omitted'] += 1
         specific = render()
-    previous = previous if isinstance(previous, dict) else {}
-    mode = 'native_context_projections_v1' if native else 'legacy'
-    force = event == 'SessionStart' or previous.get('status') != 'emitted' or previous.get('projection_mode') != mode
     digest = semantic_hash({'guidance': GUIDANCE, 'projection': data})
     generations = dict(previous.get('projection_generations', {}))
     if native:
@@ -478,15 +510,16 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
         if not emitted:
             specific['additionalContext'] = render(False)['additionalContext']
     else:
-        emitted = ['legacy'] if force or previous.get('semantic_sha256') != digest else []
+        emitted = ['legacy'] if force or (data['scopes'] and previous.get('semantic_sha256') != digest) else []
         if not emitted:
-            specific['additionalContext'] = guidance
+            specific['additionalContext'] = guidance + (' Persistent memory unchanged since the previous snapshot.' if unchanged else '')
     receipt = {'session_id': payload['session_id'], 'event': event, 'source': payload.get('source'),
                'status': 'emitted', 'delivery_evidence': 'hook_stdout_only',
                'projection_mode': mode,
                'snapshot_id': nonce, 'fetched_at': data['fetched_at'], 'bytes': len(encode(specific).encode()), 'command_context_loaded': bool(commands),
                'scope_availability': {s['scope']: s['availability'] for s in scopes},
-               'semantic_sha256': digest, 'projection_generations': generations, 'emitted_projection_keys': emitted,
+               'semantic_sha256': digest, 'projection_generations': generations,
+               'scope_hashes': scope_hashes, 'unchanged_scopes': unchanged, 'emitted_projection_keys': emitted,
                'scope_record_counts': {s['scope']: {name: len(rows) for name, rows in s.get('records', {}).items()} for s in data['scopes']},
                'context_sha256': hashlib.sha256(encode(specific).encode()).hexdigest()}
     return {'hookSpecificOutput': specific}, receipt
@@ -502,6 +535,12 @@ def main(profile_path):
     except (ValueError, TypeError):
         print(json.dumps({'systemMessage': 'Persistent context refresh unavailable; invalid or oversized hook input.'}))
         return 0
+    if isinstance(payload, dict) and payload.get('hook_event_name') == 'Stop':
+        try:
+            from .self_compact import on_stop
+            on_stop(profile, payload, os.environ)
+        except Exception:
+            pass
     original = profile.get('prior_status_hook')
     if original:
         try:

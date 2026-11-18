@@ -281,12 +281,40 @@ class ContextHookTests(unittest.TestCase):
         with patch('team_runtime.context_hook.request',side_effect=read):
             first=invoke();second=invoke()
             self.assertIn('Complete source review',first['hookSpecificOutput']['additionalContext'])
-            self.assertEqual(second['hookSpecificOutput']['additionalContext'],'Desk presentation guidance')
-            with patch('team_runtime.context_hook.visual_context',side_effect=ValueError('broken hook')):
+            self.assertEqual(second['hookSpecificOutput']['additionalContext'],'Desk, command and memory guidance from session start still apply. Persistent memory unchanged since the previous snapshot.')
+            with patch('team_runtime.context_hook.semantic_hash',side_effect=ValueError('broken hook')):
                 self.assertIn('unavailable',invoke()['systemMessage'])
             receipt=json.loads((self.root/'receipts'/f'{SESSION}.json').read_text())
             self.assertEqual(receipt['status'],'failed')
             self.assertIn('Complete source review',invoke()['hookSpecificOutput']['additionalContext'])
+
+    def test_prompt_sends_only_changed_scopes_and_ledger_only_at_start(self):
+        self.profile.update(memory_sockets={'work':'/work','personal':'/personal'},
+                            command_context={'config':str(self.root/'command.json')},
+                            ledger={'path':str(self.root/'ledger.md'),'max_chars':40})
+        (self.root/'command.json').write_text(json.dumps({'thread_id':'desk:claude:'+SESSION}))
+        (self.root/'ledger.md').write_text('Active: migration verification. '+'x'*100)
+        scopes=[{'scope':'work','availability':'available','mandate_revision':1,'records':{'decisions':[{'value':'Ship A'}]}},
+                {'scope':'personal','availability':'available','mandate_revision':0,'records':{'commitments':[{'text':'Dentist'}]}}]
+        start=dict(self.payload,hook_event_name='SessionStart',source='compact')
+        first,receipt=build(self.profile,start,{},fetch=lambda _:copy.deepcopy(scopes))
+        text=first['hookSpecificOutput']['additionalContext']
+        self.assertIn('Active: migration verification',text)
+        self.assertIn('ledger truncated',text)
+        self.assertIn('Dentist',text)
+        scopes[0]['records']['decisions'][0]['value']='Ship B'
+        delta,receipt=build(self.profile,self.payload,{},fetch=lambda _:copy.deepcopy(scopes),previous=receipt)
+        text=delta['hookSpecificOutput']['additionalContext']
+        self.assertIn('Ship B',text)
+        self.assertNotIn('Dentist',text)
+        self.assertNotIn('Desk presentation guidance',text)
+        self.assertNotIn('migration verification',text)
+        self.assertEqual(receipt['unchanged_scopes'],['personal'])
+        quiet,_=build(self.profile,self.payload,{},fetch=lambda _:copy.deepcopy(scopes),previous=receipt)
+        self.assertIn('Persistent memory unchanged',quiet['hookSpecificOutput']['additionalContext'])
+        other=dict(start,session_id='00000000-0000-4000-8000-000000000009')
+        elsewhere,_=build(self.profile,other,{},fetch=lambda _:copy.deepcopy(scopes))
+        self.assertNotIn('migration verification',elsewhere['hookSpecificOutput']['additionalContext'])
 
     def test_native_fragments_are_separate_and_revision_changes_only_own_scope(self):
         self.profile.update(native_context_projections_v1=True,memory_sockets={'work':'/work','personal':'/personal'})
