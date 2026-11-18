@@ -23,6 +23,9 @@ from team_runtime.connected_sources import ConnectedSource, NativeApps  # noqa: 
 from team_runtime.sources import SourceCoverageError, direct_connectors_for  # noqa: E402
 
 
+AUTHOR_EMAIL = re.compile(r' <[^<>@\s]+@[^<>\s]+>(?= \((?:ID: )?[UWB][A-Z0-9]+\))')
+
+
 class Recorder:
     def __init__(self, client):
         self.client, self.calls = client, []
@@ -80,6 +83,15 @@ def observe(calls):
                     channel = key[0] or args.get('channel_id', '')
                     body = re.split(r'^(?:Context (?:before|after):)', block, flags=re.M)[0]
                     put(kind, [channel, key[1]], normalized(body))
+                    put(kind + '_ignoring_author_email', [channel, key[1]], normalized(AUTHOR_EMAIL.sub('', body)))
+            for block in re.split(r'(?=^### Result \d+ of \d+)', raw, flags=re.M)[1:]:
+                hit = re.search(r'^Message_ts: (\d+\.\d+)', block, flags=re.M)
+                channel = re.search(r'^Channel:.*?ID: ([CDG][A-Z0-9]+)', block, flags=re.M)
+                if hit and channel:
+                    sides = [re.findall(r'Message_ts: (\d+\.\d+)', part) for part in
+                             (block.split('Context before:')[1].split('Context after:')[0] if 'Context before:' in block else '',
+                              block.split('Context after:')[1] if 'Context after:' in block else '')]
+                    put('slack_search_context_neighbours', [channel[1], hit[1]], sides)
         elif tool == 'google_calendar.list_calendars':
             for row in data.get('calendars', []):
                 put('calendars', row['id'], {k: row.get(k) for k in ('summary', 'primary')})

@@ -72,6 +72,17 @@ class FakeSlack:
                               'page2': ([{'ts': '1700000100.000100', 'bot_id': 'B7', 'text': 'from a bot',
                                           'attachments': [{'pretext': 'Pull request opened', 'title': 'Fix', 'title_link': 'https://example.test/pr'}]}], None)}
         self.search_pages = 3
+        self.context_calls, self.context_error, self.match_extra = [], None, {}
+        self.context = {'D1': [{'ts': '1700000330.000100', 'user': 'U2', 'text': 'much earlier &amp; more'},
+                               {'ts': '1700000340.000100', 'user': 'U2', 'text': 'earlier'},
+                               {'ts': '1700000345.000100', 'user': 'U1', 'text': 'parent', 'reply_count': 3, 'thread_ts': '1700000345.000100'},
+                               {'ts': '1700000350.000100', 'user': 'U1', 'text': 'dm hello'},
+                               {'ts': '1700000355.000100', 'user': 'U2', 'text': 'later'},
+                               {'ts': '1700009999.000100', 'user': 'U2', 'text': 'hours later'}]}
+        self.threads = {('C5', '1700000300.000200'): [
+            {'ts': '1700000300.000200', 'user': 'U1', 'text': 'root', 'reply_count': 2, 'thread_ts': '1700000300.000200'},
+            {'ts': '1700000360.000100', 'user': 'U2', 'text': 'reply in channel', 'thread_ts': '1700000300.000200'},
+            {'ts': '1700000370.000100', 'user': 'U1', 'text': 'second reply', 'thread_ts': '1700000300.000200'}]}
         http.routes['/api/'] = self.answer
 
     def answer(self, query, path):
@@ -85,7 +96,15 @@ class FakeSlack:
         if method == 'conversations.info':
             return {'ok': True, 'channel': {'id': query['channel'][0], 'name': 'dev-hq'}}
         if method == 'conversations.members':
-            return {'ok': True, 'members': ['U1', 'U2']}
+            return {'ok': True, 'members': ['U1'] if query['channel'][0] == 'D9' else ['U2', 'U1']}
+        if method == 'conversations.history' and 'inclusive' in query:
+            self.context_calls.append((method, query['channel'][0], query['oldest'][0], query['latest'][0]))
+            if self.context_error:
+                return self.context_error
+            return {'ok': True, 'messages': list(reversed(self.context.get(query['channel'][0], []))), 'has_more': False}
+        if method == 'conversations.replies' and 'inclusive' in query:
+            self.context_calls.append((method, query['channel'][0], query['ts'][0]))
+            return {'ok': True, 'messages': self.threads.get((query['channel'][0], query['ts'][0]), []), 'has_more': False}
         if method == 'conversations.history':
             messages, cursor = self.history_pages[query.get('cursor', [None])[0]]
             return {'ok': True, 'messages': messages, 'has_more': bool(cursor),
@@ -100,13 +119,18 @@ class FakeSlack:
             self.last_query = query['query'][0]
             matches = [
                 {'ts': '1700000350.000100', 'user': 'U1', 'text': 'dm hello', 'permalink': 'https://workspace.example.test/archives/D1/p1700000350000100',
-                 'channel': {'id': 'D1', 'is_im': True}, 'previous': {'ts': '1700000340.000100', 'user': 'U2', 'text': 'earlier'}},
+                 'channel': {'id': 'D1', 'is_im': True}},
+                {'ts': '1700000355.000100', 'user': 'U2', 'text': 'later', 'permalink': 'https://workspace.example.test/archives/D1/p1700000355000100',
+                 'channel': {'id': 'D1', 'is_im': True}, 'attachments': [{'from_url': 'https://x.test', 'text': 'unfurl'}]},
                 {'ts': '1700000360.000100', 'user': 'U2', 'text': 'reply in channel',
-                 'permalink': 'https://workspace.example.test/archives/C5/p1700000360000100?thread_ts=1700000300.000200&cid=C5',
-                 'channel': {'id': 'C5', 'name': 'general'}, 'previous': {'ts': '1700000350.000100', 'user': 'U1', 'text': 'dm hello'}},
+                 'permalink': 'https://workspace.example.test/archives/C5/p1700000360000100?thread_ts=1700000300.000200',
+                 'channel': {'id': 'C5', 'name': 'general'}},
+                {'ts': '1700000365.000100', 'user': 'U1', 'text': 'note to self',
+                 'permalink': 'https://workspace.example.test/archives/D9/p1700000365000100', 'channel': {'id': 'D9', 'is_im': True}},
                 {'ts': '1600000000.000100', 'user': 'U1', 'text': 'outside window', 'permalink': 'https://x/p',
                  'channel': {'id': 'D1', 'is_im': True}},
             ]
+            matches = [{**match, **self.match_extra.get(match['ts'], {})} for match in matches]
             return {'ok': True, 'messages': {'matches': matches if page == 1 else [], 'paging': {'page': page, 'pages': self.search_pages}}}
         raise AssertionError(method)
 
@@ -373,13 +397,16 @@ class SlackTests(DirectTestCase):
                 'filters': 'is:dm', 'keywords': [], 'natural_language_query': '', 'sort': 'timestamp', 'sort_dir': 'desc',
                 'limit': 20, 'include_bots': True, 'response_format': 'detailed', 'include_context': True}
         data = self.client.read('slack.slack_search_public_and_private', args, expected_link='slack-link')
-        self.assertNotIn('is:dm', self.slack.last_query)
+        self.assertEqual(self.slack.last_query.split().count('is:dm'), 1)
         self.assertIn('after:2023-11-12', self.slack.last_query)
-        self.assertIn('### Result 1 of 1\nChannel: DM (ID: D1)\nParticipants: Ada Lovelace (ID: U1), Builder (ID: U2)\n'
+        self.assertIn('### Result 1 of 3\nChannel: DM (ID: D1)\nParticipants: Builder (ID: U2), Ada Lovelace (ID: U1)\n'
                       'From: Ada Lovelace <ada@example.test> (ID: U1) \nTime: ', data['results'])
+        self.assertIn('Channel: DM (ID: D9)\nParticipants: Ada Lovelace (ID: U1), Ada Lovelace (ID: U1)\n', data['results'])
         self.assertNotIn('outside window', data['results'])
         self.assertNotIn('reply in channel', data['results'])
-        self.assertEqual([key for key, _ in slack_blocks(data['results']) if isinstance(key, tuple)], [('D1', '1700000350.000100')])
+        self.assertNotIn('Attachment', data['results'])
+        self.assertEqual([key for key, _ in slack_blocks(data['results']) if isinstance(key, tuple)],
+                         [('D1', '1700000350.000100'), ('D1', '1700000355.000100'), ('D9', '1700000365.000100')])
         cursor = next_slack(data)
         self.assertEqual(base64.b64decode(cursor), b'CURRENT_PAGE:2')
         page2 = self.client.read('slack.slack_search_public_and_private', {**args, 'cursor': cursor}, expected_link='slack-link')
@@ -393,18 +420,83 @@ class SlackTests(DirectTestCase):
                              {**args, 'cursor': base64.b64encode(b'CURRENT_PAGE:101').decode()}, expected_link='slack-link')
         with self.assertRaisesRegex(SourceCoverageError, 'parameter_validation_failed'):
             self.client.read('slack.slack_search_public_and_private', {**args, 'filters': ''}, expected_link='slack-link')
+        self.client.read('slack.slack_search_public_and_private',
+                         {**args, 'channel_types': 'public_channel', 'filters': 'is:dm x'}, expected_link='slack-link')
+        self.assertIn('-is:dm', self.slack.last_query.split())
+        self.assertNotIn('is:dm', self.slack.last_query.split())
 
-    def test_channel_search_context_and_thread_permalink(self):
+    def test_search_context_from_conversation_neighbours(self):
+        data = self.client.read('slack.slack_search_public_and_private', {
+            'channel_types': 'im,mpim', 'after': '1700000000', 'before': '1700000400', 'filters': 'is:dm'}, expected_link='slack-link')
+        first = data['results'].split('### Result 2')[0]
+        self.assertIn('Context before: \n- From: Builder <botuser-T1-B9@slack-bots.com> (ID: U2) \n  Message_ts: 1700000330.000100\n'
+                      '  much earlier & more\n- From: Builder <botuser-T1-B9@slack-bots.com> (ID: U2) \n  Message_ts: 1700000340.000100\n  earlier\n'
+                      'Context after: \n- [See result above] From: Builder <botuser-T1-B9@slack-bots.com> (ID: U2) Message_ts: 1700000355.000100\n', first)
+        self.assertNotIn('parent', first)
+        self.assertNotIn('hours later', data['results'])
+        self.assertEqual([call[0] for call in self.slack.context_calls], ['conversations.history', 'conversations.history'])
+        keys = [key for key, _ in slack_blocks(data['results']) if isinstance(key, tuple)]
+        self.assertEqual(keys, [('D1', '1700000350.000100'), ('D1', '1700000355.000100'), ('D9', '1700000365.000100')])
+        concise = self.client.read('slack.slack_search_public_and_private', {
+            'channel_types': 'im', 'after': '1700000000', 'before': '1700000400', 'filters': 'x',
+            'response_format': 'concise'}, expected_link='slack-link')
+        self.assertNotIn('Context', concise['results'])
+
+    def test_search_context_failure_keeps_results(self):
+        self.slack.context_error = {'ok': False, 'error': 'ratelimited'}
+        data = self.client.read('slack.slack_search_public_and_private', {
+            'channel_types': 'im', 'after': '1700000000', 'before': '1700000400', 'filters': 'x'}, expected_link='slack-link')
+        self.assertIn('dm hello', data['results'])
+        self.assertNotIn('Context', data['results'])
+        self.assertEqual(data['context_omitted'], 3)
+
+    def test_channel_search_thread_context_reply_count_and_permalink(self):
+        self.slack.threads[('C5', '1700000300.000200')][0]['ts'] = '1700000300.000200'
         data = self.client.read('slack.slack_search_public_and_private', {
             'channel_types': 'public_channel,private_channel', 'after': '1700000000', 'before': '1700000400',
             'filters': 'after:2023-11-13', 'include_bots': True, 'sort': 'timestamp'}, expected_link='slack-link')
         self.assertIn('Channel: #general (ID: C5)', data['results'])
-        self.assertIn('Context before: \n- From: Ada Lovelace <ada@example.test> (ID: U1) \n  Message_ts: 1700000350.000100\n  dm hello', data['results'])
-        self.assertIn('thread_ts=1700000300.000200', data['results'])
+        self.assertIn('p1700000360000100?thread_ts=1700000300.000200&cid=C5)', data['results'])
+        self.assertIn('Context before: \n- From: Ada Lovelace <ada@example.test> (ID: U1) \n  Message_ts: 1700000300.000200\n  root\n'
+                      'Context after: \n- From: Ada Lovelace <ada@example.test> (ID: U1) \n  Message_ts: 1700000370.000100\n  second reply', data['results'])
         self.assertIn('From: Builder <botuser-T1-B9@slack-bots.com> (ID: U2)  [BOT]', data['results'])
+        self.assertEqual(self.slack.context_calls, [('conversations.replies', 'C5', '1700000300.000200')])
         excluded = self.client.read('slack.slack_search_public_and_private', {
             'channel_types': 'private_channel', 'after': '1700000000', 'before': '1700000400', 'filters': 'x'}, expected_link='slack-link')
         self.assertIn('(0 results)', excluded['results'])
+
+    def test_reply_count_line_for_thread_parent_hits(self):
+        self.slack.context['D1'][3].update(reply_count=2, thread_ts='1700000350.000100')
+        self.slack.threads[('D1', '1700000350.000100')] = [dict(self.slack.context['D1'][3]),
+                                                           {'ts': '1700000351.000100', 'user': 'U2', 'text': 'r', 'thread_ts': '1700000350.000100'}]
+        self.slack.match_extra['1700000350.000100'] = {'thread_ts': '1700000350.000100'}
+        data = self.client.read('slack.slack_search_public_and_private', {
+            'channel_types': 'im', 'after': '1700000000', 'before': '1700000400', 'filters': 'x'}, expected_link='slack-link')
+        self.assertIn('Message_ts: 1700000350.000100\nReply count: 2\nPermalink: ', data['results'])
+        self.assertIn('Context after: \n- From: Builder <botuser-T1-B9@slack-bots.com> (ID: U2) \n  Message_ts: 1700000351.000100', data['results'])
+
+    def test_attachment_rendering_matches_connector(self):
+        long_text = 'x' * 1200
+        self.slack.history_pages[None] = ([
+            {'ts': '1700000300.000200', 'user': 'U1', 'text': 'see <https://a.test|a> &amp; b', 'attachments': [
+                {'from_url': 'https://a.test', 'title': 'link preview'},
+                {'is_app_unfurl': True, 'app_unfurl_url': 'https://repo.test', 'text': 'repo summary'},
+                {'is_app_unfurl': True, 'from_url': 'https://other.test', 'text': 'no app url'}]},
+            {'ts': '1700000200.000100', 'bot_id': 'B7', 'text': '', 'attachments': [
+                {'pretext': 'PR opened', 'title': '#1 Fix', 'title_link': 'https://gh.test/1?a=1&amp;b=2',
+                 'fields': [{'title': 'Comments', 'value': '1'}], 'footer': 'repo'},
+                {'pretext': 'commits', 'text': long_text},
+                {'fallback': '[no preview available]', 'blocks': [{'type': 'table', 'rows': [
+                    [{'type': 'rich_text', 'elements': [{'type': 'rich_text_section', 'elements': [{'type': 'text', 'text': 'Sprint', 'style': {'bold': True}}]}]},
+                     {'type': 'raw_text', 'text': 'Owed'}],
+                    [{'type': 'raw_text', 'text': '19'}, None]]}]}]}], None)
+        text = self.client.read('slack.slack_read_channel', {'channel_id': 'C1'}, expected_link='slack-link')['messages']
+        self.assertIn('see <https://a.test|a> & b\nApp notification from App (https://repo.test): repo summary\n\n', text)
+        self.assertNotIn('link preview', text)
+        self.assertNotIn('no app url', text)
+        self.assertIn('Attachment: PR opened\n<https://gh.test/1?a=1&amp;b=2|#1 Fix>\nComments: 1\nrepo\n', text)
+        self.assertIn('Attachment: commits\n' + 'x' * (1000 - len('commits\n')) + '...\n', text)
+        self.assertTrue(text.endswith('Attachment:\n\n| *Sprint* | Owed |\n| --- | --- |\n| 19 |  |'))
 
 
 class EndToEndTests(DirectTestCase):

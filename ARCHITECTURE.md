@@ -165,7 +165,10 @@ With `connector_transport: direct`, `DirectConnectors` answers the same allowlis
 from first-party APIs with standard-library HTTP. It verifies the Google account
 (Gmail profile, Drive user, primary calendar) or Slack team/user before reads,
 keeps access tokens in memory, renders Slack history in the connector's text layout,
-and maps provider failures to the same coverage error codes. Drive search pages
+and maps provider failures to the same coverage error codes. `search.messages` lacks
+neighbour context, so each search page reads its conversations once (history, or
+replies for thread hits) to rebuild up to ten neighbours per side within two hours;
+a failed context read omits context rather than the results. Drive search pages
 across all drives, so it can return files the connector's first page omitted.
 The personal monitor has a third database and scope. Activation-filtered Gmail and
 Drive snapshots avoid a bulk history import. A workspace-wide Slack DM search
