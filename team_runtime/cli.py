@@ -26,9 +26,11 @@ def load_service_config(path: Path) -> dict[str, Any]:
     required = {
         'db', 'socket', 'scope', 'poll_seconds', 'role_seconds', 'provider_timeout', 'sources'
     }
-    allowed = required | {'working_memory', 'supervision', 'assistant', 'analyst'}
+    allowed = required | {'working_memory', 'supervision', 'assistant', 'analyst', 'connector_transport'}
     if set(config) - allowed or required - set(config):
         raise ValueError(f'service config fields must include {sorted(required)}')
+    if config.get('connector_transport', 'native') not in ('native', 'direct'):
+        raise ValueError('connector_transport must be native or direct')
     if not isinstance(config['scope'], str) or not config['scope'].strip():
         raise ValueError('scope must be a non-empty string')
     for field in ('poll_seconds', 'role_seconds', 'provider_timeout'):

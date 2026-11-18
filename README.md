@@ -303,6 +303,16 @@ and workspace identity are checked on every connector call. `local_sessions` wit
 `current_tail: true` reads recent conversation records alongside its retained
 historical file cursor, so old logs do not block current session awareness.
 
+Connected sources read through the Codex connector proxy by default. Set the
+top-level `"connector_transport": "direct"` to answer the same read tools from the
+Gmail, Drive, Calendar and Slack Web APIs instead (`team_runtime/direct_connectors.py`).
+Google reads refresh an in-memory token from
+`~/.google_workspace_mcp/credentials/<account_email>.json`; Slack reads use the user
+token in `~/.config/jev/slack-user-token.json` (`token`, `team_id`, `user_id`). A
+Slack source may pin `slack_team_id`. `native_user` sources still use Codex.
+`tools/shadow_connectors.py` compares both transports over one fixed window without
+opening a runtime database.
+
 The installed monitors use a recent activation window for both work and personal
 accounts, rather than bulk history import. Source coverage is bounded by connected
 account access, query filters, content limits and search indexing. Sources cannot
