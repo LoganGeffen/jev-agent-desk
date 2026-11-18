@@ -43,6 +43,10 @@ EXPORTS = {'application/vnd.google-apps.document': 'text/plain',
 TEXT_TYPES = {'application/json', 'application/xml', 'application/javascript', 'application/x-yaml',
               'application/yaml', 'application/csv', 'application/x-sh', 'application/sql',
               'application/x-python', 'application/x-tex', 'application/rtf'}
+CONTEXT_BEFORE, CONTEXT_AFTER = 10, 10
+CONTEXT_SPAN = 2 * 3600
+CONTEXT_GROUPS = 8
+CONTEXT_FETCH = 200
 SLACK_UNAUTHORIZED = {'invalid_auth', 'not_authed', 'token_revoked', 'token_expired', 'account_inactive',
                       'no_permission', 'two_factor_setup_required'}
 SLACK_DENIED = {'missing_scope', 'not_in_channel', 'channel_not_found', 'access_denied', 'is_archived',
@@ -195,6 +199,30 @@ def html_markdown(html, width=78):
             result += '\n'
             newlines += 1
     return result
+
+
+def _rich(element):
+    if not isinstance(element, dict):
+        return ''
+    if element.get('type') in ('text', 'raw_text'):
+        text = element.get('text', '')
+        style = element.get('style') or {}
+        for flag, mark in (('code', '`'), ('italic', '_'), ('strike', '~'), ('bold', '*')):
+            if style.get(flag) and text:
+                text = mark + text + mark
+        return text
+    if element.get('type') == 'link':
+        return element.get('text') or element.get('url', '')
+    if element.get('type') == 'user':
+        return f"<@{element.get('user_id', '')}>"
+    return ''.join(_rich(child) for child in element.get('elements') or [])
+
+
+def _table(block):
+    rows = ['| ' + ' | '.join(_rich(cell).replace('\n', ' ') for cell in row) + ' |' for row in block.get('rows') or []]
+    if rows:
+        rows.insert(1, '| ' + ' | '.join(['---'] * len(block['rows'][0])) + ' |')
+    return '\n'.join(rows)
 
 
 def _header_text(value):
@@ -695,7 +723,8 @@ class DirectConnectors:
             email = profile.get('email') or ''
             if user.get('is_bot') and not email and profile.get('bot_id'):
                 email = f"botuser-{user.get('team_id', self._slack_token()['team_id'])}-{profile['bot_id']}@slack-bots.com"
-            self._users[user_id] = {'name': profile.get('real_name') or user.get('real_name') or user.get('name') or '',
+            self._users[user_id] = {'name': profile.get('display_name') or profile.get('real_name') or user.get('real_name')
+                                    or user.get('name') or '',
                                     'email': email, 'bot': bool(user.get('is_bot'))}
         return self._users[user_id]
 
@@ -711,20 +740,27 @@ class DirectConnectors:
         return datetime.fromtimestamp(float(ts), self.slack_zone).strftime('%Y-%m-%d %H:%M:%S %Z')
 
     def _text(self, text):
-        return re.sub(r'<@([UW][A-Z0-9]+)>', lambda m: f'<@{m[1]}|{self._user(m[1])["name"]}>', text or '')
+        text = re.sub(r'<@([UW][A-Z0-9]+)>', lambda m: f'<@{m[1]}|{self._user(m[1])["name"]}>', text or '')
+        return text.replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&')
 
-    def _extras(self, message, *, thread_info=True):
+    def _extras(self, message, *, thread_info=True, attachments=True):
         lines = []
         if thread_info and message.get('reply_count') and message.get('thread_ts') == message.get('ts'):
             latest = f" (latest: {self._time(message['latest_reply'])})" if message.get('latest_reply') else ''
             lines.append(f"Thread: {message['reply_count']} replies{latest}")
-        for attachment in message.get('attachments', []) or []:
+        for attachment in (message.get('attachments') or []) if attachments else []:
+            if attachment.get('from_url') or attachment.get('original_url') or attachment.get('is_app_unfurl'):
+                continue
             title = attachment.get('title')
             if title and attachment.get('title_link'):
                 title = f"<{attachment['title_link']}|{title}>"
-            parts = [attachment.get('pretext'), title, attachment.get('text'), attachment.get('footer')]
-            parts = [part for part in parts if part] or [attachment.get('fallback') or '']
-            lines.append('Attachment: ' + '\n'.join(parts))
+            fields = [f"{field.get('title', '')}: {field.get('value', '')}" for field in attachment.get('fields') or []
+                      if field.get('title') or field.get('value')]
+            parts = [attachment.get('pretext'), title, attachment.get('text'), *fields, attachment.get('footer')]
+            tables = [_table(block) for block in attachment.get('blocks') or [] if block.get('type') == 'table']
+            body = '\n'.join(part for part in parts if part) or ('' if tables else attachment.get('fallback') or '')
+            line = 'Attachment:' + (' ' + (body[:1000] + '...' if len(body) > 1000 else body) if body else '')
+            lines.append(line + ''.join('\n\n' + table for table in tables))
         files = []
         for item in message.get('files', []) or []:
             size = float(item.get('size') or 0)
@@ -740,6 +776,9 @@ class DirectConnectors:
         reactions = [f"{item['name']} ({item.get('count', 0)})" for item in message.get('reactions', []) or []]
         if reactions:
             lines.append('Reactions: ' + ', '.join(reactions))
+        for attachment in (message.get('attachments') or []) if attachments else []:
+            if attachment.get('is_app_unfurl') and attachment.get('app_unfurl_url'):
+                lines.append(f"App notification from App ({attachment.get('app_unfurl_url', '')}): {attachment.get('text') or ''}")
         return '\n'.join([self._text(message.get('text'))] + lines)
 
     def _identity_line(self, message, label='', id_prefix=''):
@@ -815,6 +854,64 @@ class DirectConnectors:
             self._member_cache[channel_id] = members
         return self._member_cache[channel_id]
 
+    @staticmethod
+    def _thread_of(match):
+        if match.get('thread_ts'):
+            return match['thread_ts']
+        found = re.search(r'[?&]thread_ts=(\d+\.\d+)', match.get('permalink') or '')
+        return found[1] if found else None
+
+    def _search_context(self, matches):
+        """Neighbouring messages per hit, one history or replies read per conversation.
+
+        search.messages does not return previous/next, so neighbours come from the
+        conversation, matching the connector: a thread hit (parent or reply) gets the
+        other messages of its thread; a top-level hit gets channel messages that are
+        not thread parents. Up to ten each side, within two hours of the hit.
+        """
+        groups = {}
+        for match in matches:
+            channel = match.get('channel', {}).get('id')
+            if channel and re.fullmatch(r'\d+\.\d+', str(match.get('ts', ''))):
+                groups.setdefault((channel, self._thread_of(match)), []).append(match['ts'])
+        context, omitted, reply_counts = {}, 0, {}
+        for index, ((channel, thread), stamps) in enumerate(groups.items()):
+            if index >= CONTEXT_GROUPS:
+                omitted += len(stamps)
+                continue
+            params = {'channel': channel, 'limit': CONTEXT_FETCH, 'inclusive': 'true',
+                      'oldest': f'{min(map(float, stamps)) - CONTEXT_SPAN:.6f}',
+                      'latest': f'{max(map(float, stamps)) + CONTEXT_SPAN:.6f}'}
+            try:
+                if thread:
+                    found = self._slack_call('conversations.replies', {**params, 'ts': thread})
+                else:
+                    found = self._slack_call('conversations.history', params)
+            except SourceCoverageError as error:
+                if not re.search(r'rate_limited|permission_denied|read failed', str(error)):
+                    raise
+                omitted += len(stamps)
+                continue
+            rows = sorted((item for item in found.get('messages', []) if re.fullmatch(r'\d+\.\d+', str(item.get('ts', '')))
+                           and (thread or item['ts'] in stamps or not item.get('reply_count'))), key=lambda item: float(item['ts']))
+            oldest_seen = float(rows[0]['ts']) if rows and found.get('has_more') else None
+            positions = {item['ts']: position for position, item in enumerate(rows)}
+            reply_counts.update({(channel, item['ts']): item['reply_count'] for item in rows if item.get('reply_count')})
+            for stamp in stamps:
+                position = positions.get(stamp)
+                if position is None:
+                    continue
+                before = [item for item in rows[max(0, position - CONTEXT_BEFORE):position]
+                          if float(stamp) - float(item['ts']) <= CONTEXT_SPAN]
+                if oldest_seen is not None and position < CONTEXT_BEFORE and float(stamp) - oldest_seen < CONTEXT_SPAN:
+                    omitted += 1
+                after = [item for item in rows[position + 1:position + 1 + CONTEXT_AFTER]
+                         if float(item['ts']) - float(stamp) <= CONTEXT_SPAN]
+                sections = [(title, items) for title, items in (('Context before: ', before), ('Context after: ', after)) if items]
+                if sections:
+                    context[(channel, stamp)] = sections
+        return context, omitted, reply_counts
+
     def _slack_slack_search_public_and_private(self, arguments):
         types = {item.strip() for item in (arguments.get('channel_types') or 'public_channel,private_channel,mpim,im').split(',') if item.strip()}
         if not types <= {'public_channel', 'private_channel', 'mpim', 'im'}:
@@ -827,7 +924,11 @@ class DirectConnectors:
             raise SourceCoverageError('connected source parameter_validation_failed')
         if not keywords and not filters.strip() and not (arguments.get('natural_language_query') or '').strip():
             raise SourceCoverageError('connected source parameter_validation_failed')
-        terms = [str(item) for item in keywords] + [token for token in filters.split() if token.lower() != 'is:dm']
+        terms = [str(item) for item in keywords] + [token for token in filters.split() if token.lower() not in ('is:dm', '-is:dm')]
+        if types <= {'im', 'mpim'}:
+            terms.append('is:dm')
+        elif types <= {'public_channel', 'private_channel'}:
+            terms.append('-is:dm')
         lower = upper = None
         if arguments.get('after') not in (None, ''):
             lower = float(arguments['after'])
@@ -835,7 +936,7 @@ class DirectConnectors:
         if arguments.get('before') not in (None, ''):
             upper = float(arguments['before'])
             terms.append('before:' + (datetime.fromtimestamp(upper, timezone.utc) + timedelta(days=2)).strftime('%Y-%m-%d'))
-        if not terms:
+        if not [term for term in terms if term not in ('is:dm', '-is:dm')]:
             raise SourceCoverageError('connected source parameter_validation_failed')
         page = 1
         if arguments.get('cursor'):
@@ -864,39 +965,46 @@ class DirectConnectors:
         detailed = arguments.get('response_format', 'detailed') != 'concise'
         context_length = _clamp(arguments.get('max_context_length'), 2000, 1, 20000)
         shown = {match.get('ts') for _, match in matches}
+        context, omitted, reply_counts = {}, 0, {}
+        if detailed and arguments.get('include_context', True):
+            context, omitted, reply_counts = self._search_context([match for _, match in matches])
         blocks = []
         for index, (kind, match) in enumerate(matches, 1):
             channel = match.get('channel', {})
             label = {'im': 'DM', 'mpim': 'Group DM'}.get(kind) or '#' + str(channel.get('name', ''))
             lines = [f'### Result {index} of {len(matches)}', f"Channel: {label} (ID: {channel.get('id')})"]
             if kind in ('im', 'mpim'):
-                lines.append('Participants: ' + ', '.join(f"{self._user(uid)['name']} (ID: {uid})"
-                                                          for uid in self._members(channel['id'])))
+                members = self._members(channel['id'])
+                if kind == 'im':
+                    me = self._slack_token()['user_id']
+                    members = [next((uid for uid in members if uid != me), me), me]
+                lines.append('Participants: ' + ', '.join(f"{self._user(uid)['name']} (ID: {uid})" for uid in members))
             identity, user = self._identity_line(match, 'From: ', 'ID: ')
             lines.append(identity + ' ' + (' [BOT]' if user['bot'] else ''))
-            lines += [f"Time: {self._time(match['ts'])}", f"Message_ts: {match['ts']}",
-                      f"Permalink: [link]({match.get('permalink', '')})", 'Text: ', self._extras(match, thread_info=False)]
-            if detailed and arguments.get('include_context', True):
-                for title, keys in (('Context before: ', ('previous_2', 'previous')), ('Context after: ', ('next', 'next_2'))):
-                    entries = []
-                    for key in keys:
-                        item = match.get(key)
-                        if not isinstance(item, dict) or not item.get('ts'):
-                            continue
-                        identity, _ = self._identity_line(item, 'From: ', 'ID: ')
-                        if item['ts'] in shown:
-                            entries.append(f"- [See result above] {identity} Message_ts: {item['ts']}")
-                        else:
-                            entries.append(f"- {identity} \n  Message_ts: {item['ts']}\n  {self._text(item.get('text'))[:context_length]}")
-                    if entries:
-                        lines.append(title)
-                        lines += entries
+            lines += [f"Time: {self._time(match['ts'])}", f"Message_ts: {match['ts']}"]
+            replies = match.get('reply_count') or reply_counts.get((channel.get('id'), match['ts']))
+            if replies:
+                lines.append(f'Reply count: {replies}')
+            permalink = match.get('permalink', '')
+            if 'thread_ts=' in permalink and 'cid=' not in permalink and channel.get('id'):
+                permalink += '&cid=' + channel['id']
+            lines += [f"Permalink: [link]({permalink})", 'Text: ', self._extras(match, thread_info=False, attachments=False)]
+            for title, entries in context.get((channel.get('id'), match['ts']), ()):
+                lines.append(title)
+                for item in entries:
+                    identity, _ = self._identity_line(item, 'From: ', 'ID: ')
+                    if item['ts'] in shown:
+                        lines.append(f"- [See result above] {identity} Message_ts: {item['ts']}")
+                    else:
+                        lines.append(f"- {identity} \n  Message_ts: {item['ts']}\n  {self._text(item.get('text'))[:context_length]}")
             blocks.append('\n'.join(lines) + '\n\n---\n\n')
         query = arguments.get('natural_language_query') or ''
         text = f'# Search Results for: {query}\n\n## Messages ({len(matches)} results)\n' + ''.join(blocks)
         paging = messages.get('paging', {})
         more = page < int(paging.get('pages') or 0)
         result = {'results': text}
+        if omitted:
+            result['context_omitted'] = omitted
         if more:
             cursor = base64.b64encode(f'CURRENT_PAGE:{page + 1}'.encode()).decode()
             result['pagination_info'] = f'For the next page of results use cursor `{cursor}`\n'
