@@ -184,7 +184,10 @@ def sources_from_config(config):
             sources.append(LocalNativeUserSource(item['id'], scope, item))
         elif item['kind'] in {'gmail', 'drive', 'slack', 'slack_dms', 'slack_search', 'native_user', 'calendar'}:
             from .connected_sources import ConnectedSource, NativeApps, NativeUserSource
-            if item['kind'] == 'native_user' or transport == 'native':
+            chosen = item.get('connector_transport', transport)
+            if chosen not in ('native', 'direct'):
+                raise ValueError('connector_transport must be native or direct')
+            if item['kind'] == 'native_user' or chosen == 'native':
                 if native_client is None:
                     native_client = NativeApps()
                 client = native_client

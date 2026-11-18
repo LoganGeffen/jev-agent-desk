@@ -488,6 +488,18 @@ class WiringTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sources_from_config(self.config(connector_transport='other'))
 
+    def test_source_can_keep_native_transport(self):
+        config = self.config(connector_transport='direct')
+        for item in config['sources']:
+            if item['id'] == 'mail':
+                item['connector_transport'] = 'native'
+        sources = {source.source_id: source for source in sources_from_config(config)}
+        self.assertIsInstance(sources['mail'].client, NativeApps)
+        self.assertIsInstance(sources['cal'].client, DirectConnectors)
+        config['sources'][0]['connector_transport'] = 'bogus'
+        with self.assertRaises(ValueError):
+            sources_from_config(config)
+
     def test_service_config_accepts_transport(self):
         from team_runtime.cli import load_service_config
         with tempfile.TemporaryDirectory() as directory:
