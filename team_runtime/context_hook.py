@@ -582,10 +582,15 @@ def main(profile_path):
         built = build(profile, payload, integration, previous=previous)
         if built is None:
             return 0
-    except (OSError, ValueError, KeyError, TypeError):
+    except Exception as error:
         if receipt_path:
-            atomic_json(receipt_path, {'session_id': session_id, 'status': 'failed'})
-        print(json.dumps({'systemMessage': 'Persistent context refresh unavailable; do not assume memory is current.'}), flush=True)
+            atomic_json(receipt_path, {'session_id': session_id, 'status': 'failed', 'error': type(error).__name__ + ': ' + str(error)[:200]})
+        warning = 'Persistent context refresh unavailable; do not assume memory is current.'
+        output = {'systemMessage': warning}
+        if isinstance(payload, dict) and payload.get('hook_event_name') in ('SessionStart', 'UserPromptSubmit'):
+            output['hookSpecificOutput'] = {'hookEventName': payload['hook_event_name'], 'additionalContext':
+                                            warning + ' Read team_context/team_status for the scopes this turn needs.'}
+        print(json.dumps(output), flush=True)
         return 0
     output, receipt = built
     try:

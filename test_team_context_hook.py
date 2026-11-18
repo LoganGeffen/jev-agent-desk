@@ -338,6 +338,18 @@ class ContextHookTests(unittest.TestCase):
         self.assertEqual(receipt['unchanged_scopes'],['personal'])
         self.assertIn('"scope":"work"',later['hookSpecificOutput']['additionalContext'])
 
+    def test_any_build_failure_tells_the_session_its_memory_is_missing(self):
+        (self.root/'profile.json').write_text(json.dumps(self.profile))
+        stdout=io.StringIO()
+        with patch('team_runtime.context_hook.build',side_effect=RuntimeError('socket gone')), \
+                patch('sys.stdin',io.StringIO(json.dumps(self.payload))), patch('sys.stdout',stdout):
+            self.assertEqual(main(str(self.root/'profile.json')),0)
+        output=json.loads(stdout.getvalue())
+        self.assertIn('unavailable',output['hookSpecificOutput']['additionalContext'])
+        receipt=json.loads((self.root/'receipts'/(SESSION+'.json')).read_text())
+        self.assertEqual(receipt['status'],'failed')
+        self.assertIn('socket gone',receipt['error'])
+
     def test_native_fragments_are_separate_and_revision_changes_only_own_scope(self):
         self.profile.update(native_context_projections_v1=True,memory_sockets={'work':'/work','personal':'/personal'})
         scopes=[{'scope':'work','availability':'available','mandate_revision':1,'oldest_success_at':10,
