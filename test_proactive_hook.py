@@ -93,6 +93,13 @@ class ProactiveHookTests(unittest.TestCase):
         self.assertIn('Check the PR review', context)
         self.assertEqual(self.status()[0], 'delivered')
 
+    @unittest.skipUnless(Path('/usr/bin/python3').exists(), 'system python unavailable')
+    def test_hook_imports_under_system_python(self):
+        import subprocess
+        result = subprocess.run(['/usr/bin/python3', '-c', 'import team_runtime.context_hook, team_runtime.proactive_hook'],
+                                cwd=Path(__file__).resolve().parent, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

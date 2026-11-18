@@ -5,8 +5,6 @@ import sqlite3
 import time
 import uuid
 
-from websockets.sync.client import unix_connect
-
 from .proactive_inputs import input_digest
 
 
@@ -16,6 +14,7 @@ class RpcError(RuntimeError):
 
 class CodexConnection:
     def __init__(self, socket_path):
+        from websockets.sync.client import unix_connect
         self.socket = unix_connect(socket_path, uri='ws://localhost/', open_timeout=5)
         self.number = 0
         self.events = []

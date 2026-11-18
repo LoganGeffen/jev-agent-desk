@@ -14,7 +14,6 @@ import sys
 import time
 import uuid
 
-from . import proactive_hook
 from .mcp import request
 from .working_memory import load_memory
 from .rollover import atomic_json
@@ -531,6 +530,7 @@ def main(profile_path):
         return 0
     output, receipt = built
     try:
+        from . import proactive_hook
         claimed = proactive_hook.claim(profile, payload)
     except Exception:
         claimed = None
