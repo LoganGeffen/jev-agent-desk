@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from team_runtime.cli import load_service_config
 from team_runtime.models import RoleContext
-from team_runtime.native_provider import ClaudeProvider, CodexProvider, provider_from_config
+from team_runtime.native_provider import ClaudeProvider, CodexProvider, FailoverProvider, provider_from_config
 from team_runtime.proactive import NudgeProvider
 from team_runtime.assistant_provider import NativeConversationProvider
 
@@ -98,6 +98,36 @@ class ClaudeProviderTests(unittest.TestCase):
         self.assertIs(type(provider), ClaudeProvider)
         self.assertEqual((provider.model, provider.effort, provider.timeout), ('haiku', 'low', 60))
 
+    def test_effort_can_differ_by_role(self):
+        record = {}
+        envelope = {'type': 'result', 'subtype': 'success', 'is_error': False,
+                    'structured_output': {'summary': 'ok', 'findings': [], 'holes': [], 'followups': [], 'followup_reviewed_refs': [], 'followup_classifications': []}}
+        provider = ClaudeProvider(effort={'awareness': 'medium', 'task_coordination': 'low'})
+        with patch('team_runtime.native_provider.subprocess.Popen', fake_claude(envelope, record)):
+            provider.run('awareness', self.context())
+            self.assertEqual(record['command'][record['command'].index('--effort')+1], 'medium')
+            provider.run('task_coordination', RoleContext('t2', 'work', 'task_coordination', 0, (), (), (), (), (), ()))
+            self.assertEqual(record['command'][record['command'].index('--effort')+1], 'low')
+
+    def test_failover_only_on_quota_errors(self):
+        class Engine:
+            def __init__(self, error=None): self.error, self.calls = error, 0
+            def run(self, role, context):
+                self.calls += 1
+                if self.error: raise self.error
+                return 'ok'
+            def publish(self, *args): pass
+        primary, fallback = Engine(RuntimeError("native role failed with exit 1: ERROR: You've hit your usage limit")), Engine()
+        self.assertEqual(FailoverProvider(primary, fallback).run('awareness', None), 'ok')
+        self.assertEqual(fallback.calls, 1)
+        primary, fallback = Engine(RuntimeError('native role failed with exit 1: invalid schema')), Engine()
+        with self.assertRaises(RuntimeError):
+            FailoverProvider(primary, fallback).run('awareness', None)
+        self.assertEqual(fallback.calls, 0)
+        provider = provider_from_config({'engine': 'claude', 'model': 'sonnet', 'fallback': {'engine': 'codex'}}, 60)
+        self.assertIs(type(provider.primary), ClaudeProvider)
+        self.assertIs(type(provider.fallback), CodexProvider)
+
     def test_service_config_validates_analyst(self):
         base = {'db': 'team.sqlite3', 'socket': 'monitor.sock', 'scope': 'work', 'poll_seconds': 1,
                 'role_seconds': 1, 'provider_timeout': 60, 'sources': [{'kind': 'synthetic'}]}
@@ -105,7 +135,13 @@ class ClaudeProviderTests(unittest.TestCase):
             path = Path(folder)/'config.json'
             path.write_text(json.dumps({**base, 'analyst': {'engine': 'claude', 'model': 'sonnet'}}))
             self.assertEqual(load_service_config(path)['analyst']['engine'], 'claude')
-            for invalid in ({'engine': 'gpt'}, {'engine': 'claude', 'extra': 'x'}, 'claude', {'model': ''}):
+            path.write_text(json.dumps({**base, 'analyst': {'engine': 'claude', 'fallback': {'engine': 'codex', 'model': 'gpt-6.2-sol'}}}))
+            self.assertEqual(load_service_config(path)['analyst']['fallback']['engine'], 'codex')
+            path.write_text(json.dumps({**base, 'analyst': {'engine': 'claude', 'effort': {'awareness': 'medium'}}}))
+            self.assertEqual(load_service_config(path)['analyst']['effort'], {'awareness': 'medium'})
+            for invalid in ({'engine': 'gpt'}, {'engine': 'claude', 'extra': 'x'}, 'claude', {'model': ''},
+                            {'engine': 'claude', 'fallback': {'engine': 'codex', 'fallback': {}}}, {'fallback': 'codex'},
+                            {'engine': 'claude', 'effort': {'bogus': 'low'}}, {'engine': 'claude', 'effort': {}}):
                 path.write_text(json.dumps({**base, 'analyst': invalid}))
                 with self.assertRaises(ValueError):
                     load_service_config(path)

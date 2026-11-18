@@ -53,9 +53,15 @@ def load_service_config(path: Path) -> dict[str, Any]:
     if config['db'] == config['socket']:
         raise ValueError('db and socket paths must differ')
     analyst = config.get('analyst')
-    if analyst is not None and (not isinstance(analyst, dict) or set(analyst) - {'engine', 'model', 'effort'}
-                                or analyst.get('engine', 'codex') not in {'codex', 'claude'}
-                                or any(not isinstance(analyst[key], str) or not analyst[key] for key in analyst)):
+    def valid_engine(spec, nested=False):
+        keys = {'engine', 'model', 'effort'} | (set() if nested else {'fallback'})
+        return (isinstance(spec, dict) and not set(spec) - keys and spec.get('engine', 'codex') in {'codex', 'claude'}
+                and all(isinstance(spec[key], str) and spec[key] for key in spec if key not in {'fallback', 'effort'})
+                and ('effort' not in spec or (isinstance(spec['effort'], str) and spec['effort']) or
+                     (isinstance(spec['effort'], dict) and spec['effort'] and set(spec['effort']) <= {'awareness', 'task_coordination'}
+                      and all(isinstance(v, str) and v for v in spec['effort'].values())))
+                and ('fallback' not in spec or valid_engine(spec['fallback'], True)))
+    if analyst is not None and not valid_engine(analyst):
         raise ValueError('invalid analyst configuration')
     assistant = config.get('assistant')
     if assistant is not None:

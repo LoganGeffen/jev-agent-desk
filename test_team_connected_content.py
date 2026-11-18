@@ -65,6 +65,43 @@ class ContentTests(unittest.TestCase):
         self.assertEqual({key: ''.join(value) for key, value in recovered.items()}, expected)
         self.assertFalse(json.loads(cursor)['document_contents_pending'])
 
+    def test_drive_cooldown_defers_churn_and_never_loses_a_later_edit(self):
+        from unittest.mock import patch
+        clock = [10000]
+        state = {'gantt': 'v0', 'notes': 'first'}
+        listed = {'gantt', 'notes'}
+        def handler(tool, args):
+            if tool == 'google_drive.search':
+                return {'results': [{'id': key, 'url': 'https://example.test/' + key, 'title': key} for key in sorted(listed)]}
+            return {'content': state[args['url'].rsplit('/', 1)[1]]}
+        client = Client(handler)
+        s = source('drive', client, document_cooldown_seconds=1800)
+        cursor, seen = None, []
+        def poll():
+            nonlocal cursor
+            with patch('team_runtime.connected_content.time.time', return_value=clock[0]):
+                batch = s.poll(cursor)
+            if batch:
+                cursor = batch.cursor
+                seen.extend((clock[0], d['id'], d.get('text')) for e in batch.events for d in e.payload.get('documents', []))
+        poll()
+        self.assertEqual(sorted(x[1:] for x in seen), [('gantt', 'v0'), ('notes', 'first')])
+        fetches = len(client.calls)
+        for step in range(1, 6):
+            clock[0] += 300
+            state['gantt'] = f'v{step}'
+            if step == 1:
+                state['notes'] = 'second edit'
+            if step == 2:
+                listed.discard('notes')
+            poll()
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(client.calls) - fetches, 5, 'deferred documents are not fetched')
+        clock[0] = 10000 + 1800
+        poll()
+        self.assertEqual(sorted(x[1:] for x in seen[2:]), [('gantt', 'v5'), ('notes', 'second edit')])
+        self.assertFalse(json.loads(cursor)['pending_documents'])
+
     def test_drive_continues_long_document_after_it_leaves_search_window(self):
         from team_runtime.followups import evidence_units
         text = ('Meeting discussion. ' * 3000) + 'Travel depends on training dates; do not book yet.'
