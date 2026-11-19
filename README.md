@@ -1288,3 +1288,21 @@ replay of every historical chat.
 In each workspace pane, **Expand output** gives the creation the full reading
 area while preserving the draft and the other pane. **Show conversation** restores
 the transcript. This preference is retained separately for each captured session.
+
+## Voice connector for the Claude app (`voice_mcp.py`)
+
+A remote MCP server (Streamable HTTP, stateless, POST `/`) that lets the Claude app's voice
+mode read Desk sessions and deliver Logan's spoken instructions. It binds to loopback and is
+reached through the Cloudflare tunnel on its own hostname, protected by a Cloudflare Access
+application with managed OAuth. Every request must carry a valid `Cf-Access-Jwt-Assertion`
+for that application (team certs, issuer, AUD, allowed email); anything else is refused.
+
+Sends use the Desk's `/api/request` literal path with a freshly captured tab/pane/identity, so
+wording, identity checks, no-retry and reply observation are the Desk's own. `ask_orchestrator`
+targets the identity in the Command Desk config's `agent_orchestrator`. Tools: `get_briefing`,
+`list_sessions`, `get_session_tail`, `send_to_session`, `ask_orchestrator`, `check_reply`.
+
+Config: `~/.config/jev-voice/config.json` (listen, allowed_hosts, access team/AUD/emails, Desk
+URL, run root, Command Desk config, JSONL log). Voice rules: `~/.config/jev-voice/orchestrator.md`,
+added to server instructions and to the first tool reply of each conversation.
+Run: `python voice_mcp.py --config ~/.config/jev-voice/config.json`. Tests: `python -m unittest test_voice_mcp`.
