@@ -15,6 +15,8 @@ from model_stream import ModelConnection
 
 
 FIELDS = ('provider', 'model', 'effort', 'cwd')
+OPTIONAL = ('permission_mode',)
+PERMISSION_MODES = ('auto', 'bypassPermissions')
 
 
 def source_settings(pane):
@@ -92,8 +94,8 @@ def validate_source(playground, source):
 
 def resolve_settings(playground, source, overrides=None):
     overrides = {} if overrides is None else overrides
-    if not isinstance(overrides, dict) or set(overrides) - set(FIELDS):
-        raise ValueError('Launch settings are provider, model, effort and cwd')
+    if not isinstance(overrides, dict) or set(overrides) - set(FIELDS) - set(OPTIONAL):
+        raise ValueError('Launch settings are provider, model, effort and cwd, plus an optional Claude permission_mode')
     for key, value in overrides.items():
         if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
             raise ValueError(f'Launch {key} must be nonempty text')
@@ -106,6 +108,10 @@ def resolve_settings(playground, source, overrides=None):
         inherited.pop('model', None)
         inherited.pop('effort', None)
     settings = {key: overrides.get(key, inherited.get(key)) for key in FIELDS}
+    if 'permission_mode' in overrides:
+        if provider != 'claude' or overrides['permission_mode'] not in PERMISSION_MODES:
+            raise ValueError('permission_mode applies to Claude only: ' + ', '.join(PERMISSION_MODES))
+        settings['permission_mode'] = overrides['permission_mode']
     if settings['cwd'] and (not Path(settings['cwd']).is_absolute() or not Path(settings['cwd']).is_dir()):
         raise ValueError('Launch cwd must be an existing absolute directory')
     invalid = validate_model_settings(settings)
@@ -122,8 +128,10 @@ def provider_command(settings, socket, run_dir, prompt=None):
             '--socket', socket, '--run-dir', str(run_dir), '--session-id', uuid.uuid4().hex,
             '--provider', settings['provider'], '--workspace', settings['cwd'],
             '--model', settings['model'], '--effort', settings['effort']]
+    if settings.get('permission_mode'):
+        argv += ['--permission-mode', settings['permission_mode']]
     if prompt is not None:
-        argv += ['--prompt', prompt]
+        argv += ['--prompt=' + prompt]
     return argv
 
 

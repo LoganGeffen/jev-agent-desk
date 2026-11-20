@@ -28,14 +28,15 @@ class TaskSessions:
         if not isinstance(auth, dict) or set(auth) != {'source_ref', 'text'} or any(not isinstance(v, str) or not v.strip() or len(v) > 8000 for v in auth.values()):
             raise ValueError('Original user authorization reference and wording required')
         task = spec['task']
-        if not isinstance(task, dict) or set(task) != {'name', 'provider', 'model', 'effort', 'cwd', 'prompt'}:
+        if not isinstance(task, dict) or not {'name', 'provider', 'model', 'effort', 'cwd', 'prompt'} <= set(task) <= {
+                'name', 'provider', 'model', 'effort', 'cwd', 'prompt', 'permission_mode'}:
             raise ValueError('One fully specified task is required')
         if (any(not isinstance(v, str) or not v.strip() for v in task.values()) or len(task['prompt']) > 32000
                 or len(task['name']) > 80 or any(ord(c) < 32 for c in task['name'])):
             raise ValueError('Task values must be nonempty bounded text')
         source = spec['source']
         from agent_launch import resolve_settings
-        resolved = resolve_settings(self.app, source, {k: task[k] for k in ('provider', 'model', 'effort', 'cwd')})
+        resolved = resolve_settings(self.app, source, {k: task[k] for k in ('provider', 'model', 'effort', 'cwd', 'permission_mode') if k in task})
         if resolved['status'] != 'ready':
             raise ValueError('Task settings must resolve before granting')
         live = self.app.validate_pane(source['tab'], source['pane'], source['identity'])
@@ -99,7 +100,8 @@ class TaskSessions:
                 db.execute('UPDATE grants SET result=? WHERE id=?', (json.dumps(result), row['id'])); db.commit()
                 task = body['task']
                 result = self.app.workspace_actions.run('task-grant:'+row['id'], 'task_launch', body['source'],
-                    {'overrides': {key: task[key] for key in ('provider', 'model', 'effort', 'cwd')}, 'name': task['name'], 'prompt': task['prompt']})
+                    {'overrides': {key: task[key] for key in ('provider', 'model', 'effort', 'cwd', 'permission_mode') if key in task},
+                     'name': task['name'], 'prompt': task['prompt']})
                 db.execute('UPDATE grants SET result=? WHERE id=?', (json.dumps(result), row['id'])); db.commit()
                 return result
             with self.app.input_lock:

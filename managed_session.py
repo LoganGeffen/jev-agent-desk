@@ -16,9 +16,10 @@ from visual_workspace import process_stamp, visible
 
 
 ROOT = Path(__file__).resolve().parent
+PERMISSION_MODES = ('auto', 'bypassPermissions')
 
 
-def provider_command(provider, run_dir, identifier, socket, resume=None, model=None, prompt=None, effort=None, inherit_settings=False):
+def provider_command(provider, run_dir, identifier, socket, resume=None, model=None, prompt=None, effort=None, inherit_settings=False, permission_mode=None):
     bridge = [sys.executable, str(ROOT / 'desk_mcp.py'), '--run-dir', str(run_dir), '--session-id', identifier]
     if provider == 'claude':
         hook = shlex.join([sys.executable, str(ROOT / 'claude_runtime.py'), 'hook', '--socket', socket, '--run-dir', str(run_dir)])
@@ -29,6 +30,8 @@ def provider_command(provider, run_dir, identifier, socket, resume=None, model=N
                 '--append-system-prompt', INSTRUCTIONS, '--system-prompt-snapshot', 'off']
         if not inherit_settings:
             argv += ['--setting-sources', '', '--strict-mcp-config', '--permission-mode', 'acceptEdits']
+        elif permission_mode:
+            argv += ['--permission-mode', permission_mode]
         if resume:
             argv += ['--resume', resume]
     elif provider == 'codex':
@@ -37,13 +40,17 @@ def provider_command(provider, run_dir, identifier, socket, resume=None, model=N
                 '-c', 'mcp_servers.desk.command=' + json.dumps(bridge[0]),
                 '-c', 'mcp_servers.desk.args=' + json.dumps(bridge[1:]),
                 '-c', 'mcp_servers.desk.required=true', '-c', 'mcp_servers.desk.default_tools_approval_mode="approve"',
-                '-c', 'mcp_servers.desk.tool_timeout_sec=50']
+                '-c', 'mcp_servers.desk.tool_timeout_sec=50',
+                # An interactive "Update available" menu would hold the launch before any conversation exists.
+                '-c', 'check_for_update_on_startup=false']
         if not inherit_settings:
             argv += ['--sandbox', 'workspace-write', '--ask-for-approval', 'never']
         if resume:
             argv += ['resume', resume]
     else:
         raise ValueError('Managed provider must be claude or codex')
+    if permission_mode and (provider != 'claude' or permission_mode not in PERMISSION_MODES):
+        raise ValueError('Permission mode applies to Claude only: ' + ', '.join(PERMISSION_MODES))
     if model:
         argv += ['--model', model]
     if effort:
@@ -114,7 +121,7 @@ def worker(args):
     if args.provider == 'claude':
         environment.update(ENABLE_TOOL_SEARCH='false', MCP_CONNECTION_NONBLOCKING='0')
     argv = provider_command(args.provider, args.run_dir, args.session_id, args.socket, args.resume, args.model, args.prompt,
-                            args.effort, args.inherit_settings)
+                            args.effort, args.inherit_settings, args.permission_mode)
     os.execvpe(argv[0], argv, environment)
 
 
@@ -133,6 +140,7 @@ if __name__ == '__main__':
     parser.add_argument('--effort')
     parser.add_argument('--inherit-settings', action='store_true')
     parser.add_argument('--prompt')
+    parser.add_argument('--permission-mode', choices=PERMISSION_MODES)
     parser.add_argument('--account-profile', default='desk')
     args = parser.parse_args()
     if args.worker:

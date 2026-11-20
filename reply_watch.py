@@ -1,4 +1,8 @@
 import hashlib
+import json
+import os
+from pathlib import Path
+import re
 import threading
 import time
 
@@ -35,6 +39,29 @@ def matching_reply(thread, baseline, text):
     replies = [item['text'] for item in turn['items']
                if item['type'] == 'agentMessage' and item.get('phase') in (None, 'final_answer')]
     return {'turn_id': turn['id'], 'text': replies[-1]} if replies else None
+
+
+TURN_END_STATES = ('ready', 'needs_you', 'failed', 'stopped')
+
+
+def lead_sentences(text, limit=300):
+    plain = re.sub(r'\s+', ' ', re.sub(r'[*_`#>|]+', '', text or '')).strip()
+    sentences = re.findall(r'.+?(?:[.!?](?=\s|$)|$)', plain)
+    lead = ' '.join(s.strip() for s in sentences[:2]).strip()
+    return lead if len(lead) <= limit else lead[:limit - 1].rstrip() + '…'
+
+
+def append_turn_end(agent, turn_id, state, text):
+    """One JSONL record per finished turn, in the Desk run directory, for readers such as the phone connector."""
+    if not agent.get('run_dir'):
+        return
+    record = {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'tab': agent.get('window_id'),
+              'pane': agent.get('pane_id'), 'label': agent.get('label'), 'provider': agent.get('provider'),
+              'thread_id': agent.get('thread_id'), 'turn_id': turn_id, 'state': state, 'summary': lead_sentences(text)}
+    path = Path(agent['run_dir']) / 'turn-ends.jsonl'
+    descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(descriptor, 'a') as stream:
+        stream.write(json.dumps(record, ensure_ascii=False) + '\n')
 
 
 class ReplyWatch:
@@ -75,11 +102,13 @@ class ReplyWatch:
 
 
 class ReadbackPreparation:
-    def __init__(self, cache, attention=None, on_reply=None, activity=None):
+    def __init__(self, cache, attention=None, on_reply=None, activity=None, on_turn_end=append_turn_end):
         self.cache = cache
         self.attention = attention
         self.on_reply = on_reply
         self.activity = activity
+        self.on_turn_end = on_turn_end
+        self.turn_marks = {}
         self.observed = {}
         self.latest = {}
         self.stopped = threading.Event()
@@ -90,6 +119,7 @@ class ReadbackPreparation:
             self.attention.retain(agents)
         current = {}
         observed_agents = {}
+        marks = {}
         changed = []
         for agent in agents:
             if self.stopped.is_set():
@@ -101,6 +131,8 @@ class ReadbackPreparation:
                 thread = history(agent)
             except (RuntimeError, OSError, ValueError):
                 self.observed.pop(key, None)
+                if key in self.turn_marks:
+                    marks[key] = self.turn_marks[key]
                 if self.attention:
                     self.attention.unavailable(agent)
                 continue
@@ -133,6 +165,20 @@ class ReadbackPreparation:
                 else:
                     current.pop(key, None)
                 break
+            if self.on_turn_end and self.activity:
+                previous = self.turn_marks.get(key)
+                if activity['state'] == 'unknown':
+                    if previous is not None:
+                        marks[key] = previous
+                else:
+                    last_turn = thread['turns'][-1]['id'] if thread['turns'] else None
+                    mark = (activity.get('turn_id') or last_turn, activity['state'])
+                    marks[key] = mark
+                    if previous is not None and mark != previous and mark[0] and mark[1] in TURN_END_STATES:
+                        try:
+                            self.on_turn_end(agent, mark[0], mark[1], observed[1] if observed and observed[0] == mark[0] else '')
+                        except Exception:
+                            pass
             if self.on_reply:
                 try:
                     latest = thread['turns'][-1] if thread['turns'] else None
@@ -152,6 +198,7 @@ class ReadbackPreparation:
             self.cache.prepare(text)
         self.latest = current
         self.observed = observed_agents
+        self.turn_marks = marks
 
     def start(self, get_agents):
         def observe():

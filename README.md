@@ -1312,8 +1312,17 @@ re-confirming pane identity and the same prompt; success only when the prompt cl
 `/api/request` once the Desk confirms the conversation), `close_session` (`/api/tabs/close`; needs
 the exact tab name, refuses working tabs and the orchestrator) and `what_needs_me` (prompts,
 unread finished replies from the tmux-status state, next-72-hour brief items, open threads).
-Optional config: `workspace_roots`, `launch_defaults` (per-provider model and effort),
-`unread_state`.
+Optional config: `workspace_roots`, `launch_allowed` (per-provider model/effort allow-lists),
+`unread_state`, `turn_log`.
+
+`start_session` launches through a Desk task grant, so the first message is the provider's launch
+prompt (exact text) and focus does not move. Model and effort default to `~/.codex/config.toml` or
+`~/.claude/settings.json`; Claude takes `permissions` "auto" or "full" (bypassPermissions). Codex
+launches pass `-c check_for_update_on_startup=false`. The orchestrator is found by its conversation
+(`thread_id: desk:<provider>:<session>` in the Command Desk config), then its current pane identity.
+Every tab is listed; tabs without a confirmed conversation read as "starting". `get_updates` and the
+"Since you last checked" block read the Desk's `turn-ends.jsonl` and the orchestrator ledger's
+Resolved / Recently done sections, with one cursor per MCP session (`Mcp-Session-Id`).
 
 Config: `~/.config/jev-voice/config.json` (listen, allowed_hosts, access team/AUD/emails, Desk
 URL, run root, Command Desk config, JSONL log). Voice rules: `~/.config/jev-voice/orchestrator.md`,

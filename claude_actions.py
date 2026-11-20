@@ -71,7 +71,11 @@ def parse_turns(chain):
                 continue
             turns.append({'id': row['uuid'], 'status': 'inProgress', 'startedAt': row.get('timestamp'), 'items': [
                 {'type': 'userMessage', 'content': [{'type': 'text', 'text': text}]}]})
-        elif kind == 'assistant' and turns:
+        elif kind == 'assistant':
+            if not turns:
+                # The bounded transcript window began inside a long turn; keep its ending observable.
+                turns.append({'id': row['uuid'], 'status': 'inProgress', 'startedAt': row.get('timestamp'),
+                              'items': [], 'partial': True})
             final = row.get('message', {}).get('stop_reason') == 'end_turn'
             if text:
                 turns[-1]['items'].append({'type': 'agentMessage', 'text': text,

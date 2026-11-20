@@ -1,5 +1,7 @@
 import base64
+import os
 from pathlib import Path
+import uuid
 import re
 import shlex
 import sys
@@ -91,7 +93,7 @@ class VoiceMCPBase(DisposableDesk):
         self.rules.write_text('- Test rule: never promise callbacks.\n')
         self.log = self.root / 'voice-log.jsonl'
         connector = voice_mcp.VoiceConnector(voice_mcp.Desk(f'http://127.0.0.1:{self.desk.server_port}'), self.run_root,
-                                             self.command_config, self.log, self.rules, ask_wait=10, poll=0.2)
+                                             self.command_config, self.log, self.rules, ask_wait=10, poll=0.2, turn_log=None)
         verifier = voice_mcp.AccessVerifier(self.issuer, AUD, [EMAIL])
         self.mcp = voice_mcp.make_server(connector, verifier, allowed_hosts=['voice.example.test'])
         threading.Thread(target=self.mcp.serve_forever, daemon=True).start()
@@ -116,15 +118,19 @@ class VoiceMCPBase(DisposableDesk):
         path = self.root / (name.replace(' ', '-') + '.input')
         return path.read_bytes() if path.exists() else b''
 
-    def post(self, body, token=None, host='voice.example.test', method='POST', port=None):
+    def post(self, body, token=None, host='voice.example.test', method='POST', port=None, session=None, with_headers=False):
         headers = {'Host': host, 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'}
+        if session:
+            headers['Mcp-Session-Id'] = session
         if token is not False:
             headers['Cf-Access-Jwt-Assertion'] = token or self.signer.token(self.issuer)
         data = json.dumps(body).encode() if method == 'POST' else None
         request = Request(f'http://127.0.0.1:{port or self.mcp.server_port}/', data=data, headers=headers, method=method)
         try:
-            with build_opener(ProxyHandler({})).open(request, timeout=60) as response:
+            with build_opener(ProxyHandler({})).open(request, timeout=90) as response:
                 raw = response.read()
+                if with_headers:
+                    return response.status, json.loads(raw) if raw else None, response.headers
                 return response.status, json.loads(raw) if raw else None
         except HTTPError as error:
             return error.code, json.loads(error.read() or b'null')
@@ -302,6 +308,34 @@ while True:
 '''
 
 
+FAKE_CODEX = r'''
+import ctypes, json, os, sys, tty
+if os.environ.get('FAKE_CODEX_NAMED') != '1':
+    os.environ['FAKE_CODEX_NAMED'] = '1'
+    os.execv(sys.executable, ['codex', os.path.abspath(__file__), *sys.argv[1:]])
+root = os.environ['FAKE_CODEX_ROOT']
+argv = sys.argv[1:]
+stuck = 'check_for_update_on_startup=false' not in argv
+if stuck:
+    open(os.path.join(root, f'nothread-{os.getpid()}'), 'w').close()
+else:
+    with open(os.path.join(root, 'codex-argv.json'), 'w') as stream:
+        json.dump(argv, stream)
+ctypes.CDLL(None).prctl(15, b'codex', 0, 0, 0)
+tty.setraw(0)
+def show(text):
+    os.write(1, b'\x1b[H\x1b[2J\x1b[3J' + text.replace('\n', '\r\n').encode())
+if stuck:
+    show('  Update available 0.169.0 -> 0.171.0\n> 1. Update now\n  2. Skip\n  enter continue · esc skip\n')
+else:
+    model = argv[argv.index('--model') + 1] if '--model' in argv else '?'
+    effort = next((a.split('=', 1)[1].strip('"') for a in argv if a.startswith('model_reasoning_effort=')), '?')
+    show('> ' + argv[-1][:60] + '\n\n  ' + model + ' ' + effort + ' · demo\n')
+while True:
+    data = os.read(0, 65536)
+'''
+
+
 class VoiceMCPSessionControl(VoiceMCPBase):
     """Milestone 2 tools against extra disposable panes that show captured Claude Code screens."""
 
@@ -313,6 +347,39 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         (self.workspaces / 'demo').mkdir(parents=True)
         test = self
 
+        def identity(pid, **kwargs):
+            stat = Path('/proc') / str(pid) / 'stat'
+            thread = None if (test.root / f'nothread-{pid}').exists() else str(uuid.UUID(int=int(pid)))
+            return {'process': str(pid) + ':' + stat.read_text().split()[21], 'thread_id': thread, 'tracking': 'synthetic'}
+        for target in ('server.process_identity', 'codex_actions.process_identity'):
+            mocked = patch(target, side_effect=identity)
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        fake = bin_dir / 'codex'
+        fake.write_text('#!' + sys.executable + '\n' + FAKE_CODEX)
+        fake.chmod(0o755)
+        tmux(self.socket, 'set-option', '-g', 'default-shell', '/bin/bash')
+        tmux(self.socket, 'set-environment', '-g', 'FAKE_CODEX_ROOT', str(self.root))
+        environment = patch.dict(os.environ, {'PATH': f"{bin_dir}:{os.environ['PATH']}", 'FAKE_CODEX_ROOT': str(self.root)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        probe = self.root / 'which-codex'
+        tmux(self.socket, 'new-window', '-d', '-t', 'tabs:', '-n', 'probe', f'command -v codex > {probe}')
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (probe.exists() and probe.read_text().strip()):
+            time.sleep(0.05)
+        self.assertEqual(probe.read_text().strip(), str(fake), 'tests must never reach the real codex binary')
+        self.codex_config = self.root / 'codex-config.toml'
+        self.codex_config.write_text('model = "gpt-6-astra"\nmodel_reasoning_effort = "medium"\n')
+        self.claude_settings = self.root / 'claude-settings.json'
+        self.claude_settings.write_text(json.dumps({'model': 'opus[1m]', 'effortLevel': 'high'}))
+        controller = tmux(self.socket, 'display-message', '-p', '-t', self.targets['Controller']['pane'], '#{pane_pid}')
+        self.orchestrator_thread = str(uuid.UUID(int=int(controller)))
+        self.command_config.write_text(json.dumps({'thread_id': 'desk:codex:' + self.orchestrator_thread,
+                                                   'agent_orchestrator': {'provider': 'codex', 'identity': '1:2:codex:stale-before-restart'}}))
+
         def activity(agent, thread=None):
             working = (test.root / ('working' + agent['pane_id'].replace('%', '-'))).exists()
             return {'state': 'working' if working else 'ready', 'turn_id': 'reply-' + str(agent.get('thread_id')),
@@ -320,6 +387,7 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         mocked = patch('agent_activity.AgentActivity.read', side_effect=activity)
         mocked.start()
         self.addCleanup(mocked.stop)
+        self.app.readback_preparation.activity = activity
 
         self.turns = {}
         def read_page(provider, thread_id, binding=None, before=None):
@@ -335,8 +403,8 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         connector = voice_mcp.VoiceConnector(voice_mcp.Desk(f'http://127.0.0.1:{self.desk.server_port}'), self.run_root,
                                              self.command_config, self.log, self.rules, ask_wait=10, poll=0.2,
                                              workspace_roots=[self.workspaces, self.root],
-                                             launch_defaults={'claude': {'model': 'opus', 'effort': 'high'},
-                                                              'codex': {'model': 'test-model', 'effort': 'high'}},
+                                             codex_config=self.codex_config, claude_settings=self.claude_settings,
+                                             turn_log=self.root / 'turn-ends.jsonl', confirm_seconds=3,
                                              unread_state=self.root / 'tmux-status.json', settle_seconds=4)
         return connector
 
@@ -349,9 +417,18 @@ class VoiceMCPSessionControl(VoiceMCPBase):
             self.addCleanup(self.control.shutdown)
             self.mcp_port = self.control.server_port
         status, body = self.post({'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call', 'params': {'name': name, 'arguments': arguments or {}}},
-                                 port=self.mcp_port)
+                                 port=self.mcp_port, session=getattr(self, 'session', None))
         self.assertEqual(status, 200, body)
         return body['result']
+
+    def new_conversation(self):
+        self.call('list_sessions')
+        status, body, headers = self.post({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
+            'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'claude-ai', 'version': '0'}}},
+            port=self.mcp_port, with_headers=True)
+        self.assertEqual(status, 200, body)
+        self.session = headers['Mcp-Session-Id']
+        return self.session
 
     def text(self, name, arguments=None, error=False):
         result = self.call(name, arguments)
@@ -387,7 +464,7 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         tools = {t['name']: t for t in body['result']['tools']}
         self.assertEqual(set(tools), {'get_briefing', 'list_sessions', 'get_session_tail', 'send_to_session', 'ask_orchestrator',
                                       'check_reply', 'get_session', 'get_history', 'respond_to_prompt', 'interrupt_session',
-                                      'start_session', 'close_session', 'what_needs_me'})
+                                      'start_session', 'close_session', 'what_needs_me', 'get_updates'})
         for name in ('respond_to_prompt', 'interrupt_session', 'start_session', 'close_session'):
             self.assertFalse(tools[name]['annotations']['readOnlyHint'], name)
         for name in ('get_session', 'get_history', 'what_needs_me'):
@@ -404,7 +481,8 @@ class VoiceMCPSessionControl(VoiceMCPBase):
             {'id': 't2', 'status': 'inProgress', 'items': [
                 {'type': 'userMessage', 'content': [{'type': 'text', 'text': voice_mcp.VOICE_PREFIX + 'Now touch it.'}]}]}]
         short = self.text('get_session', {'session': 'perm'})
-        self.assertIn('Perm is waiting for you.', short)
+        self.assertIn('Perm is finished, with a reply.', short)
+        self.assertIn('It is showing a permission prompt', short)
         self.assertIn('a permission prompt: "Do you want to proceed?"', short)
         self.assertIn('touch probe-file.txt', short)
         self.assertIn('1. Yes; 2. Yes, and always allow', short)
@@ -499,29 +577,153 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         self.assertIn('Closed Scratch.', self.text('close_session', {'session': 'scratch', 'confirm_name': 'scratch'}))
         self.assertNotIn(scratch['tab'], {t['id'] for t in self.app.observe()['tabs']})
 
-    def test_start_session_launches_then_sends_first_message(self):
-        launched = {}
-        def provider_command(settings, socket, run_dir, prompt=None):
-            launched.update(settings)
-            inner = 'exec -a codex ' + shlex.join([sys.executable, str(self.fixture), str(self.root / 'New-one.input'), '-', str(self.root), 'plain'])
-            return ['bash', '-c', inner]
-        with patch('agent_launch.provider_command', side_effect=provider_command), \
-                patch('agent_launch.validate_model_settings', return_value={}):
+    def test_start_session_passes_first_message_at_launch_with_requested_settings(self):
+        with patch('agent_launch.validate_model_settings', return_value={}):
             outside = self.text('start_session', {'name': 'X', 'workspace': '/etc', 'first_message': 'hi', 'provider': 'codex'}, error=True)
             self.assertIn('Nothing was started', outside)
             duplicate = self.text('start_session', {'name': 'notes', 'workspace': 'demo', 'first_message': 'hi', 'provider': 'codex'}, error=True)
             self.assertIn('already exists', duplicate)
-            self.assertEqual(launched, {})
-            message = 'Summarise the demo folder. Café ✓'
-            text = self.text('start_session', {'name': 'New one', 'workspace': 'demo', 'first_message': message, 'provider': 'codex'})
-        self.assertIn('Started New one (codex) in ' + str((self.workspaces / 'demo').resolve()), text)
-        self.assertIn('First message submitted, not done', text)
-        self.assertEqual(launched['cwd'], str((self.workspaces / 'demo').resolve()))
-        self.assertEqual((launched['model'], launched['effort']), ('test-model', 'high'))
-        self.assertIn(message.encode(), self.typed('New-one'))
-        self.assertIn('New one', self.text('list_sessions'))
+            for bad in ({'model': 'gpt-imaginary'}, {'effort': 'turbo'}, {'permissions': 'full'}):
+                self.assertIn('Nothing was started', self.text('start_session', {'name': 'Y', 'workspace': 'demo', 'first_message': 'hi',
+                                                                                 'provider': 'codex', **bad}, error=True))
+            self.assertIn('dash', self.text('start_session', {'name': 'Y', 'workspace': 'demo', 'first_message': '--help', 'provider': 'codex'}, error=True))
+            self.assertFalse((self.root / 'codex-argv.json').exists())
+            message = 'Summarise the demo folder. Café ✓ "quoted"'
+            text = self.text('start_session', {'name': 'New one', 'workspace': 'demo', 'first_message': message,
+                                               'provider': 'codex', 'effort': 'xhigh'})
+        self.assertIn('Started New one (codex, gpt-6-astra, xhigh effort', text)
+        self.assertIn('given to it at launch, word for word', text)
+        self.assertIn('The tab shows "gpt-6-astra xhigh"', text)
+        argv = json.loads((self.root / 'codex-argv.json').read_text())
+        self.assertEqual(argv[-1], message)
+        self.assertIn('check_for_update_on_startup=false', argv)
+        self.assertEqual(argv[argv.index('--model') + 1], 'gpt-6-astra')
+        self.assertIn('model_reasoning_effort="xhigh"', argv)
+        listed = self.text('list_sessions')
+        self.assertIn('New one (codex, ready)', listed)
+        self.assertNotIn(b'Summarise', self.typed('Controller'))
         phases = [r['phase'] for r in self.records('start_session')]
-        self.assertEqual(phases, ['attempt', 'launched', 'attempt', 'result'])
+        self.assertEqual(phases[-2:], ['attempt', 'result'])
+        self.assertNotIn('token', self.log.read_text())
+
+    def test_claude_launch_carries_permissions_and_defaults_from_logans_settings(self):
+        seen = {}
+        def issue(spec):
+            seen.update(spec['task'])
+            raise ValueError('stopped by test')
+        with patch.object(self.app.task_sessions, 'issue', side_effect=issue):
+            refused = self.text('start_session', {'name': 'Cal', 'workspace': 'demo', 'first_message': 'Read both calendars.',
+                                                  'permissions': 'full'})
+        self.assertIn('Not started: stopped by test', refused)
+        self.assertEqual({k: seen[k] for k in ('provider', 'model', 'effort', 'permission_mode')},
+                         {'provider': 'claude', 'model': 'opus', 'effort': 'high', 'permission_mode': 'bypassPermissions'})
+        self.assertEqual(seen['prompt'], 'Read both calendars.')
+
+    def test_tabs_without_a_confirmed_conversation_are_listed_not_hidden(self):
+        window = tmux(self.socket, 'new-window', '-d', '-P', '-F', '#{window_id}', '-t', 'tabs:', '-n', 'Stuck codex', 'exec codex')
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and 'Update available' not in tmux(self.socket, 'capture-pane', '-p', '-t', window):
+            time.sleep(0.05)
+        tmux(self.socket, 'new-window', '-d', '-t', 'tabs:', '-n', 'Plain shell', 'sh')
+        listed = self.text('list_sessions')
+        self.assertIn('Stuck codex (codex, starting: tab exists, conversation not confirmed yet)', listed)
+        self.assertIn('Plain shell (shell, no agent (running sh))', listed)
+        self.assertIn('Update available', self.text('get_session', {'session': 'stuck codex'}))
+        self.assertIn('no confirmed conversation yet', self.text('send_to_session', {'session': 'stuck codex', 'text': 'hi'}, error=True))
+        self.assertIn('Stuck codex is starting', self.text('what_needs_me'))
+        self.assertIn('Closed Stuck codex.', self.text('close_session', {'session': 'stuck codex', 'confirm_name': 'Stuck codex'}))
+
+    def test_orchestrator_is_found_by_conversation_after_a_restart(self):
+        rows, _ = self.connector().sessions()
+        target = self.connector().orchestrator(rows)
+        self.assertEqual(target['name'], 'Controller')
+        self.assertNotIn('stale', target['identity'])
+        self.assertIn('never closed', self.text('close_session', {'session': 'controller', 'confirm_name': 'Controller'}, error=True))
+        self.command_config.write_text(json.dumps({'thread_id': 'desk:codex:' + str(uuid.UUID(int=1))}))
+        self.assertIn('not open', self.text('ask_orchestrator', {'question': 'hello?'}, error=True))
+        self.assertEqual(self.typed('Controller'), b'')
+
+    def test_status_comes_from_the_desk_and_unknown_says_why(self):
+        target = self.open_pane('Odd')
+        def unknown(agent, thread=None):
+            return {'state': 'unknown', 'turn_id': None, 'source': 'claude_hooks',
+                    'reason': 'Claude lifecycle and latest transcript do not agree', 'observed_at': None}
+        with patch('agent_activity.AgentActivity.read', side_effect=unknown):
+            self.assertIn('Odd (codex, unknown (Claude lifecycle and latest transcript do not agree))', self.text('list_sessions'))
+            self.assertIn('Odd is unknown (Claude lifecycle and latest transcript do not agree).', self.text('get_session', {'session': 'odd'}))
+            self.assertIn('not working; nothing was interrupted', self.text('interrupt_session', {'session': 'odd'}))
+        self.assertEqual(self.typed('Odd'), b'')
+
+    def turn_end(self, name, pane, text):
+        """Drive the Desk's own readback poll: working, then finished with a reply."""
+        thread = str(uuid.UUID(int=int(tmux(self.socket, 'display-message', '-p', '-t', pane, '#{pane_pid}'))))
+        def history(agent):
+            return {'turns': [{'id': 'reply-' + agent['thread_id'], 'status': 'completed', 'items': [
+                {'type': 'agentMessage', 'phase': 'final_answer', 'text': text if agent['thread_id'] == thread else 'Other.'}]}]}
+        with patch('reply_watch.history', side_effect=history):
+            flag = self.root / ('working' + pane.replace('%', '-'))
+            flag.write_text('1')
+            self.app.readback_preparation.poll(self.app.readback_agents())
+            flag.unlink()
+            self.app.readback_preparation.poll(self.app.readback_agents())
+
+    def test_turn_ends_reach_each_conversation_once_with_resolved_items(self):
+        (self.run_root / 'orchestrator' / 'ledger.md').write_text(
+            '# Ledger\n## Recently done\n- Desk binding hook added.\n## Resolved (voice feed reads this)\n'
+            '- ask_orchestrator session not open: fixed 11-20; lasting fix in BRIEF-3.\n## Open\n- Something parked.\n')
+        feed = self.open_pane('Feed')
+        self.app.readback_preparation.poll(self.app.readback_agents())
+        self.turn_end('Feed', feed['pane'], '**QC finished.** 18 of 19 samples passed. Sample 7 failed depth.')
+        events = [json.loads(l) for l in (self.root / 'turn-ends.jsonl').read_text().splitlines()]
+        self.assertEqual([(e['label'], e['state']) for e in events if e['label'] == 'Feed'], [('Feed', 'ready')])
+        self.new_conversation()
+        first = self.call('list_sessions')['content']
+        digest = next(c['text'] for c in first if c['text'].startswith('Since you last checked'))
+        self.assertIn('Feed (codex) finished, with a reply', digest)
+        self.assertIn('QC finished. 18 of 19 samples passed.', digest)
+        self.assertIn('Resolved: ask_orchestrator session not open', digest)
+        self.assertLessEqual(len(digest), 900)
+        self.assertTrue(any('standing rules' in c['text'] for c in first))
+        again = self.call('list_sessions')['content']
+        self.assertEqual(len(again), 1, again)
+        self.turn_end('Feed', feed['pane'], 'Second pass done. All clear.')
+        later = self.call('list_sessions')['content']
+        self.assertEqual(len(later), 2, later)
+        self.assertIn('Second pass done.', later[1]['text'])
+        self.assertNotIn('Resolved:', later[1]['text'])
+        other = self.new_conversation()
+        fresh = self.call('get_session', {'session': 'feed'})['content']
+        self.assertIn('Second pass done.', fresh[1]['text'])
+        self.assertNotEqual(other, None)
+
+    def test_updates_cap_and_resolved_items_are_not_reraised(self):
+        (self.run_root / 'orchestrator' / 'ledger.md').write_text(
+            '## Resolved\n- ask_orchestrator session not open: fixed 11-20 by the orchestrator.\n')
+        now = time.time()
+        with (self.root / 'turn-ends.jsonl').open('w') as stream:
+            for number in range(30):
+                stream.write(json.dumps({'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now - 600 + number)),
+                                         'label': f'session {number}', 'provider': 'claude', 'state': 'ready',
+                                         'summary': f'Turn {number} done.'}) + '\n')
+        self.new_conversation()
+        content = self.call('list_sessions')['content']
+        digest = content[1]['text']
+        self.assertLessEqual(len(digest), 900)
+        self.assertIn('Resolved: ask_orchestrator', digest.split('\n')[1])
+        self.assertIn('session 29', digest.split('\n')[2])
+        self.assertIn('more: call get_updates', digest)
+        threads = self.run_root / 'orchestrator' / 'open-threads.md'
+        threads.write_text(threads.read_text() + '- ask_orchestrator says the session is not open again?\n')
+        updates = self.text('get_updates', {'since': '1h'})
+        self.assertTrue(updates.startswith('Updates'))
+        self.assertIn('Resolved: ask_orchestrator session not open', updates)
+        self.assertIn('[marked resolved: ask_orchestrator session not open', updates)
+        self.assertIn('session 0', updates)
+        self.assertLessEqual(len(updates), 2700)
+        quiet = self.text('get_updates')
+        self.assertTrue(quiet.startswith('Nothing new since this conversation last checked.'), quiet)
+        self.assertIn('Resolved: ask_orchestrator', quiet)
+        self.assertIn('hours', self.text('get_updates', {'since': 'yesterday'}, error=True))
 
     def test_what_needs_me_lists_waiting_unread_and_dated_items(self):
         perm = self.open_pane('Perm', 'permission.txt', 'prompt')
