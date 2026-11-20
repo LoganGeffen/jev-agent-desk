@@ -803,20 +803,20 @@ class VoiceConnector:
                 continue
             for fact in brief.get('facts', []):
                 text = (fact.get('text') or '').strip()
-                dates = [d for d in item_dates(text, today) if today - 86400 <= d <= today + 3 * 86400]
-                if dates:
-                    soon.append((min(dates), f'{scope}: {clip(text, 260)}'))
+                dates = item_dates(text, today)[:1]
+                if dates and today - 86400 <= dates[0] <= today + 3 * 86400:
+                    soon.append((dates[0], f'{scope}: {clip(text, 200)}'))
                 elif DECISION.search(text):
                     decisions.append(f'{scope}: {clip(text, 200)}')
         if soon:
-            parts.insert(0, 'Next 72 hours (from analyst briefs; verify): ' + ' | '.join(t for _, t in sorted(soon)[:6]))
+            parts.insert(0, 'Next 72 hours (from analyst briefs; verify): ' + ' | '.join(t for _, t in sorted(soon)[:4]))
         if decisions:
-            parts.append('Pending decisions in the briefs: ' + ' | '.join(decisions[:5]))
+            parts.append('Pending decisions in the briefs: ' + ' | '.join(decisions[:3]))
         try:
             text = (self.run_root / 'orchestrator' / 'open-threads.md').read_text()
             lines = [l.strip()[2:] for l in text.splitlines() if l.strip().startswith('- ')]
             if lines:
-                parts.append('Open threads: ' + ' | '.join(clip(l, 160) for l in lines[:6]))
+                parts.append('Open threads: ' + ' | '.join(clip(l, 120) for l in lines[:4]))
         except OSError:
             pass
         return '\n\n'.join(parts) or 'Nothing found.'
