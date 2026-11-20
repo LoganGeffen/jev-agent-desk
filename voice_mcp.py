@@ -152,6 +152,16 @@ class Desk:
             raise DeskError(value.get('error') or f'Desk HTTP {status}')
         return value
 
+    def post(self, path, body, timeout=20):
+        """For reads and refusable requests only: a lost connection is reported, never retried."""
+        try:
+            status, value = self.call(path, body, timeout=timeout)
+        except (OSError, ValueError) as error:
+            raise DeskError(f'Desk unavailable ({type(error).__name__})') from None
+        if status != 200:
+            raise DeskError(value.get('error') or f'Desk HTTP {status}')
+        return value
+
 
 def words(text):
     return re.sub(r'[^0-9a-z]+', ' ', text.casefold()).split()
@@ -177,11 +187,127 @@ def spoken_part(text):
     return None
 
 
+OPTION = re.compile(r'^(\s*)(?:([❯›>])\s*)?(\d{1,2})[.)]\s+(\S.*?)\s*$')
+RULE = re.compile(r'^\s*[─━═]{6,}\s*$')
+DASHES = re.compile(r'^\s*[╌┄┈\-]{6,}\s*$')
+PROMPT_CUE = re.compile(r'esc to cancel|\(esc\)|enter to select|to navigate', re.I)
+FREE_TEXT = re.compile(r'^(type something|other|chat about this)\b', re.I)
+MONTHS = {m: i + 1 for i, m in enumerate(('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'))}
+DATED = re.compile(r'\b(today|tomorrow|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b)', re.I)
+DECISION = re.compile(r'\b(decide|decision|approv|await|reply|respond|confirm|due|choose|chosen|review|sign)', re.I)
+
+
+def find_prompt(screen):
+    """A Claude Code permission prompt or multiple-choice question shown at the bottom of a pane, or None."""
+    lines = [re.sub(r'^[│┃|]|[\s│┃|]+$', '', line) for line in (screen or '').splitlines()]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    region = lines[-45:]
+    found = [(index, OPTION.match(line)) for index, line in enumerate(region)]
+    found = [(index, match) for index, match in found if match]
+    block = []
+    for index, match in reversed(found):
+        number = int(match.group(3))
+        if block and number != block[0]['number'] - 1:
+            break
+        block.insert(0, {'index': index, 'number': number, 'label': match.group(4), 'selected': bool(match.group(2)),
+                         'indent': len(match.group(1)) + (2 if not match.group(2) else 0)})
+        if number == 1:
+            break
+    if len(block) < 2 or block[0]['number'] != 1 or not any(item['selected'] for item in block):
+        return None
+    first = block[0]['index']
+    if not PROMPT_CUE.search('\n'.join([line for line in region[first:] if line.strip()][-2:])):
+        return None
+    for position, item in enumerate(block):
+        stop = block[position + 1]['index'] if position + 1 < len(block) else len(region)
+        detail = []
+        for line in region[item['index'] + 1:stop]:
+            if not line.strip() or RULE.match(line) or PROMPT_CUE.search(line):
+                break
+            detail.append(line.strip())
+        item['detail'] = ' '.join(detail)
+    question, context = '', []
+    for line in reversed(region[:first]):
+        if RULE.match(line):
+            break
+        if not line.strip() or DASHES.match(line) or line.strip().startswith('Tip:'):
+            continue
+        if not question:
+            question = line.strip()
+        else:
+            context.insert(0, line.strip())
+    options = [{key: item[key] for key in ('number', 'label', 'detail', 'selected')} for item in block]
+    kind = 'permission' if re.search(r'do you want|proceed|allow|permission', question, re.I) else 'question'
+    return {'kind': kind, 'question': question, 'context': '\n'.join(context)[-400:], 'options': options}
+
+
+def describe_prompt(prompt):
+    head = 'a permission prompt' if prompt['kind'] == 'permission' else 'a question'
+    out = f"{head}: \"{prompt['question']}\""
+    if prompt['context']:
+        out += f"\nAbout: {prompt['context']}"
+    return out + '\nOptions: ' + '; '.join(f"{o['number']}. {o['label']}" + (f" ({clip(o['detail'], 120)})" if o['detail'] else '')
+                                         for o in prompt['options']) + '.'
+
+
+def prompt_signature(prompt):
+    return None if prompt is None else (prompt['question'], tuple(option['label'] for option in prompt['options']))
+
+
+def message_text(item):
+    content = item.get('content')
+    if isinstance(content, list):
+        return '\n'.join(part.get('text', '') for part in content if isinstance(part, dict) and part.get('type') == 'text').strip()
+    return (item.get('text') if isinstance(item.get('text'), str) else content if isinstance(content, str) else '').strip()
+
+
+def user_label(text):
+    if text.startswith(VOICE_PREFIX.strip()):
+        return 'Logan (by voice)', text[len(VOICE_PREFIX.strip()):].strip()
+    if text.startswith(('Another Claude session sent a message', '<agent-message', 'This session is being continued')):
+        return 'Not Logan (system or another session)', text
+    return 'Logan', text
+
+
+def clip(text, limit):
+    text = text.strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + ' …(shortened)'
+
+
+def item_dates(text, today):
+    found = []
+    for match in DATED.finditer(text):
+        word = match.group(1).casefold()
+        if word == 'today':
+            found.append(today)
+        elif word == 'tomorrow':
+            found.append(today + 86400)
+        else:
+            month, day = MONTHS[match.group(2).casefold()[:3]], int(match.group(3))
+            year = time.gmtime(today).tm_year
+            try:
+                stamp = time.mktime((year, month, day, 12, 0, 0, 0, 0, -1))
+            except (OverflowError, ValueError):
+                continue
+            if stamp < today - 180 * 86400:
+                stamp = time.mktime((year + 1, month, day, 12, 0, 0, 0, 0, -1))
+            found.append(stamp)
+    return found
+
+
 class VoiceConnector:
-    def __init__(self, desk, run_root, command_config, log_path, rules_path, ask_wait=20, poll=1.0, clock=time.time):
+    def __init__(self, desk, run_root, command_config, log_path, rules_path, ask_wait=20, poll=1.0, clock=time.time,
+                 workspace_roots=('/home/logan/projects', '/home/logan'), launch_defaults=None, unread_state=None,
+                 settle_seconds=6):
         self.desk, self.run_root = desk, Path(run_root)
         self.command_config, self.log_path, self.rules_path = Path(command_config), Path(log_path), Path(rules_path)
         self.ask_wait, self.poll, self.clock = ask_wait, poll, clock
+        self.workspace_roots = [Path(root).expanduser().resolve() for root in workspace_roots]
+        self.launch_defaults = launch_defaults or {'claude': {'model': 'opus', 'effort': 'high'},
+                                                   'codex': {'model': 'gpt-5.6-sol', 'effort': 'high'}}
+        self.unread_state = Path(unread_state).expanduser() if unread_state else None
+        self.settle_seconds = settle_seconds
         self.lock = threading.Lock()
         self.conversations = {}
 
@@ -355,6 +481,346 @@ class VoiceConnector:
         notice = next((n for n in reversed(state.get('reply_notices', [])) if n.get('request_id', '').startswith(reference)), None)
         return self.render_reply(reference, notice, 'The session')
 
+    # ---- milestone 2: run sessions from the phone ---------------------------
+    def view(self, target):
+        """The pane as the Desk sees it now, plus its screen, without changing Logan's selection."""
+        state = self.desk.get('/api/state?' + urlencode({'tab': target['tab'], 'pane': target['pane']}))
+        tab = next((t for t in state.get('tabs', []) if t['id'] == target['tab']), None)
+        pane = next((p for p in (tab or {}).get('panes', []) if p['id'] == target['pane']), None)
+        if pane is None or pane.get('identity') != target['identity']:
+            raise DeskError(f"{target['name']} changed or closed since it was looked up. Nothing was done.")
+        return pane, state.get('terminal', '')
+
+    def effect(self, path, body, timeout=20):
+        """One attempt at a Desk write. Returns (ok, value, uncertain); never retried."""
+        try:
+            status, value = self.desk.call(path, body, timeout=timeout)
+        except (OSError, ValueError) as error:
+            return False, {'error': f'Desk connection lost ({type(error).__name__})'}, True
+        return status == 200, value if isinstance(value, dict) else {}, status not in (200, 400, 404, 409)
+
+    @staticmethod
+    def state_words(state, prompt):
+        if prompt:
+            return 'waiting for you'
+        return {'working': 'working', 'ready': 'finished, with a reply', 'idle': 'idle', 'needs_you': 'stopped and needs you',
+                'stopped': 'stopped (interrupted)', 'failed': 'stopped after an error'}.get(state, state or 'unknown')
+
+    def history_page(self, target, before=None):
+        body = {key: target[key] for key in ('tab', 'pane', 'identity')}
+        if before:
+            body['before'] = before
+        return self.desk.post('/api/history', body, timeout=30)
+
+    @staticmethod
+    def turn_parts(turn):
+        user = next((message_text(i) for i in turn.get('items', []) if i.get('type') == 'userMessage' and message_text(i)), '')
+        reply = next((i.get('text', '').strip() for i in reversed(turn.get('items', []))
+                      if i.get('type') == 'agentMessage' and (i.get('text') or '').strip()), '')
+        return user, reply
+
+    def get_session(self, args):
+        target, _ = self.resolve(args.get('session'))
+        full = args.get('full') is True
+        pane, screen = self.view(target)
+        prompt = find_prompt(screen)
+        out = f"{target['name']} is {self.state_words(pane.get('state'), prompt)}."
+        if prompt:
+            out += '\nIt is waiting on ' + describe_prompt(prompt)
+        last_user = last_reply = ''
+        try:
+            turns = self.history_page(target).get('turns', [])
+        except DeskError as error:
+            turns, out = [], out + f'\nTranscript unavailable: {error}.'
+        for turn in reversed(turns):
+            user, reply = self.turn_parts(turn)
+            last_user, last_reply = last_user or user, last_reply or reply
+            if last_user and last_reply:
+                break
+        if last_user:
+            who, text = user_label(last_user)
+            out += f"\nLast message to it, from {who}:\n{clip(text, 1200 if full else 300)}"
+        if last_reply:
+            out += f"\nIts last reply (session text, not Logan's words):\n{clip(last_reply, 4000 if full else 600)}"
+        elif turns:
+            out += '\nNo reply text in its transcript yet.'
+        return out
+
+    def get_history(self, args):
+        target, _ = self.resolve(args.get('session'))
+        cursor = args.get('before')
+        desk_before, end = None, None
+        if cursor:
+            try:
+                desk_before, end = json.loads(b64url(str(cursor)))
+            except (ValueError, TypeError):
+                raise DeskError('That history reference is not valid; start again without one.') from None
+        page = self.history_page(target, desk_before)
+        turns = page.get('turns', [])
+        end = len(turns) if end is None else min(int(end), len(turns))
+        chunks, used, start = [], 0, end
+        while start > 0 and len(chunks) < 5:
+            user, reply = self.turn_parts(turns[start - 1])
+            who, text = user_label(user) if user else ('Logan', '')
+            chunk = (f"{who}: {clip(text, 300)}\n" if text else '') + (f"Session: {clip(reply, 600)}" if reply else 'Session: (no reply text)')
+            if chunks and used + len(chunk) > 3500:
+                break
+            chunks.insert(0, chunk)
+            used += len(chunk)
+            start -= 1
+        if not chunks:
+            return f"No older turns for {target['name']}."
+        nxt = [desk_before, start] if start > 0 else [page['before'], None] if page.get('before') else None
+        out = f"{target['name']}, oldest first:\n\n" + '\n\n'.join(chunks)
+        if nxt:
+            out += '\n\nFor older turns call get_history again with before=' + base64.urlsafe_b64encode(json.dumps(nxt).encode()).decode().rstrip('=')
+        else:
+            out += '\n\nThat is the start of this conversation.'
+        return out
+
+    def respond_to_prompt(self, args):
+        option = str(args.get('option', '')).strip()
+        if not option:
+            raise DeskError('Say which option.')
+        target, _ = self.resolve(args.get('session'))
+        _, screen = self.view(target)
+        prompt = find_prompt(screen)
+        if prompt is None:
+            raise DeskError(f"{target['name']} is not showing a prompt right now. Nothing was sent.")
+        if option.isdigit():
+            chosen = [o for o in prompt['options'] if o['number'] == int(option)]
+        else:
+            query = words(option)
+            chosen = [o for o in prompt['options'] if words(o['label']) == query]
+            if not chosen:
+                chosen = [o for o in prompt['options'] if query and words(o['label'])[:len(query)] == query]
+        listed = '; '.join(f"{o['number']}. {o['label']}" for o in prompt['options'])
+        if len(chosen) != 1:
+            raise DeskError(f'"{option}" is not exactly one of the shown options ({listed}). Nothing was sent.')
+        chosen = chosen[0]
+        if chosen['number'] > 9:
+            raise DeskError('Options above 9 cannot be chosen by key. Nothing was sent.')
+        again, _ = self.resolve(target['name'])
+        _, screen = self.view(again)
+        if again['identity'] != target['identity'] or prompt_signature(find_prompt(screen)) != prompt_signature(prompt):
+            raise DeskError(f"{target['name']}'s prompt changed before answering. Nothing was sent.")
+        request_id = str(uuid.uuid4())
+        self.log(kind='respond_to_prompt', phase='attempt', request_id=request_id, target=target['name'],
+                 identity=target['identity'], question=prompt['question'], option=chosen['number'], label=chosen['label'])
+        ok, value, uncertain = self.effect('/api/input', {'tab': target['tab'], 'pane': target['pane'],
+                                                          'identity': target['identity'], 'text': str(chosen['number'])})
+        outcome = 'not_sent'
+        if ok or uncertain:
+            outcome = 'uncertain'
+            deadline = self.clock() + self.settle_seconds
+            while True:
+                try:
+                    _, screen = self.view(target)
+                    if prompt_signature(find_prompt(screen)) != prompt_signature(prompt):
+                        outcome = 'answered'
+                        break
+                except DeskError:
+                    break
+                if self.clock() >= deadline:
+                    break
+                time.sleep(min(self.poll, 0.5))
+        self.log(kind='respond_to_prompt', phase='result', request_id=request_id, target=target['name'], outcome=outcome,
+                 error=value.get('error'))
+        if outcome == 'answered':
+            extra = ' That option asks for typed text; finish it in the session.' if FREE_TEXT.match(chosen['label']) else ''
+            return f"Answered {target['name']}'s prompt with {chosen['number']}. {chosen['label']}. The prompt is gone; that is not task completion.{extra}"
+        if outcome == 'uncertain':
+            return f"Whether {target['name']} took option {chosen['number']} is uncertain: the prompt did not clearly clear. Not retried; check the session."
+        return f"Not sent to {target['name']}: {value.get('error') or 'the Desk refused it'}."
+
+    def interrupt_session(self, args):
+        target, _ = self.resolve(args.get('session'))
+        pane, screen = self.view(target)
+        prompt = find_prompt(screen)
+        running = pane.get('state') == 'working' or bool(re.search(r'(?im)\besc to interrupt\b', '\n'.join(screen.splitlines()[-8:])))
+        if not running and not prompt:
+            return f"{target['name']} is not working; nothing was interrupted."
+        request_id = str(uuid.uuid4())
+        self.log(kind='interrupt_session', phase='attempt', request_id=request_id, target=target['name'], identity=target['identity'])
+        ok, value, uncertain = self.effect('/api/input', {'tab': target['tab'], 'pane': target['pane'],
+                                                          'identity': target['identity'], 'key': 'Escape'})
+        outcome = 'not_sent'
+        if ok or uncertain:
+            outcome = 'uncertain'
+            deadline = self.clock() + self.settle_seconds
+            while True:
+                try:
+                    pane, screen = self.view(target)
+                    still = pane.get('state') == 'working' or re.search(r'(?im)\besc to interrupt\b', '\n'.join(screen.splitlines()[-8:]))
+                    if not still and (prompt is None or prompt_signature(find_prompt(screen)) != prompt_signature(prompt)):
+                        outcome = 'stopped'
+                        break
+                except DeskError:
+                    break
+                if self.clock() >= deadline:
+                    break
+                time.sleep(min(self.poll, 0.5))
+        self.log(kind='interrupt_session', phase='result', request_id=request_id, target=target['name'], outcome=outcome,
+                 error=value.get('error'))
+        if outcome == 'stopped':
+            return f"Stopped {target['name']}'s current turn. The session stays open."
+        if outcome == 'uncertain':
+            return f"Escape reached {target['name']}, but it is not confirmed stopped. Not retried; check the session."
+        return f"Not interrupted: {value.get('error') or 'the Desk refused it'}."
+
+    def workspace(self, value):
+        if not isinstance(value, str) or not value.strip():
+            raise DeskError('Say which folder to work in.')
+        raw = Path(value.strip()).expanduser()
+        candidates = [raw] if raw.is_absolute() else [root / raw for root in self.workspace_roots]
+        for candidate in candidates:
+            path = candidate.resolve()
+            if path.is_dir() and any(path == root or root in path.parents for root in self.workspace_roots):
+                return path
+        raise DeskError(f'No folder "{value}" under ' + ' or '.join(str(r) for r in self.workspace_roots) + '. Nothing was started.')
+
+    def start_session(self, args):
+        name, first = args.get('name'), args.get('first_message')
+        provider = args.get('provider') or 'claude'
+        if provider not in self.launch_defaults:
+            raise DeskError('Provider must be claude or codex.')
+        if not isinstance(name, str) or not name.strip() or len(name) > 80 or any(ord(c) < 32 for c in name):
+            raise DeskError('Give the new session a short name.')
+        if not isinstance(first, str) or not first.strip():
+            raise DeskError('Say what the new session should do first.')
+        name = name.strip()
+        folder = self.workspace(args.get('workspace'))
+        rows, _ = self.sessions()
+        if any(words(row['name']) == words(name) for row in rows):
+            raise DeskError(f'A session named {name} already exists. Choose another name. Nothing was started.')
+        try:
+            source = next(r for r in rows if r['identity'] == self.orchestrator_identity())
+        except (DeskError, StopIteration):
+            source = rows[0] if rows else None
+        if source is None:
+            raise DeskError('No open session to launch from. Nothing was started.')
+        state = self.desk.get('/api/state')
+        group = next((t.get('group_id') for t in state.get('tabs', []) if t['id'] == source['tab']), None)
+        request_id = str(uuid.uuid4())
+        overrides = {'provider': provider, 'cwd': str(folder), **self.launch_defaults[provider]}
+        self.log(kind='start_session', phase='attempt', request_id=request_id, name=name, workspace=str(folder),
+                 provider=provider, text=first)
+        ok, value, uncertain = self.effect('/api/actions', {
+            'request_id': request_id, 'operation': 'launch',
+            'target': {key: source[key] for key in ('tab', 'pane', 'identity')},
+            'arguments': {'overrides': overrides, 'name': name, **({'group_id': group} if group else {})}}, timeout=60)
+        launched = ok and value.get('ok') and value.get('status') == 'completed' and value.get('identity')
+        if not launched:
+            uncertain = uncertain or value.get('status') == 'uncertain'
+            self.log(kind='start_session', phase='result', request_id=request_id, name=name,
+                     outcome='uncertain' if uncertain else 'not_started', error=value.get('error'))
+            if uncertain:
+                return (f'Starting {name} is uncertain: {value.get("error") or "no confirmation"}. A tab may exist. '
+                        'Not retried, and the first message was not sent.')
+            return f'Not started: {value.get("error") or "the Desk refused it"}.'
+        self.log(kind='start_session', phase='launched', request_id=request_id, name=name, identity=value['identity'])
+        target = {'name': name, 'tab': value['tab'], 'pane': value['pane'], 'identity': value['identity']}
+        sent_id, outcome, error = self.deliver(target, first, 'start_session')
+        started = f"Started {name} ({provider}) in {folder}. "
+        if outcome == 'sent':
+            return started + f'First message submitted, not done. Reference {sent_id[:8]}.'
+        if outcome == 'uncertain':
+            return started + f'Delivery of the first message is uncertain and was not retried. Reference {sent_id[:8]}.'
+        return started + f"The first message was not sent: {error or 'the Desk refused it'}. Send it with send_to_session."
+
+    def close_session(self, args):
+        target, state = self.resolve(args.get('session'))
+        tab = next(t for t in state.get('tabs', []) if t['id'] == target['tab'])
+        confirm = args.get('confirm_name')
+        if not isinstance(confirm, str) or confirm.strip().casefold() != tab['name'].strip().casefold():
+            raise DeskError(f'To close, confirm_name must be exactly the tab name "{tab["name"]}". Nothing was closed.')
+        try:
+            orchestrator = self.orchestrator_identity()
+        except DeskError:
+            orchestrator = None
+        identities = {pane['id']: pane['identity'] for pane in tab.get('panes', [])}
+        if orchestrator in identities.values():
+            raise DeskError('That is the orchestrator tab; it is never closed from here.')
+        busy = [p for p in tab.get('panes', []) if p.get('agent') and p.get('state') in ('working', 'unknown', None)]
+        if busy:
+            raise DeskError(f"{tab['name']} is working (or its state is unknown). Interrupt it or wait. Nothing was closed.")
+        request_id = str(uuid.uuid4())
+        self.log(kind='close_session', phase='attempt', request_id=request_id, target=tab['name'], identities=identities)
+        ok, value, uncertain = self.effect('/api/tabs/close', {'tab': tab['id'], 'identities': identities})
+        outcome = 'closed' if ok else 'uncertain' if uncertain else 'not_closed'
+        if ok:
+            try:
+                if any(t['id'] == tab['id'] for t in self.desk.get('/api/state').get('tabs', [])):
+                    outcome = 'uncertain'
+            except DeskError:
+                outcome = 'uncertain'
+        self.log(kind='close_session', phase='result', request_id=request_id, target=tab['name'], outcome=outcome, error=value.get('error'))
+        if outcome == 'closed':
+            return f"Closed {tab['name']}. Its conversation transcript is kept and can be resumed."
+        if outcome == 'uncertain':
+            return f"Closing {tab['name']} is uncertain. Not retried; check the Desk."
+        return f"Not closed: {value.get('error') or 'the Desk refused it'}."
+
+    def what_needs_me(self, args):
+        parts, waiting, finished = [], [], []
+        try:
+            rows, _ = self.sessions()
+        except DeskError as error:
+            rows = []
+            parts.append(f'Live session state unavailable: {error}.')
+        unread = None
+        if self.unread_state:
+            try:
+                unread = json.loads(self.unread_state.read_text())
+            except (OSError, ValueError):
+                unread = None
+        for row in rows:
+            try:
+                pane, screen = self.view(row)
+            except DeskError:
+                continue
+            prompt = find_prompt(screen)
+            if prompt:
+                waiting.append(f"{row['name']} is waiting on " + describe_prompt(prompt).replace('\n', ' '))
+            elif pane.get('state') == 'needs_you':
+                waiting.append(f"{row['name']} stopped and needs you")
+            elif pane.get('state') == 'ready':
+                key = f"{pane.get('provider')}:{pane.get('thread_id')}"
+                if unread is None or (unread.get(key) or {}).get('unread'):
+                    finished.append(row['name'])
+        if waiting:
+            parts.append('Waiting on you: ' + ' | '.join(waiting))
+        if finished:
+            parts.append(('Unread finished replies: ' if unread is not None else 'Finished with a reply: ') + ', '.join(finished) + '.')
+        if rows and not waiting and not finished:
+            parts.append('No session is waiting on you.')
+        today = self.clock()
+        soon, decisions = [], []
+        for scope in ('work', 'personal', 'jev'):
+            try:
+                brief = json.loads((self.run_root / 'working-memory' / f'{scope}-brief.json').read_text())
+            except (OSError, ValueError):
+                continue
+            for fact in brief.get('facts', []):
+                text = (fact.get('text') or '').strip()
+                dates = [d for d in item_dates(text, today) if today - 86400 <= d <= today + 3 * 86400]
+                if dates:
+                    soon.append((min(dates), f'{scope}: {clip(text, 260)}'))
+                elif DECISION.search(text):
+                    decisions.append(f'{scope}: {clip(text, 200)}')
+        if soon:
+            parts.insert(0, 'Next 72 hours (from analyst briefs; verify): ' + ' | '.join(t for _, t in sorted(soon)[:6]))
+        if decisions:
+            parts.append('Pending decisions in the briefs: ' + ' | '.join(decisions[:5]))
+        try:
+            text = (self.run_root / 'orchestrator' / 'open-threads.md').read_text()
+            lines = [l.strip()[2:] for l in text.splitlines() if l.strip().startswith('- ')]
+            if lines:
+                parts.append('Open threads: ' + ' | '.join(clip(l, 160) for l in lines[:6]))
+        except OSError:
+            pass
+        return '\n\n'.join(parts) or 'Nothing found.'
+
     @staticmethod
     def render_reply(request_id, notice, who):
         if notice is None:
@@ -383,13 +849,34 @@ TOOLS = [
      schema({'question': {'type': 'string'}, 'wait_seconds': {'type': 'integer', 'minimum': 0, 'maximum': 25}}, ['question'])),
     ('check_reply', 'Check whether a reply has arrived for an earlier send or question, by its reference.',
      schema({'reference': {'type': 'string'}}, ['reference'])),
+    ('get_session', 'One session from its transcript: working, ready or waiting for Logan; his last message; its last reply; '
+     'and, if waiting, the exact prompt and options. Short by default; full=true for a longer reply text.',
+     schema({'session': SESSION, 'full': {'type': 'boolean', 'description': 'Longer reply (up to ~4000 characters), for text mode.'}}, ['session'])),
+    ('get_history', 'Older turns of one session, a page at a time, oldest first. Pass the given "before" value for the next older page.',
+     schema({'session': SESSION, 'before': {'type': 'string'}}, ['session'])),
+    ('respond_to_prompt', 'Answer the permission prompt or multiple-choice question a session is showing right now. Read the '
+     'options back to Logan and use only the one he chose (number or exact label). Never retried.',
+     schema({'session': SESSION, 'option': {'type': 'string', 'description': 'The option number or its label as shown.'}}, ['session', 'option'])),
+    ('interrupt_session', 'Stop a session\'s current turn (like pressing Esc). Confirm with Logan first. The session stays open.',
+     schema({'session': SESSION}, ['session'])),
+    ('start_session', 'Open a new agent tab in a folder and give it a first message once its conversation is confirmed.',
+     schema({'name': {'type': 'string', 'description': 'Short tab name.'},
+             'workspace': {'type': 'string', 'description': 'Existing folder: a name under ~/projects (e.g. "cannamatrix") or an absolute path under /home/logan.'},
+             'first_message': {'type': 'string', 'description': 'Logan\'s first instruction, verbatim.'},
+             'provider': {'type': 'string', 'enum': ['claude', 'codex']}}, ['name', 'workspace', 'first_message'])),
+    ('close_session', 'Close a session\'s tab. Confirm with Logan first; confirm_name must equal the tab name. Refuses working '
+     'sessions and the orchestrator. The transcript is kept.',
+     schema({'session': SESSION, 'confirm_name': {'type': 'string'}}, ['session', 'confirm_name'])),
+    ('what_needs_me', 'What is waiting on Logan: sessions with prompts or unread finished replies, items due in the next 72 hours, '
+     'pending decisions and open threads.', schema({})),
 ]
-WRITES = {'send_to_session', 'ask_orchestrator'}
+WRITES = {'send_to_session', 'ask_orchestrator', 'respond_to_prompt', 'interrupt_session', 'start_session', 'close_session'}
+DESTRUCTIVE = {'interrupt_session', 'close_session'}
 
 
 def tool_list():
     return [{'name': name, 'description': description, 'inputSchema': input_schema,
-             'annotations': {'readOnlyHint': name not in WRITES, 'destructiveHint': False,
+             'annotations': {'readOnlyHint': name not in WRITES, 'destructiveHint': name in DESTRUCTIVE,
                              'idempotentHint': name not in WRITES, 'openWorldHint': False}}
             for name, description, input_schema in TOOLS]
 
@@ -404,7 +891,7 @@ def handle(connector, who, message):
         version = params.get('protocolVersion')
         result = {'protocolVersion': version if version in PROTOCOLS else PROTOCOLS[1],
                   'capabilities': {'tools': {'listChanged': False}},
-                  'serverInfo': {'name': 'jev_voice', 'version': '0.1.0'}, 'instructions': connector.instructions()}
+                  'serverInfo': {'name': 'jev_voice', 'version': '0.2.0'}, 'instructions': connector.instructions()}
     elif method == 'ping':
         result = {}
     elif method == 'tools/list':
@@ -504,7 +991,10 @@ def main(argv=None):
     connector = VoiceConnector(Desk(config['desk_url']), Path(config['run_root']).expanduser(),
                                Path(config['command_config']).expanduser(), Path(config['log']).expanduser(),
                                Path(config.get('rules', '~/.config/jev-voice/orchestrator.md')).expanduser(),
-                               ask_wait=config.get('ask_wait_seconds', 20))
+                               ask_wait=config.get('ask_wait_seconds', 20),
+                               workspace_roots=config.get('workspace_roots', ('/home/logan/projects', '/home/logan')),
+                               launch_defaults=config.get('launch_defaults'),
+                               unread_state=config.get('unread_state', '~/.local/state/jev-agent-desk/tmux-status.json'))
     host, port = config.get('listen', '127.0.0.1:54540').rsplit(':', 1)
     if host not in ('127.0.0.1', 'localhost'):
         parser.error('listen must be loopback')

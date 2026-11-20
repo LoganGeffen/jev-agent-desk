@@ -1302,6 +1302,19 @@ wording, identity checks, no-retry and reply observation are the Desk's own. `as
 targets the identity in the Command Desk config's `agent_orchestrator`. Tools: `get_briefing`,
 `list_sessions`, `get_session_tail`, `send_to_session`, `ask_orchestrator`, `check_reply`.
 
+Session control (all through existing Desk APIs, each write attempted once and logged):
+`get_session` (state, last message and reply from `/api/history`, plus any permission prompt or
+question parsed from the bottom of the pane), `get_history` (paged older turns),
+`respond_to_prompt` (presses the number of a displayed option via `/api/input` after
+re-confirming pane identity and the same prompt; success only when the prompt clears),
+`interrupt_session` (Escape via `/api/input`, only while working or prompting), `start_session`
+(`/api/actions` launch with a `cwd` under the allowed workspace roots, then the first message via
+`/api/request` once the Desk confirms the conversation), `close_session` (`/api/tabs/close`; needs
+the exact tab name, refuses working tabs and the orchestrator) and `what_needs_me` (prompts,
+unread finished replies from the tmux-status state, next-72-hour brief items, open threads).
+Optional config: `workspace_roots`, `launch_defaults` (per-provider model and effort),
+`unread_state`.
+
 Config: `~/.config/jev-voice/config.json` (listen, allowed_hosts, access team/AUD/emails, Desk
 URL, run root, Command Desk config, JSONL log). Voice rules: `~/.config/jev-voice/orchestrator.md`,
 added to server instructions and to the first tool reply of each conversation.
