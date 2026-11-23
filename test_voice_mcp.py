@@ -399,8 +399,8 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         mocked.start()
         self.addCleanup(mocked.stop)
 
-    def connector(self):
-        connector = voice_mcp.VoiceConnector(voice_mcp.Desk(f'http://127.0.0.1:{self.desk.server_port}'), self.run_root,
+    def connector(self, connector_type=voice_mcp.VoiceConnector):
+        connector = connector_type(voice_mcp.Desk(f'http://127.0.0.1:{self.desk.server_port}'), self.run_root,
                                              self.command_config, self.log, self.rules, ask_wait=10, poll=0.2,
                                              workspace_roots=[self.workspaces, self.root],
                                              codex_config=self.codex_config, claude_settings=self.claude_settings,
@@ -576,6 +576,37 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         self.assertTrue({scratch['tab'], busy['tab'], self.targets['Controller']['tab']} <= open_tabs)
         self.assertIn('Closed Scratch.', self.text('close_session', {'session': 'scratch', 'confirm_name': 'scratch'}))
         self.assertNotIn(scratch['tab'], {t['id'] for t in self.app.observe()['tabs']})
+
+    def test_local_orchestrator_controls_only_verified_other_sessions(self):
+        from sessions_mcp import SessionConnector
+
+        connector = self.connector(SessionConnector)
+        owner = {'threadId': self.orchestrator_thread, 'sessionId': self.orchestrator_thread}
+
+        def call(name, arguments, metadata):
+            return voice_mcp.handle(connector, 'local', {'method': 'tools/call', 'id': 1, 'params': {
+                'name': name, 'arguments': arguments, '_meta': metadata}}, local=True)
+
+        args = {'name': 'Local worker', 'workspace': 'demo', 'first_message': 'Inspect the demo.'}
+        self.assertIn('error', call('ask_orchestrator', {}, owner))
+        with patch('sessions_mcp.resolve_caller', side_effect=ValueError('wrong host')) as binding:
+            self.assertTrue(call('start_session', args, {})['result']['isError'])
+            binding.assert_not_called()
+            self.assertTrue(call('start_session', args, owner)['result']['isError'])
+            binding.assert_called_once()
+        self.assertFalse((self.root / 'codex-argv.json').exists())
+        with patch('sessions_mcp.resolve_caller') as binding, patch('agent_launch.validate_model_settings', return_value={}):
+            binding.return_value.record = self.targets['Controller']
+            self.assertTrue(call('interrupt_session', {'session': 'Controller'}, owner)['result']['isError'])
+            launched = call('start_session', args, owner)['result']
+            self.assertFalse(launched['isError'], launched)
+            self.assertIn('Started Local worker (codex', launched['content'][0]['text'])
+            self.assertEqual(len(launched['content']), 1)
+            self.assertTrue(call('close_session', {'session': 'Local worker', 'confirm_name': 'other'}, owner)['result']['isError'])
+            closed = call('close_session', {'session': 'Local worker', 'confirm_name': 'Local worker'}, owner)['result']
+            self.assertIn('Closed Local worker', closed['content'][0]['text'])
+            with self.assertRaises(voice_mcp.DeskError):
+                connector.launch_source([])
 
     def test_start_session_passes_first_message_at_launch_with_requested_settings(self):
         with patch('agent_launch.validate_model_settings', return_value={}):

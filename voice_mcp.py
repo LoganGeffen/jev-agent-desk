@@ -753,6 +753,16 @@ class VoiceConnector:
             raise DeskError(f'Effort "{effort}" is not allowed for {provider}. Choose one of: ' + ', '.join(allowed['efforts']) + '. Nothing was started.')
         return model, effort
 
+    def launch_source(self, rows):
+        try:
+            source = self.orchestrator(rows)
+        except DeskError:
+            source = next((r for r in rows if r['confirmed'] and re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
+                                                                                str(r['thread_id']))), None)
+        if source is None:
+            raise DeskError('No open session to launch from. Nothing was started.')
+        return source
+
     def start_session(self, args):
         name, first = args.get('name'), args.get('first_message')
         provider = args.get('provider') or 'claude'
@@ -774,13 +784,7 @@ class VoiceConnector:
         rows, _ = self.sessions()
         if any(words(row['name']) == words(name) for row in rows):
             raise DeskError(f'A tab named {name} already exists. Choose another name. Nothing was started.')
-        try:
-            source = self.orchestrator(rows)
-        except DeskError:
-            source = next((r for r in rows if r['confirmed'] and re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
-                                                                                str(r['thread_id']))), None)
-        if source is None:
-            raise DeskError('No open session to launch from. Nothing was started.')
+        source = self.launch_source(rows)
         request_id = str(uuid.uuid4())
         task = {'name': name, 'provider': provider, 'model': model, 'effort': effort, 'cwd': str(folder), 'prompt': first}
         if provider == 'claude':
@@ -1103,7 +1107,7 @@ TOOLS = [
      'Model and effort default to Logan\'s own settings. For Claude, permissions "auto" (default) or "full" (bypass, like Logan\'s leads).',
      schema({'name': {'type': 'string', 'description': 'Short tab name.'},
              'workspace': {'type': 'string', 'description': 'Existing folder: a name under ~/projects (e.g. "cannamatrix") or an absolute path under /home/logan.'},
-             'first_message': {'type': 'string', 'description': 'Logan\'s first instruction, verbatim.'},
+             'first_message': {'type': 'string', 'description': 'Exact first message to the new session.'},
              'provider': {'type': 'string', 'enum': ['claude', 'codex']},
              'model': {'type': 'string', 'enum': sorted({*ALLOWED['claude']['models'], *ALLOWED['codex']['models']})},
              'effort': {'type': 'string', 'enum': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']},
@@ -1122,14 +1126,20 @@ WRITES = {'send_to_session', 'ask_orchestrator', 'respond_to_prompt', 'interrupt
 DESTRUCTIVE = {'interrupt_session', 'close_session'}
 
 
-def tool_list():
-    return [{'name': name, 'description': description, 'inputSchema': input_schema,
+LOCAL_DESCRIPTIONS = {
+    'start_session': "Start a worker with a short, self-contained brief. Defaults to Codex and Logan's configured model and effort.",
+    'send_to_session': "Send an authorized follow-up to one worker. A receipt confirms submission. Never retry uncertain delivery.",
+}
+
+
+def tool_list(local=False):
+    return [{'name': name, 'description': LOCAL_DESCRIPTIONS.get(name, description) if local else description, 'inputSchema': input_schema,
              'annotations': {'readOnlyHint': name not in WRITES, 'destructiveHint': name in DESTRUCTIVE,
                              'idempotentHint': name not in WRITES, 'openWorldHint': False}}
-            for name, description, input_schema in TOOLS]
+            for name, description, input_schema in TOOLS if not local or name != 'ask_orchestrator']
 
 
-def handle(connector, who, message, key=None):
+def handle(connector, who, message, key=None, *, local=False):
     identifier, method = message.get('id'), message.get('method')
     if identifier is None:
         return None
@@ -1141,16 +1151,19 @@ def handle(connector, who, message, key=None):
         version = params.get('protocolVersion')
         result = {'protocolVersion': version if version in PROTOCOLS else PROTOCOLS[1],
                   'capabilities': {'tools': {'listChanged': False}},
-                  'serverInfo': {'name': 'jev_voice', 'version': '0.3.0'}, 'instructions': connector.instructions()}
+                  'serverInfo': {'name': 'jev_sessions' if local else 'jev_voice', 'version': '0.3.0'}, 'instructions': connector.instructions()}
     elif method == 'ping':
         result = {}
     elif method == 'tools/list':
-        result = {'tools': tool_list()}
+        result = {'tools': tool_list(local=local)}
     elif method == 'tools/call':
         name, args = params.get('name'), params.get('arguments') or {}
-        if name not in {tool[0] for tool in TOOLS} or not isinstance(args, dict):
+        if (name not in {tool[0] for tool in TOOLS} or not isinstance(args, dict)
+                or (local and name == 'ask_orchestrator')):
             return {'jsonrpc': '2.0', 'id': identifier, 'error': {'code': -32602, 'message': 'Unknown tool or invalid arguments'}}
         try:
+            if local and name in WRITES:
+                args = connector.authorize(name, args, params.get('_meta'))
             if name == 'get_updates':
                 text, error = connector.get_updates(args, key, who), False
             else:
@@ -1158,8 +1171,8 @@ def handle(connector, who, message, key=None):
         except (DeskError, ValueError, TypeError) as failure:
             text, error = str(failure), True
         content = [{'type': 'text', 'text': text}]
-        first = connector.first_reply(key)
-        if name != 'get_updates':
+        first = not local and connector.first_reply(key)
+        if not local and name != 'get_updates':
             try:
                 digest = connector.digest(key, who)[0]
             except Exception:
@@ -1248,20 +1261,24 @@ def make_server(connector, verifier, listen=('127.0.0.1', 0), allowed_hosts=()):
     return ThreadingHTTPServer(listen, Handler)
 
 
+def from_config(config, connector_type=VoiceConnector):
+    return connector_type(Desk(config['desk_url']), Path(config['run_root']).expanduser(),
+                          Path(config['command_config']).expanduser(), Path(config['log']).expanduser(),
+                          Path(config.get('rules', '~/.config/jev-voice/orchestrator.md')).expanduser(),
+                          ask_wait=config.get('ask_wait_seconds', 20),
+                          workspace_roots=config.get('workspace_roots', ('/home/logan/projects', '/home/logan')),
+                          allowed=config.get('launch_allowed'),
+                          turn_log=config.get('turn_log', '~/.local/state/jev-agent-desk/jarvis/turn-ends.jsonl'),
+                          unread_state=config.get('unread_state', '~/.local/state/jev-agent-desk/tmux-status.json'))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True)
     config = json.loads(Path(parser.parse_args(argv).config).expanduser().read_text())
     access = config['access']
     verifier = AccessVerifier(access['team_domain'], access['aud'], access.get('allowed_emails', ()))
-    connector = VoiceConnector(Desk(config['desk_url']), Path(config['run_root']).expanduser(),
-                               Path(config['command_config']).expanduser(), Path(config['log']).expanduser(),
-                               Path(config.get('rules', '~/.config/jev-voice/orchestrator.md')).expanduser(),
-                               ask_wait=config.get('ask_wait_seconds', 20),
-                               workspace_roots=config.get('workspace_roots', ('/home/logan/projects', '/home/logan')),
-                               allowed=config.get('launch_allowed'),
-                               turn_log=config.get('turn_log', '~/.local/state/jev-agent-desk/jarvis/turn-ends.jsonl'),
-                               unread_state=config.get('unread_state', '~/.local/state/jev-agent-desk/tmux-status.json'))
+    connector = from_config(config)
     host, port = config.get('listen', '127.0.0.1:54540').rsplit(':', 1)
     if host not in ('127.0.0.1', 'localhost'):
         parser.error('listen must be loopback')
