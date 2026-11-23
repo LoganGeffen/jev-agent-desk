@@ -388,6 +388,9 @@ class VoiceConnector:
         match = re.fullmatch(r'desk:(claude|codex):(\S+)', str(config.get('thread_id') or ''))
         if match:
             return match.group(1), match.group(2)
+        thread = config.get('thread_id')
+        if not owner and isinstance(thread, str) and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', thread):
+            return 'codex', thread
         parts = str(owner.get('identity') or '').split(':')
         if len(parts) >= 4 and parts[-1]:
             return parts[-2], parts[-1]
