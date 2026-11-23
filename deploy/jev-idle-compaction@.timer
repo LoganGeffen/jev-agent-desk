@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll idle compaction eligibility for Codex thread %i
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

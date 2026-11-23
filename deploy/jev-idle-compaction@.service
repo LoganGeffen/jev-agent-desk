@@ -1,0 +1,8 @@
+[Unit]
+Description=Check whether Codex orchestrator %i can compact while idle
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/jev-voice-mcp-20261119
+ExecStart=%h/projects/jev-voice-mcp-20261119/.venv/bin/python -m team_runtime.idle_compaction --thread %i --apply
+UMask=0077
