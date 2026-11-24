@@ -53,7 +53,12 @@ def provider_command(provider, run_dir, identifier, socket, resume=None, model=N
     return argv
 
 
-def launch(socket, source_session, run_dir, provider, label, workspace, resume=None, model=None, prompt=None, account_profile='desk', effort=None, inherit_settings=False):
+def launch(socket, source_session, run_dir, provider, label, workspace, resume=None, model=None, prompt=None, account_profile='desk', effort=None, inherit_settings=False, steering=False):
+    if steering:
+        if provider != 'claude' or model not in (None, 'opus'):
+            raise ValueError('Steering sessions require Claude Opus')
+        model = 'opus'
+        inherit_settings = True
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', account_profile) or account_profile.startswith('app-'):
         raise ValueError('Choose a bounded account profile name outside app storage')
     run_dir = Path(run_dir).resolve()
@@ -79,6 +84,8 @@ def launch(socket, source_session, run_dir, provider, label, workspace, resume=N
     argv = [sys.executable, str(ROOT / 'managed_session.py'), '--worker', '--socket', socket,
             '--source-session', source_session, '--run-dir', str(run_dir), '--provider', provider,
             '--workspace', str(workspace), '--session-id', identifier, '--account-profile', account_profile]
+    if steering:
+        argv.append('--steering')
     if resume:
         argv += ['--resume', resume]
     if model:
@@ -112,14 +119,19 @@ def worker(args):
         excluded.update({'ANTHROPIC_API_KEY', 'OPENAI_API_KEY'})
     environment = {key: value for key, value in os.environ.items() if key not in excluded}
     if args.provider == 'claude':
-        environment.update(ENABLE_TOOL_SEARCH='false', MCP_CONNECTION_NONBLOCKING='0')
+        environment['MCP_CONNECTION_NONBLOCKING'] = '0'
     argv = provider_command(args.provider, args.run_dir, args.session_id, args.socket, args.resume, args.model, args.prompt,
                             args.effort, args.inherit_settings)
+    if args.steering:
+        if args.provider != 'claude' or args.model != 'opus':
+            raise ValueError('Steering sessions require Claude Opus')
+        argv[1:1] = ['--tools', 'Read,Write,Edit,Grep,Glob,Bash,ToolSearch,Agent']
     os.execvpe(argv[0], argv, environment)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--steering', action='store_true')
     parser.add_argument('--worker', action='store_true')
     parser.add_argument('--socket', required=True)
     parser.add_argument('--source-session', default='tabs')
@@ -138,4 +150,4 @@ if __name__ == '__main__':
     if args.worker:
         worker(args)
     else:
-        print(json.dumps(launch(args.socket, args.source_session, args.run_dir, args.provider, args.label or args.provider.title(), args.workspace, args.resume, args.model, args.prompt, args.account_profile, args.effort, args.inherit_settings)))
+        print(json.dumps(launch(args.socket, args.source_session, args.run_dir, args.provider, args.label or args.provider.title(), args.workspace, args.resume, args.model, args.prompt, args.account_profile, args.effort, args.inherit_settings, steering=args.steering)))

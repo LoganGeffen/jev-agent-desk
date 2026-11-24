@@ -344,6 +344,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["start", "stop", "status", "clock", "add-codex", 'add-claude',
                                            'attach-start', 'attach-stop', 'attach-status', 'attach-restart', 'managed-session'])
+    parser.add_argument("--steering", action="store_true", help="Launch a Claude Opus steering session with a lean built-in tool set")
     parser.add_argument("label", nargs="?")
     parser.add_argument("--ask-key", action="store_true", help="Prompt privately; keep key in process environment only")
     parser.add_argument('--socket', required=False)
@@ -376,7 +377,7 @@ if __name__ == "__main__":
             if not args.socket or not args.provider or not args.workspace:
                 parser.error('managed-session requires --socket, --provider and --workspace')
             from managed_session import launch
-            print(json.dumps(launch(args.socket, args.source_session, args.run_dir, args.provider, args.label or args.provider.title(), args.workspace, args.resume, args.model, args.prompt, args.account_profile)))
+            print(json.dumps(launch(args.socket, args.source_session, args.run_dir, args.provider, args.label or args.provider.title(), args.workspace, args.resume, args.model, args.prompt, args.account_profile, steering=args.steering)))
         elif args.action == "status":
             print(json.dumps(status(), indent=2))
             print((RUN / "url").read_text())

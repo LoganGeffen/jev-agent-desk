@@ -1169,7 +1169,9 @@ separate persistent account environment; the default is `desk`. Account choice
 is setup, not a model argument. App previews always use separate app storage.
 The command adds session-local MCP configuration and lifecycle identity tracking;
 it does not edit global Claude/Codex settings or the older restricted test
-helpers. Claude waits for MCP startup and receives the small tool schemas upfront.
+helpers. Claude waits for MCP startup and uses its configured tool-search behavior.
+For an Opus steering session, add `--steering` to a Claude managed-session launch.
+It inherits your settings and enables Read, Write, Edit, Grep, Glob, Bash, ToolSearch, and Agent as built-ins.
 Codex requires the Desk MCP server and authorizes this explicitly provisioned
 server's tools. Existing provider subscription stores stay in place.
 
