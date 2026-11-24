@@ -49,7 +49,7 @@ def _id(prefix: str) -> str:
 
 
 class TeamRuntime:
-    def __init__(self, path: str | Path, tools: Iterable[Tool] = ()):
+    def __init__(self, path: str | Path, tools: Iterable[Tool] = (), *, pull_forward: bool = True):
         path = Path(path).resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
@@ -67,6 +67,7 @@ class TeamRuntime:
             self.connection.execute('PRAGMA synchronous=FULL')
             self.connection.execute('PRAGMA foreign_keys=ON')
             self.tools = {tool.name: tool for tool in tools}
+            self.pull_forward = pull_forward
             self._create_schema()
             self.recover()
         except BaseException:
@@ -354,11 +355,12 @@ class TeamRuntime:
                    WHERE status='running' AND task_id IN (SELECT task_id FROM responsibility_runs)""",
                 (time.time(),),
             )
-            for row in interrupted:
-                connection.execute(
-                    'UPDATE responsibilities SET next_run_at=0 WHERE responsibility_id=?',
-                    (row['responsibility_id'],),
-                )
+            if self.pull_forward:
+                for row in interrupted:
+                    connection.execute(
+                        'UPDATE responsibilities SET next_run_at=0 WHERE responsibility_id=?',
+                        (row['responsibility_id'],),
+                    )
             from .supervision import recover as recover_supervision
             return cursor.rowcount + recover_supervision(connection)
 
@@ -447,7 +449,7 @@ class TeamRuntime:
                    ON CONFLICT(scope,source_id) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at''',
                 (scope, source_id, cursor, now),
             )
-            if inserted:
+            if inserted and self.pull_forward:
                 connection.execute(
                     'UPDATE responsibilities SET next_run_at=0 WHERE scope=? AND enabled=1', (scope,)
                 )
@@ -889,6 +891,108 @@ class TeamRuntime:
                 scheduled.append(task_id)
         return [self.task(task_id) for task_id in scheduled]
 
+    def configure_sweep(self, scope: str, interval_seconds: float, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        with self._transaction() as connection:
+            for role in ('awareness', 'task_coordination'):
+                responsibility_id = f'monitor:{scope}:{role}'
+                connection.execute(
+                    '''INSERT INTO responsibilities VALUES (?,?,?,?,?,1,1,NULL)
+                       ON CONFLICT(responsibility_id) DO UPDATE SET
+                         interval_seconds=excluded.interval_seconds,enabled=1''',
+                    (responsibility_id, scope, role, interval_seconds, now + interval_seconds),
+                )
+
+    def sweep_due(self, scope: str, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self.lock:
+            rows = self.connection.execute(
+                '''SELECT r.responsibility_id,r.next_run_at FROM responsibilities r
+                   WHERE r.scope=? AND r.enabled=1 AND r.role IN ('awareness','task_coordination')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM responsibility_runs rr JOIN tasks t ON t.task_id=rr.task_id
+                       WHERE rr.responsibility_id=r.responsibility_id AND t.status='running')''',
+                (scope,),
+            ).fetchall()
+            return len(rows) == 2 and all(row['next_run_at'] <= now for row in rows)
+
+    def pending_sweep_events(self, scope: str) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.connection.execute(
+                '''SELECT event_id,source_id,item_id,revision,payload,evidence_ref,accepted_at
+                   FROM source_events WHERE scope=? AND disposition='pending'
+                   ORDER BY accepted_at DESC,event_id DESC''',
+                (scope,),
+            ).fetchall()
+            return [dict(row) | {'payload': _decode(row['payload'])} for row in rows]
+
+    def advance_sweep(
+        self,
+        scope: str,
+        interval_seconds: float,
+        now: float,
+        dispositions: Mapping[str, str] | None = None,
+    ) -> None:
+        with self._transaction() as connection:
+            connection.execute(
+                '''UPDATE responsibilities SET next_run_at=?,version=version+1
+                   WHERE scope=? AND enabled=1 AND role IN ('awareness','task_coordination')''',
+                (now + interval_seconds, scope),
+            )
+            for event_id, note in (dispositions or {}).items():
+                connection.execute(
+                    "UPDATE source_events SET disposition='processed',disposition_note=? WHERE event_id=? AND disposition='pending'",
+                    (note, event_id),
+                )
+
+    def schedule_sweep(
+        self,
+        scope: str,
+        event_ids: Iterable[str],
+        interval_seconds: float,
+        now: float,
+    ) -> list[dict[str, Any]]:
+        event_ids = tuple(event_ids)
+        scheduled = []
+        with self._transaction() as connection:
+            responsibilities = connection.execute(
+                '''SELECT * FROM responsibilities WHERE scope=? AND enabled=1
+                   AND role IN ('awareness','task_coordination') ORDER BY role''',
+                (scope,),
+            ).fetchall()
+            if len(responsibilities) != 2 or any(row['next_run_at'] > now for row in responsibilities):
+                return []
+            for responsibility in responsibilities:
+                task_id = _id('task')
+                owner_id = f"scheduler:{responsibility['role']}:{task_id}"
+                connection.execute(
+                    '''INSERT INTO tasks
+                       (task_id,scope,role,title,mandate_revision,owner_id,owner_generation,status,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,1,'running',?,?)''',
+                    (task_id, scope, responsibility['role'], f"responsibility:{responsibility['responsibility_id']}",
+                     self._mandate_in(connection, scope), owner_id, now, now),
+                )
+                connection.execute('INSERT INTO responsibility_runs VALUES (?,?,?)',
+                                   (task_id, responsibility['responsibility_id'], now))
+                for position, event_id in enumerate(event_ids):
+                    connection.execute('INSERT INTO task_source_events VALUES (?,?,?)',
+                                       (task_id, event_id, position))
+                connection.execute(
+                    '''UPDATE responsibilities SET next_run_at=?,version=version+1,last_task_id=?
+                       WHERE responsibility_id=?''',
+                    (now + interval_seconds, task_id, responsibility['responsibility_id']),
+                )
+                scheduled.append(task_id)
+        return [self.task(task_id) for task_id in scheduled]
+
+    def mark_sweep_processed(self, dispositions: Mapping[str, str]) -> None:
+        with self._transaction() as connection:
+            for event_id, note in dispositions.items():
+                connection.execute(
+                    "UPDATE source_events SET disposition='processed',disposition_note=? WHERE event_id=? AND disposition='pending'",
+                    (note, event_id),
+                )
+
     def user_intents(self, scope: str) -> list[dict[str, Any]]:
         with self.lock:
             return [memory.classify_authority(dict(row)) for row in self.connection.execute(
@@ -1082,7 +1186,7 @@ class TeamRuntime:
                              WHERE c.responsibility_id=? AND c.event_id=e.event_id) LIMIT 1''',
                         (task['scope'], run['responsibility_id']),
                     ).fetchone()
-                    if backlog:
+                    if backlog and self.pull_forward:
                         connection.execute('UPDATE responsibilities SET next_run_at=0 WHERE responsibility_id=?',
                                            (run['responsibility_id'],))
         return {
@@ -1115,8 +1219,9 @@ class TeamRuntime:
                     '''INSERT INTO responsibility_backoff VALUES (?,?,?,?)
                        ON CONFLICT(responsibility_id) DO UPDATE SET failures=excluded.failures,until=excluded.until,last_error=excluded.last_error''',
                     (run['responsibility_id'], failures, now + min(900, 60 * 2 ** (failures - 1)), description[:300]))
-                connection.execute('UPDATE responsibilities SET next_run_at=MIN(next_run_at,?) WHERE responsibility_id=?',
-                                   (now + min(900, 60 * 2 ** (failures - 1)), run['responsibility_id']))
+                if self.pull_forward:
+                    connection.execute('UPDATE responsibilities SET next_run_at=MIN(next_run_at,?) WHERE responsibility_id=?',
+                                       (now + min(900, 60 * 2 ** (failures - 1)), run['responsibility_id']))
         return outcome
 
     def findings(self, scope: str, include_stale: bool = False) -> list[dict[str, Any]]:

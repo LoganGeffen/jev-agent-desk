@@ -224,6 +224,19 @@ class CodexProvider:
     def _run(self, role, context, diagnostic):
         if role not in {'awareness', 'task_coordination'}:
             raise ValueError('unsupported role')
+        prompt, schema_value, references, compact_classifications = self._prepare(role, context)
+        diagnostic['prompt_bytes'] = len(prompt.encode())
+        diagnostic['schema'] = schema_value
+        with tempfile.TemporaryDirectory(prefix='team-role-') as temporary:
+            schema, output = Path(temporary) / 'schema.json', Path(temporary) / 'result.json'
+            schema.write_text(json.dumps(schema_value))
+            self._invoke(prompt, schema_value, schema, output, temporary, diagnostic)
+            if not output.exists() or output.stat().st_size > 128 * 1024:
+                raise ValueError('native result missing or exceeds bound')
+            return decode_result(json.loads(output.read_text()), references, context.followup_evidence,
+                                 context.followups, compact_classifications=compact_classifications)
+
+    def _prepare(self, role, context):
         data = asdict(context)
         classification_only = context.context_window.get('classification_reconciliation_only', False)
         compact_classifications = classification_only and all(type(item.get('record_id')) is int for item in context.followups)
@@ -306,25 +319,76 @@ class CodexProvider:
         if compact_classifications:
             prompt = prompt.replace('CONTEXT_JSON:\n',
                 'Use compact labels: id is the candidate record_id, label is candidate/context_only/duplicate, duplicate_id must name an ID from that candidate shared_original_candidate_ids or be null. A shared original still must describe the same concern; if none is shared, do not label duplicate. evidence lists supplied evidence_index integers and must include an index from that candidate original_evidence_indexes. Give one short reason up to180characters. The host restores exact frozen keys/revisions/references and validates them.\nCONTEXT_JSON:\n', 1)
-        diagnostic['prompt_bytes'] = len(prompt.encode())
         if len(prompt.encode()) > 256 * 1024:
             raise ValueError('role context exceeds bound')
-        with tempfile.TemporaryDirectory(prefix='team-role-') as temporary:
-            schema, output = Path(temporary) / 'schema.json', Path(temporary) / 'result.json'
-            diagnostic['schema'] = result_schema(references, context.followup_evidence, context.followups)
-            if classification_only:
-                for name in ('followups', 'followup_reviewed_refs', 'findings', 'holes'):
-                    diagnostic['schema']['properties'][name] = {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 0}
-                diagnostic['schema'].pop('$defs', None)
-                diagnostic['schema']['properties']['summary']['maxLength'] = 300
-                if compact_classifications:
-                    diagnostic['schema']['properties']['followup_classifications'] = followup_classification.compact_schema(context.followups, context.followup_evidence)
-            schema.write_text(json.dumps(diagnostic['schema']))
-            self._invoke(prompt, diagnostic['schema'], schema, output, temporary, diagnostic)
-            if not output.exists() or output.stat().st_size > 128 * 1024:
-                raise ValueError('native result missing or exceeds bound')
-            result = decode_result(json.loads(output.read_text()), references, context.followup_evidence, context.followups, compact_classifications=compact_classifications)
-            return result
+        schema_value = result_schema(references, context.followup_evidence, context.followups)
+        if classification_only:
+            for name in ('followups', 'followup_reviewed_refs', 'findings', 'holes'):
+                schema_value['properties'][name] = {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 0}
+            schema_value.pop('$defs', None)
+            schema_value['properties']['summary']['maxLength'] = 300
+            if compact_classifications:
+                schema_value['properties']['followup_classifications'] = followup_classification.compact_schema(context.followups, context.followup_evidence)
+        return prompt, schema_value, references, compact_classifications
+
+    def run_sweep(self, awareness, task_coordination):
+        diagnostic = {'role': 'sweep'}
+        try:
+            awareness_prompt, awareness_schema, awareness_refs, awareness_compact = self._prepare('awareness', awareness)
+            coordination_prompt, coordination_schema, coordination_refs, coordination_compact = self._prepare(
+                'task_coordination', task_coordination
+            )
+            prompt = (
+                'Produce both analyst roles from one shared sweep. Return each role under its exact key.\n\n'
+                'AWARENESS:\n' + awareness_prompt + '\n\nTASK_COORDINATION:\n' + coordination_prompt
+            )
+            definitions = {}
+            for prefix, item in (('awareness', awareness_schema), ('task_coordination', coordination_schema)):
+                nested = item.pop('$defs', {})
+                definitions.update({prefix + '_' + key: value for key, value in nested.items()})
+                def rewrite(value):
+                    if isinstance(value, dict):
+                        return {key: ('#/$defs/' + prefix + '_' + child[len('#/$defs/'):]
+                                     if key == '$ref' and isinstance(child, str) and child.startswith('#/$defs/')
+                                     else rewrite(child)) for key, child in value.items()}
+                    if isinstance(value, list):
+                        return [rewrite(child) for child in value]
+                    return value
+                rewrite_value = rewrite(item)
+                item.clear()
+                item.update(rewrite_value)
+            schema_value = {
+                'type': 'object',
+                'properties': {'awareness': awareness_schema, 'task_coordination': coordination_schema},
+                'required': ['awareness', 'task_coordination'],
+                'additionalProperties': False,
+            }
+            if definitions:
+                schema_value['$defs'] = definitions
+            diagnostic.update(prompt_bytes=len(prompt.encode()), schema=schema_value)
+            if len(prompt.encode()) > 512 * 1024:
+                raise ValueError('sweep context exceeds bound')
+            with tempfile.TemporaryDirectory(prefix='team-sweep-') as temporary:
+                schema, output = Path(temporary) / 'schema.json', Path(temporary) / 'result.json'
+                schema.write_text(json.dumps(schema_value))
+                self._invoke(prompt, schema_value, schema, output, temporary, diagnostic)
+                if not output.exists() or output.stat().st_size > 256 * 1024:
+                    raise ValueError('native sweep result missing or exceeds bound')
+                value = json.loads(output.read_text())
+            return {
+                'awareness': decode_result(value['awareness'], awareness_refs, awareness.followup_evidence,
+                                           awareness.followups, compact_classifications=awareness_compact),
+                'task_coordination': decode_result(value['task_coordination'], coordination_refs,
+                                                   task_coordination.followup_evidence,
+                                                   task_coordination.followups,
+                                                   compact_classifications=coordination_compact),
+            }
+        except Exception as error:
+            self._capture_failure('sweep', awareness, diagnostic, error)
+            raise
+        finally:
+            self.last_run_metadata = {key: diagnostic.get(key) for key in
+                                      ('resolved_model', 'prompt_bytes', 'output_bytes')}
 
     def _invoke(self, prompt, schema_value, schema, output, temporary, diagnostic):
         command = [shutil.which('codex') or 'codex', 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check',
@@ -478,6 +542,16 @@ class FailoverProvider:
             if not QUOTA_FAILURE.search(str(error)):
                 raise
             return self.fallback.run(role, context)
+        finally:
+            self.last_run_metadata = getattr(self.primary, 'last_run_metadata', {})
+
+    def run_sweep(self, awareness, task_coordination):
+        try:
+            return self.primary.run_sweep(awareness, task_coordination)
+        except RuntimeError as error:
+            if not QUOTA_FAILURE.search(str(error)):
+                raise
+            return self.fallback.run_sweep(awareness, task_coordination)
         finally:
             self.last_run_metadata = getattr(self.primary, 'last_run_metadata', {})
 

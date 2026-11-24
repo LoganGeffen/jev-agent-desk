@@ -146,6 +146,8 @@ class TeamMonitor:
         max_workers: int = 2,
         supervisor: Any | None = None,
         assistant: Any | None = None,
+        analysis: dict[str, Any] | None = None,
+        self_emails: Iterable[str] = (),
     ):
         if not isinstance(scope, str) or not scope.strip():
             raise ValueError('scope must be a non-empty string')
@@ -166,7 +168,17 @@ class TeamMonitor:
             if source.source_id in source_ids:
                 raise ValueError(f'duplicate source_id {source.source_id!r}')
             source_ids.add(source.source_id)
-        self.scheduler = TeamScheduler(runtime, provider, max_workers=max_workers, event_limit=8)
+        self.sweep_mode = bool(analysis and analysis.get('mode') == 'sweep')
+        if self.sweep_mode:
+            from .sweep import SweepScheduler
+            self.scheduler = SweepScheduler(
+                runtime, provider, scope=scope,
+                interval_seconds=analysis['interval_seconds'],
+                max_events=analysis['max_events'], max_bytes=analysis['max_bytes'],
+                self_emails=self_emails,
+            )
+        else:
+            self.scheduler = TeamScheduler(runtime, provider, max_workers=max_workers, event_limit=8)
         self.socket = ReadSocket(runtime, socket_path, scope)
         self.supervisor = supervisor
         self.assistant = assistant
@@ -180,10 +192,11 @@ class TeamMonitor:
 
     def run(self) -> None:
         try:
-            for role in ('awareness', 'task_coordination'):
-                self.runtime.ensure_responsibility(
-                    f'monitor:{self.scope}:{role}', self.scope, role, self.role_seconds, 0
-                )
+            if not self.sweep_mode:
+                for role in ('awareness', 'task_coordination'):
+                    self.runtime.ensure_responsibility(
+                        f'monitor:{self.scope}:{role}', self.scope, role, self.role_seconds, 0
+                    )
             self.socket.start()
             if self.assistant:
                 self.assistant.start()

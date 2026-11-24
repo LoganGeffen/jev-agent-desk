@@ -26,7 +26,7 @@ def load_service_config(path: Path) -> dict[str, Any]:
     required = {
         'db', 'socket', 'scope', 'poll_seconds', 'role_seconds', 'provider_timeout', 'sources'
     }
-    allowed = required | {'working_memory', 'supervision', 'assistant', 'analyst', 'connector_transport'}
+    allowed = required | {'working_memory', 'supervision', 'assistant', 'analyst', 'connector_transport', 'analysis'}
     if set(config) - allowed or required - set(config):
         raise ValueError(f'service config fields must include {sorted(required)}')
     if config.get('connector_transport', 'native') not in ('native', 'direct'):
@@ -63,6 +63,20 @@ def load_service_config(path: Path) -> dict[str, Any]:
                 and ('fallback' not in spec or valid_engine(spec['fallback'], True)))
     if analyst is not None and not valid_engine(analyst):
         raise ValueError('invalid analyst configuration')
+    analysis = config.get('analysis')
+    if analysis is not None:
+        if not isinstance(analysis, dict) or set(analysis) != {'mode', 'interval_seconds', 'max_events', 'max_bytes'}:
+            raise ValueError('invalid analysis configuration')
+        if analysis['mode'] != 'sweep':
+            raise ValueError('analysis mode must be sweep')
+        for field in ('interval_seconds', 'max_events', 'max_bytes'):
+            value = analysis[field]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                raise ValueError(f'analysis {field} must be positive')
+        if type(analysis['max_events']) is not int or analysis['max_events'] > 64:
+            raise ValueError('analysis max_events must be an integer no greater than 64')
+        if type(analysis['max_bytes']) is not int:
+            raise ValueError('analysis max_bytes must be an integer')
     assistant = config.get('assistant')
     if assistant is not None:
         if not isinstance(assistant, dict) or set(assistant) - {'socket', 'principal_id', 'model', 'engine', 'worker_profiles', 'delegation', 'delegation_profiles', 'native', 'native_support_config'}:
@@ -181,7 +195,7 @@ def run_service(
     if provider_factory is None:
         from .native_provider import provider_from_config
         provider_factory = lambda timeout: provider_from_config(config.get('analyst'), timeout, config.get('working_memory'))
-    runtime = TeamRuntime(config['db'])
+    runtime = TeamRuntime(config['db'], pull_forward=config.get('analysis', {}).get('mode') != 'sweep')
     try:
         supervisor = None
         if config.get('supervision'):
@@ -208,6 +222,8 @@ def run_service(
             role_seconds=config['role_seconds'],
             supervisor=supervisor,
             assistant=assistant,
+            analysis=config.get('analysis'),
+            self_emails=[source['account_email'] for source in config['sources'] if source.get('account_email')],
         )
         previous_handlers = {name: signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM)}
         for name in previous_handlers:
