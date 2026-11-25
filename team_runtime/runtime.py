@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from itertools import zip_longest
 from pathlib import Path
@@ -319,6 +319,8 @@ class TeamRuntime:
         install_schema(self.connection)
         from .followups import create_schema
         create_schema(self.connection)
+        from .loops import create_schema as create_loop_schema
+        create_loop_schema(self.connection)
         self.connection.commit()
 
     @contextmanager
@@ -1067,10 +1069,11 @@ class TeamRuntime:
         result: RoleResult,
         *,
         consume_events: bool = False,
+        _connection=None,
     ) -> dict[str, Any]:
         now = time.time()
         commit_id = _id('commit')
-        with self._transaction() as connection:
+        with (nullcontext(_connection) if _connection is not None else self._transaction()) as connection:
             task = connection.execute('SELECT * FROM tasks WHERE task_id=?', (task_id,)).fetchone()
             if not task:
                 raise KeyError(task_id)

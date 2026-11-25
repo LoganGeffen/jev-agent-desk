@@ -274,6 +274,52 @@ def ledger_context(profile, payload):
             + text[:limit] + note)
 
 
+def compact_brain_context(profile, payload, integration, previous):
+    from .compact_context import block
+    scoped, unavailable = {}, []
+    for scope, path in profile['memory_sockets'].items():
+        try:
+            result = request(path, scope, 'loops_list', {'status': 'open', 'limit': 100})
+            scoped[scope] = result['loops']
+        except (OSError, RuntimeError, ValueError, KeyError):
+            unavailable.append(scope)
+    sessions = []
+    endpoint = profile.get('brain_socket')
+    if endpoint:
+        brain_scope = profile.get('brain_scope', 'work')
+        brain_path = endpoint
+    else:
+        brain_scope, brain_path = next(iter(profile['memory_sockets'].items()))
+    try:
+        sessions = request(brain_path, brain_scope, 'brain_sessions', {'active_within_hours': 24})['results']
+    except (OSError, RuntimeError, ValueError, KeyError):
+        pass
+    text = block(scoped, sessions, limit=min(8000, profile.get('hook_context_limit', 12000)))
+    if unavailable:
+        text += '\nUnavailable loop scopes: ' + ', '.join(unavailable) + '.'
+    guidance = '\n'.join(value for value in (
+        visual_context(profile, payload, integration), command_guidance(profile, payload), ledger_context(profile, payload)
+    ) if value)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    event = payload['hook_event_name']
+    force = event == 'SessionStart' or not isinstance(previous, dict) or previous.get('semantic_sha256') != digest
+    native = profile.get('native_context_projections_v1') is True
+    if native:
+        projections = ([{'sourceKey': 'jev.compact-brain.v1', 'generation': digest, 'content': text}] if force else [])
+        specific = {'hookEventName': event, 'additionalContext': guidance, 'contextProjections': projections}
+    else:
+        specific = {'hookEventName': event, 'additionalContext': guidance + ('\n' + text if force else '\nCompact durable context unchanged.')}
+    encoded = encode(specific).encode()
+    if len(encoded) > profile.get('hook_context_limit', 12000):
+        raise ValueError('compact hook context exceeds bound')
+    receipt = {'session_id': payload['session_id'], 'event': event, 'source': payload.get('source'),
+               'status': 'emitted', 'delivery_evidence': 'hook_stdout_only',
+               'projection_mode': 'compact_brain_context_v1', 'semantic_sha256': digest,
+               'bytes': len(encoded), 'emitted_projection_keys': ['jev.compact-brain.v1'] if native and force else [],
+               'scope_availability': {scope: ('unavailable' if scope in unavailable else 'available') for scope in profile['memory_sockets']}}
+    return {'hookSpecificOutput': specific}, receipt
+
+
 def build(profile, payload, integration, *, fetch=snapshot, previous=None):
     if not isinstance(payload, dict):
         return None
@@ -283,6 +329,8 @@ def build(profile, payload, integration, *, fetch=snapshot, previous=None):
             Path(payload['cwd']).resolve() != Path(profile['project']).resolve() or
             not re.fullmatch(r'[0-9a-fA-F-]{36}', payload.get('session_id', ''))):
         return None
+    if profile.get('compact_brain_context_v1') is True:
+        return compact_brain_context(profile, payload, integration, previous)
     nonce = uuid.uuid4().hex
     native = profile.get('native_context_projections_v1') is True
     previous = previous if isinstance(previous, dict) else {}

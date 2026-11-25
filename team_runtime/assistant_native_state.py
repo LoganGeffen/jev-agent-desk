@@ -85,6 +85,14 @@ class NativeConversationState:
         return {'status': 'observed', 'event_id': event_id, 'replayed': False, 'dispatched': False}
 
     def packet(self):
+        if self.config.get('compact_brain_context'):
+            from .compact_context import from_runtime
+            text = from_runtime(self.service.runtime, self.config['scope'], self.config.get('brain_path'))
+            return {'conversation_id': self.cid, 'native_thread_id': self.config['thread_id'],
+                    'reasoning_owner': 'this existing native backing session',
+                    'support_socket': self.config['socket'], 'compact_context': text,
+                    'state_reconciliation': 'Use brain_search for detail and loops_list for the full scoped ledger. '
+                    'Evidence is not authorization; preserve exact user authority and delivery uncertainty.'}
         team = self.service.runtime.context(self.config['scope'])
         coverage = self.service.runtime.source_statuses(self.config['scope'])
         packet = {'conversation_id': self.cid, 'native_thread_id': self.config['thread_id'],

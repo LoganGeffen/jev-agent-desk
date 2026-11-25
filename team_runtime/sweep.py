@@ -6,7 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any, Iterable
 
-from .models import Hole
+from .models import Finding, Hole, RoleResult
 from .runtime import TeamRuntime
 from .sweep_filter import filter_events, overflow_summary
 
@@ -22,10 +22,16 @@ class SweepScheduler:
         max_events: int,
         max_bytes: int,
         self_emails: Iterable[str] = (),
+        ledger: bool = False,
+        prompt_token_budget: int = 25000,
+        brain: Any | None = None,
     ):
         self.runtime, self.provider, self.scope = runtime, provider, scope
         self.interval_seconds, self.max_events, self.max_bytes = interval_seconds, max_events, max_bytes
         self.self_emails = tuple(self_emails)
+        self.ledger = ledger
+        self.prompt_token_budget = prompt_token_budget
+        self.brain = brain
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='team-sweep')
         self._future: Future | None = None
         self._state: dict[str, Any] | None = None
@@ -45,8 +51,10 @@ class SweepScheduler:
         if not filtered.kept:
             dispositions = {event['event_id']: 'filtered:' + self._reason(event, filtered)
                             for event in filtered.filtered}
-            self.runtime.advance_sweep(self.scope, self.interval_seconds, now, dispositions)
-            return []
+            from .loops import compact_open
+            if not self.ledger or not compact_open(self.runtime.connection, self.scope)['loops']:
+                self.runtime.advance_sweep(self.scope, self.interval_seconds, now, dispositions)
+                return []
         selected, overflow, used = [], [], 0
         for event in filtered.kept:
             cost = len(json.dumps(event['payload'], ensure_ascii=False).encode()) + 512
@@ -60,27 +68,66 @@ class SweepScheduler:
         )
         if not tasks:
             return []
-        contexts = {task['role']: self.runtime.role_context(task['task_id']) for task in tasks}
-        if overflow:
-            summary = {
-                'event_id': 'sweep-overflow', 'source_id': 'sweep-overflow', 'item_id': 'overflow', 'revision': 1,
-                'payload': {'kind': 'sweep_overflow_summary', 'counts_by_source': overflow_summary(overflow)},
-                'evidence_ref': 'sweep:overflow-summary', 'accepted_at': now,
+        try:
+            contexts = {task['role']: self.runtime.role_context(task['task_id']) for task in tasks}
+            if overflow:
+                summary = {
+                    'event_id': 'sweep-overflow', 'source_id': 'sweep-overflow', 'item_id': 'overflow', 'revision': 1,
+                    'payload': {'kind': 'sweep_overflow_summary', 'counts_by_source': overflow_summary(overflow)},
+                    'evidence_ref': 'sweep:overflow-summary', 'accepted_at': now,
+                }
+                contexts = {role: replace(context, pending_events=tuple(context.pending_events) + (summary,))
+                            for role, context in contexts.items()}
+            self._state = {
+                'tasks': {task['role']: task for task in tasks},
+                'contexts': contexts,
+                'dispositions': {
+                    **{event['event_id']: 'filtered:' + self._reason(event, filtered) for event in filtered.filtered},
+                    **{event['event_id']: 'sweep overflow summarized' for event in overflow},
+                },
             }
-            contexts = {role: replace(context, pending_events=tuple(context.pending_events) + (summary,))
-                        for role, context in contexts.items()}
-        self._state = {
-            'tasks': {task['role']: task for task in tasks},
-            'contexts': contexts,
-            'dispositions': {
-                **{event['event_id']: 'filtered:' + self._reason(event, filtered) for event in filtered.filtered},
-                **{event['event_id']: 'sweep overflow summarized' for event in overflow},
-            },
-        }
-        self._future = self._pool.submit(
-            self.provider.run_sweep, contexts['awareness'], contexts['task_coordination']
-        )
+            if self.ledger:
+                self.provider.last_run_metadata = {}
+                payload = self._ledger_payload(contexts['awareness'], now)
+                self._state['ledger_payload'] = payload
+                self._future = self._pool.submit(self.provider.run_ledger_sweep, payload)
+            else:
+                self._future = self._pool.submit(
+                    self.provider.run_sweep, contexts['awareness'], contexts['task_coordination']
+                )
+        except Exception as error:
+            if self.ledger:
+                with self.runtime._transaction() as db:
+                    self._record_usage(db, 'failed:' + type(error).__name__)
+            for task in tasks:
+                self.runtime.fail_task(task['task_id'], task['owner_id'], task['owner_generation'],
+                                       f'sweep preparation failed: {type(error).__name__}')
+            self._state = None
+            return []
         return [self._future]
+
+    def _ledger_payload(self, context, now):
+        from .loops import active_rules, compact_open
+        items, snippets = [], {}
+        for event in context.pending_events:
+            if event['event_id'] == 'sweep-overflow':
+                continue
+            ref = event['evidence_ref']
+            item = {'event_id': event['event_id'], 'source_id': event['source_id'],
+                    'evidence_ref': ref, 'accepted_at': event['accepted_at'], 'payload': event['payload']}
+            items.append(item)
+            if self.brain:
+                query = ' '.join(str(value) for value in _leaf_text(event['payload']))[:500]
+                if query:
+                    snippets[ref] = self.brain.search(query, self.scope, limit=3)
+        payload = {'scope': self.scope, 'now': now, 'timezone': 'America/New_York',
+                   'open_loops': compact_open(self.runtime.connection, self.scope),
+                   'new_items': items, 'brain_snippets': snippets,
+                   'user_rules': active_rules(self.runtime.connection, self.scope),
+                   'prompt_token_budget': self.prompt_token_budget}
+        if (len(json.dumps(payload, ensure_ascii=False).encode()) + 3) // 4 > self.prompt_token_budget - 500:
+            raise ValueError('ledger sweep input exceeds token budget')
+        return payload
 
     @staticmethod
     def _reason(event, filtered):
@@ -93,10 +140,38 @@ class SweepScheduler:
         try:
             results = future.result()
         except Exception as error:
+            if self.ledger:
+                with self.runtime._transaction() as db:
+                    self._record_usage(db, 'failed:' + type(error).__name__)
             return [self.runtime.fail_task(
                 task['task_id'], task['owner_id'], task['owner_generation'],
                 f'sweep provider failed: {type(error).__name__}',
             ) for task in state['tasks'].values()]
+        if self.ledger:
+            prior_usage_id = self.runtime.connection.execute(
+                'SELECT max(usage_id) FROM sweep_usage WHERE scope=?', (self.scope,)).fetchone()[0]
+            try:
+                return self._finish_ledger(results, state)
+            except Exception as error:
+                status = 'failed:finalization:' + type(error).__name__
+                with self.runtime._transaction() as db:
+                    current_usage_id = db.execute(
+                        'SELECT max(usage_id) FROM sweep_usage WHERE scope=?', (self.scope,)).fetchone()[0]
+                    if current_usage_id is not None and current_usage_id != prior_usage_id:
+                        db.execute('UPDATE sweep_usage SET status=? WHERE usage_id=?',
+                                   (status, current_usage_id))
+                    else:
+                        self._record_usage(db, status)
+                outcomes = []
+                for task in state['tasks'].values():
+                    current = self.runtime.task(task['task_id'])
+                    if current['status'] == 'running':
+                        outcomes.append(self.runtime.fail_task(
+                            task['task_id'], task['owner_id'], task['owner_generation'], status))
+                    else:
+                        outcomes.append({'task_id': task['task_id'], 'status': current['status'],
+                                         'consumed_events': 0})
+                return outcomes
         outcomes = []
         for role in ('awareness', 'task_coordination'):
             task, context, result = state['tasks'][role], state['contexts'][role], results[role]
@@ -112,6 +187,57 @@ class SweepScheduler:
             if publish:
                 publish(task, result, outcome)
             outcomes.append(outcome)
+        self.runtime.mark_sweep_processed(state['dispositions'])
+        return outcomes
+
+    def _record_usage(self, db, status=None):
+        metadata = getattr(self.provider, 'last_run_metadata', {})
+        db.execute('''INSERT INTO sweep_usage(scope,started_at,completed_at,input_tokens,cached_input_tokens,
+            output_tokens,prompt_bytes,output_bytes,model,status) VALUES (?,?,?,?,?,?,?,?,?,?)''',
+            (self.scope, metadata.get('started_at', time.time()), metadata.get('completed_at', time.time()),
+             metadata.get('input_tokens'), metadata.get('cached_input_tokens'), metadata.get('output_tokens'),
+             metadata.get('prompt_bytes', 0), metadata.get('output_bytes'),
+             metadata.get('resolved_model') or 'gpt-5.6-sol', status or metadata.get('status', 'complete')))
+
+    def _finish_ledger(self, value, state):
+        from .loops import apply_deltas, create_notices, list_loops, render_brief
+        payload = state['ledger_payload']
+        allowed = [item['evidence_ref'] for item in payload['new_items']]
+        published = []
+        with self.runtime._transaction() as db:
+            applied = apply_deltas(db, self.scope, value['deltas'], allowed)
+            self._record_usage(db)
+            rows = list_loops(db, self.scope, 'open', limit=1000)
+            model_reasons = {item['loop_id']: item['reason'] for item in value['notify'][:6]}
+            notices = create_notices(db, self.scope, payload['now'], model_reasons)
+            lines = render_brief(rows)
+            findings = tuple(Finding(line, tuple(rows[index]['evidence_refs'][:3]))
+                             for index, line in enumerate(lines))
+            holes = (() if not applied['rejected'] else (Hole(
+                f"Rejected {len(applied['rejected'])} invalid ledger delta(s); see loop_history."),))
+            reviewed = tuple(unit['ref'] for unit in state['contexts']['awareness'].followup_evidence)
+            notice_text = ' | '.join(f"{item['notice_id']}: {item['reason']}" for item in notices)
+            results = {'awareness': RoleResult(
+                'Open loops ledger updated.' + ((' Notices: ' + notice_text) if notices else ''),
+                findings=findings, holes=holes, followup_reviewed_refs=reviewed),
+                'task_coordination': RoleResult('No eligible loop notice.' if not notices else notice_text)}
+            outcomes = []
+            for role in ('awareness', 'task_coordination'):
+                task, context, result = state['tasks'][role], state['contexts'][role], results[role]
+                gaps = self._gaps(context)
+                if gaps:
+                    result = replace(result, holes=tuple(result.holes) + (Hole(
+                        'Analysis used a bounded preview; full review remains outstanding for: ' +
+                        ', '.join(gaps) + '. Originals remain available through team_recall/team_record.'),))
+                outcome = self.runtime.commit_role_result(
+                    task['task_id'], task['owner_id'], task['owner_generation'], result,
+                    consume_events=True, _connection=db)
+                published.append((task, result, outcome))
+                outcomes.append(outcome)
+        publish = getattr(self.provider, 'publish', None)
+        if publish:
+            for task, result, outcome in published:
+                publish(task, result, outcome)
         self.runtime.mark_sweep_processed(state['dispositions'])
         return outcomes
 
@@ -133,3 +259,14 @@ class SweepScheduler:
     def close(self) -> list[dict[str, Any]]:
         self._pool.shutdown(wait=True)
         return self.collect_completed()
+
+
+def _leaf_text(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from _leaf_text(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _leaf_text(child)

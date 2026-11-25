@@ -54,7 +54,9 @@ class NativeProviderTests(unittest.TestCase):
 class MCPTests(unittest.TestCase):
     def test_stdio_catalog_is_read_only_and_unknown_mutations_rejected(self):
         response = handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}, '/none', 'p')
-        self.assertEqual([tool['name'] for tool in response['result']['tools']], ['team_context', 'team_status', 'team_recall', 'team_record'])
+        self.assertEqual([tool['name'] for tool in response['result']['tools']],
+                         ['team_context', 'team_status', 'team_recall', 'team_record',
+                          'brain_search', 'brain_sessions', 'loops_list'])
         self.assertTrue(all(tool['annotations']['readOnlyHint'] for tool in response['result']['tools']))
         with self.assertRaises(ValueError):
             handle({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'team_intent'}}, '/none', 'p')

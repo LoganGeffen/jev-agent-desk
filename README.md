@@ -130,6 +130,32 @@ read socket through `team_runtime.mcp.request`; no conversation restart is neede
 Historical reconciliation uses a separate bounded ledger and source ID. Run
 `python -m team_runtime.backfill --help` for provider reads and
 `python -m team_runtime.followup_replay --help` for already-retained originals.
+
+An opt-in ledger sweep replaces the bounded follow-up prompt with a durable `loops`
+ledger and append-only `loop_history`. Set `analysis.ledger` to `true`, keep the
+analyst on `gpt-5.6-sol` without a fallback, and optionally configure a shared
+`brain.path`. The monitor incrementally indexes compact source-event fields, recent
+agent-session digests, memory files, and loops into SQLite FTS5. Its MCP adds
+`brain_search`, `brain_sessions`, and `loops_list`; existing configurations retain
+the legacy sweep and context behavior.
+
+Set `compact_brain_context_v1: true` in a context-hook profile, or
+`assistant.compact_brain_context: true` with `assistant.brain_path`, to inject only
+now/soon loops, other-session one-liners, and the brain-search pointer. Explicit
+feedback is recorded with `python -m team_runtime loops-feedback --help` and
+`python -m team_runtime notice-feedback --help`.
+
+Legacy migration is review-first:
+
+```sh
+.venv/bin/python scripts/build_loops_from_followups.py /path/to/read-only-copy.sqlite3 \
+  --scope work --dry-run --output .run/work-monitor/loops-review-YYYY-MM-DD.md
+.venv/bin/python scripts/build_loops_from_followups.py /path/to/team.sqlite3 \
+  --scope work --apply --review .run/work-monitor/loops-review-YYYY-MM-DD.json
+```
+
+The apply command creates a timestamped SQLite backup beside the database while
+holding its write lock and before applying changes. Do not run it until the markdown review is accepted.
 Both require explicit dates and preserve continuous polling cursors. Register each
 staged ledger as a `historical_backfill` source with its own ID and absolute `path`.
 Listing completion, content gaps, ingestion and analysis are separate states;

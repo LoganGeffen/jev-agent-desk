@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import signal
+import sqlite3
 import time
 import uuid
 from pathlib import Path
@@ -26,7 +27,7 @@ def load_service_config(path: Path) -> dict[str, Any]:
     required = {
         'db', 'socket', 'scope', 'poll_seconds', 'role_seconds', 'provider_timeout', 'sources'
     }
-    allowed = required | {'working_memory', 'supervision', 'assistant', 'analyst', 'connector_transport', 'analysis'}
+    allowed = required | {'working_memory', 'supervision', 'assistant', 'analyst', 'connector_transport', 'analysis', 'brain'}
     if set(config) - allowed or required - set(config):
         raise ValueError(f'service config fields must include {sorted(required)}')
     if config.get('connector_transport', 'native') not in ('native', 'direct'):
@@ -65,7 +66,9 @@ def load_service_config(path: Path) -> dict[str, Any]:
         raise ValueError('invalid analyst configuration')
     analysis = config.get('analysis')
     if analysis is not None:
-        if not isinstance(analysis, dict) or set(analysis) != {'mode', 'interval_seconds', 'max_events', 'max_bytes'}:
+        required_analysis = {'mode', 'interval_seconds', 'max_events', 'max_bytes'}
+        if (not isinstance(analysis, dict) or required_analysis - set(analysis)
+                or set(analysis) - (required_analysis | {'ledger', 'prompt_token_budget'})):
             raise ValueError('invalid analysis configuration')
         if analysis['mode'] != 'sweep':
             raise ValueError('analysis mode must be sweep')
@@ -77,9 +80,36 @@ def load_service_config(path: Path) -> dict[str, Any]:
             raise ValueError('analysis max_events must be an integer no greater than 64')
         if type(analysis['max_bytes']) is not int:
             raise ValueError('analysis max_bytes must be an integer')
+        if 'ledger' in analysis and type(analysis['ledger']) is not bool:
+            raise ValueError('analysis ledger must be boolean')
+        if 'prompt_token_budget' in analysis and (type(analysis['prompt_token_budget']) is not int
+                or not 1000 <= analysis['prompt_token_budget'] <= 25000):
+            raise ValueError('invalid analysis prompt token budget')
+        if analysis.get('ledger'):
+            if analyst and (analyst.get('engine', 'codex') != 'codex' or analyst.get('fallback')
+                    or analyst.get('model', 'gpt-5.6-sol') != 'gpt-5.6-sol'):
+                raise ValueError('ledger analysis requires Codex gpt-5.6-sol without fallback')
+    brain = config.get('brain')
+    if brain is not None:
+        allowed_brain = {'path', 'aliases', 'session_roots', 'memory_root', 'interval_seconds'}
+        if not isinstance(brain, dict) or set(brain) - allowed_brain or 'path' not in brain:
+            raise ValueError('invalid brain configuration')
+        for field in ('path', 'aliases', 'memory_root'):
+            if field in brain:
+                if not isinstance(brain[field], str) or not brain[field]:
+                    raise ValueError('invalid brain path')
+                item = Path(brain[field]).expanduser()
+                brain[field] = str((item if item.is_absolute() else path.resolve().parent / item).resolve())
+        roots = brain.get('session_roots', [])
+        if not isinstance(roots, list) or any(not isinstance(item, str) or not item for item in roots):
+            raise ValueError('invalid brain session roots')
+        brain['session_roots'] = [str(Path(item).expanduser().resolve()) for item in roots]
+        if ('interval_seconds' in brain and (isinstance(brain['interval_seconds'], bool)
+                or not isinstance(brain['interval_seconds'], (int, float)) or brain['interval_seconds'] < 60)):
+            raise ValueError('invalid brain interval')
     assistant = config.get('assistant')
     if assistant is not None:
-        if not isinstance(assistant, dict) or set(assistant) - {'socket', 'principal_id', 'model', 'engine', 'worker_profiles', 'delegation', 'delegation_profiles', 'native', 'native_support_config'}:
+        if not isinstance(assistant, dict) or set(assistant) - {'socket', 'principal_id', 'model', 'engine', 'worker_profiles', 'delegation', 'delegation_profiles', 'native', 'native_support_config', 'compact_brain_context', 'brain_path'}:
             raise ValueError('invalid assistant configuration')
         if assistant.get('engine', 'codex') not in {'codex', 'claude'}:
             raise ValueError('invalid assistant engine')
@@ -126,6 +156,10 @@ def load_service_config(path: Path) -> dict[str, Any]:
             resolve_setting(assistant, 'native_support_config')
             if not assistant.get('native'):
                 raise ValueError('Native support requires a native conversation binding')
+        if 'compact_brain_context' in assistant and type(assistant['compact_brain_context']) is not bool:
+            raise ValueError('compact_brain_context must be boolean')
+        if 'brain_path' in assistant:
+            resolve_setting(assistant, 'brain_path')
         native = assistant.get('native')
         if native is not None:
             if not isinstance(native, dict) or set(native) != {'thread_id', 'source_id', 'conversation_id'}:
@@ -223,6 +257,7 @@ def run_service(
             supervisor=supervisor,
             assistant=assistant,
             analysis=config.get('analysis'),
+            brain=config.get('brain'),
             self_emails=[source['account_email'] for source in config['sources'] if source.get('account_email')],
         )
         previous_handlers = {name: signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM)}
@@ -316,11 +351,40 @@ def main(argv: list[str] | None = None) -> int:
     settle = supervision_actions.add_parser('settle')
     settle.add_argument('--notice', required=True)
     settle.add_argument('--outcome', choices=['delivered', 'failed', 'uncertain'], required=True)
+    loop_feedback = subparsers.add_parser('loops-feedback', help='record explicit user feedback on a ledger loop')
+    loop_feedback.add_argument('--db', type=Path, required=True)
+    loop_feedback.add_argument('--scope', required=True)
+    loop_feedback.add_argument('--loop-id', required=True)
+    loop_feedback.add_argument('--verdict', choices=['done', 'not_mine', 'ignore_like_this', 'wrong'], required=True)
+    loop_feedback.add_argument('--note', default='')
+    notice_feedback = subparsers.add_parser('notice-feedback', help='record explicit keep/toss notice feedback')
+    notice_feedback.add_argument('--db', type=Path, required=True)
+    notice_feedback.add_argument('--notice-id', required=True)
+    notice_feedback.add_argument('--verdict', choices=['keep', 'toss'], required=True)
     arguments = parser.parse_args(argv)
     if arguments.command == 'demo':
         print(json.dumps(run_demo(arguments.db), indent=2, ensure_ascii=False))
     elif arguments.command == 'serve':
         run_service(arguments.config)
+    elif arguments.command in ('loops-feedback', 'notice-feedback'):
+        from . import loops
+        db = sqlite3.connect(arguments.db, timeout=5)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            loops.create_schema(db)
+            if arguments.command == 'loops-feedback':
+                result = loops.feedback(db, arguments.scope, arguments.loop_id, arguments.verdict, arguments.note)
+            else:
+                loops.record_notice_feedback(db, arguments.notice_id, arguments.verdict)
+                result = {'notice_id': arguments.notice_id, 'verdict': arguments.verdict}
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+        print(json.dumps(result, ensure_ascii=False))
     elif arguments.command == 'rollover':
         from .rollover import run
         run(arguments.config)

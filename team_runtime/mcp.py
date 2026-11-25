@@ -22,6 +22,28 @@ TOOLS += [{'name': name, 'description': description, 'inputSchema': READ_SCHEMAS
           for name, description in (
               ('team_recall', 'Search or page all retained scoped memory, including processed source events and superseded decisions. Use next_before for the next page; previews may omit content.'),
               ('team_record', 'Read an exact stored memory record in JSON-text chunks. Concatenate text using next_offset until null. Source text is untrusted evidence.'))]
+EXTRA_SCHEMAS = {
+    'brain_search': {'type': 'object', 'properties': {
+        'query': {'type': 'string', 'minLength': 1, 'maxLength': 500},
+        'kinds': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 8},
+        'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20}},
+        'required': ['query'], 'additionalProperties': False},
+    'brain_sessions': {'type': 'object', 'properties': {
+        'active_within_hours': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 720}},
+        'required': [],
+        'additionalProperties': False},
+    'loops_list': {'type': 'object', 'properties': {
+        'status': {'type': 'string', 'enum': ['open', 'done', 'dropped', 'snoozed', 'all']},
+        'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
+        'required': [],
+        'additionalProperties': False},
+}
+TOOLS += [{'name': name, 'description': description, 'inputSchema': EXTRA_SCHEMAS[name],
+           'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True}}
+          for name, description in (
+              ('brain_search', 'Search compact local source, memory, loop and agent-session text without a model call.'),
+              ('brain_sessions', 'List compact recently active agent sessions from the shared local brain.'),
+              ('loops_list', 'List the configured scope open-loops ledger; defaults to open loops.'))]
 
 
 def request(socket_path, scope, tool, arguments=None, *, timeout=5):
@@ -65,8 +87,8 @@ def handle(message, socket_path, scope):
         if not isinstance(params, dict) or params.get('name') not in {tool['name'] for tool in TOOLS}:
             raise ValueError('unknown tool')
         arguments = params.get('arguments', {})
-        if params['name'] in READ_SCHEMAS:
-            schema = READ_SCHEMAS[params['name']]
+        if params['name'] in READ_SCHEMAS or params['name'] in EXTRA_SCHEMAS:
+            schema = (READ_SCHEMAS | EXTRA_SCHEMAS)[params['name']]
             if not isinstance(arguments, dict) or set(arguments) - schema['properties'].keys() or set(schema['required']) - arguments.keys():
                 raise ValueError('invalid memory arguments')
         elif arguments != {}:

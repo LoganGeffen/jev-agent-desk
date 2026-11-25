@@ -6,6 +6,7 @@ import socket
 import stat
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -19,10 +20,13 @@ MAX_REQUEST_BYTES = 1024 * 1024
 
 
 class ReadSocket:
-    def __init__(self, runtime: TeamRuntime, path: str | Path, scope: str):
+    def __init__(self, runtime: TeamRuntime, path: str | Path, scope: str, *, brain_path: str | Path | None = None,
+                 brain_aliases: str | Path | None = None):
         self.runtime = runtime
         self.path = Path(path).resolve()
         self.scope = scope
+        self.brain_path = Path(brain_path) if brain_path else None
+        self.brain_aliases = brain_aliases
         self.conversation_view = None
         self._stop = threading.Event()
         self._listener: socket.socket | None = None
@@ -121,6 +125,42 @@ class ReadSocket:
             arguments = payload.get('arguments', {})
             if payload['tool'] in memory.READ_SCHEMAS:
                 return {'result': memory.read(self.runtime, self.scope, payload['tool'], arguments)}
+            if payload['tool'] == 'loops_list':
+                from .loops import list_loops
+                if set(arguments) - {'status', 'limit'}:
+                    raise ValueError
+                status, limit = arguments.get('status', 'open'), arguments.get('limit', 100)
+                if status not in ('open', 'done', 'dropped', 'snoozed', 'all') or type(limit) is not int or not 1 <= limit <= 100:
+                    raise ValueError
+                with self.runtime.lock:
+                    rows = list_loops(self.runtime.connection, self.scope, status, limit=limit)
+                return {'result': {'scope': self.scope, 'loops': rows}}
+            if payload['tool'] in {'brain_search', 'brain_sessions'}:
+                if self.brain_path is None or not self.brain_path.exists():
+                    return {'error': 'brain unavailable'}
+                from .brain import Brain
+                brain = Brain(self.brain_path, self.brain_aliases, read_only=True)
+                try:
+                    if payload['tool'] == 'brain_search':
+                        if set(arguments) - {'query', 'kinds', 'limit'} or 'query' not in arguments:
+                            raise ValueError
+                        query, kinds, limit = arguments['query'], arguments.get('kinds'), arguments.get('limit', 8)
+                        if (not isinstance(query, str) or not 1 <= len(query) <= 500 or
+                                kinds is not None and (not isinstance(kinds, list) or len(kinds) > 8 or
+                                any(not isinstance(kind, str) for kind in kinds)) or
+                                type(limit) is not int or not 1 <= limit <= 20):
+                            raise ValueError
+                        result = brain.search(query, self.scope, kinds, limit)
+                    else:
+                        if set(arguments) - {'active_within_hours'}:
+                            raise ValueError
+                        hours = arguments.get('active_within_hours', 24)
+                        if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= 720:
+                            raise ValueError
+                        result = brain.sessions(hours)
+                finally:
+                    brain.close()
+                return {'result': {'scope': self.scope, 'results': result}}
             if arguments != {}:
                 raise ValueError
             if payload['tool'] == 'team_context':
@@ -147,6 +187,7 @@ class TeamMonitor:
         supervisor: Any | None = None,
         assistant: Any | None = None,
         analysis: dict[str, Any] | None = None,
+        brain: dict[str, Any] | None = None,
         self_emails: Iterable[str] = (),
     ):
         if not isinstance(scope, str) or not scope.strip():
@@ -169,6 +210,16 @@ class TeamMonitor:
                 raise ValueError(f'duplicate source_id {source.source_id!r}')
             source_ids.add(source.source_id)
         self.sweep_mode = bool(analysis and analysis.get('mode') == 'sweep')
+        self.brain_config = brain
+        self.brain = None
+        self.brain_pool = None
+        self.brain_future = None
+        if brain:
+            from .brain import Brain
+            writer = Brain(brain['path'], brain.get('aliases'))
+            writer.close()
+            self.brain = Brain(brain['path'], brain.get('aliases'), read_only=True)
+            self.brain_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='team-brain')
         if self.sweep_mode:
             from .sweep import SweepScheduler
             self.scheduler = SweepScheduler(
@@ -176,10 +227,15 @@ class TeamMonitor:
                 interval_seconds=analysis['interval_seconds'],
                 max_events=analysis['max_events'], max_bytes=analysis['max_bytes'],
                 self_emails=self_emails,
+                ledger=analysis.get('ledger', False),
+                prompt_token_budget=analysis.get('prompt_token_budget', 25000),
+                brain=self.brain,
             )
         else:
             self.scheduler = TeamScheduler(runtime, provider, max_workers=max_workers, event_limit=8)
-        self.socket = ReadSocket(runtime, socket_path, scope)
+        self.socket = ReadSocket(runtime, socket_path, scope,
+                                 brain_path=brain.get('path') if brain else None,
+                                 brain_aliases=brain.get('aliases') if brain else None)
         self.supervisor = supervisor
         self.assistant = assistant
         self.source_locks = {source.source_id: threading.RLock() for source in self.sources}
@@ -205,6 +261,7 @@ class TeamMonitor:
             next_poll = 0.0
             next_supervision = 0.0
             next_assistant = 0.0
+            next_brain = 0.0
             while not self.stop_event.is_set():
                 self.scheduler.collect_completed()
                 now = time.monotonic()
@@ -219,6 +276,15 @@ class TeamMonitor:
                 if self.supervisor and now >= next_supervision:
                     self.supervisor.tick()
                     next_supervision = now + self.supervisor.poll_seconds
+                if self.brain and now >= next_brain:
+                    if self.brain_future is None or self.brain_future.done():
+                        if self.brain_future:
+                            try:
+                                self.brain_future.result()
+                            except Exception:
+                                pass
+                        self.brain_future = self.brain_pool.submit(self._index_brain)
+                        next_brain = now + self.brain_config.get('interval_seconds', 300)
                 self.scheduler.submit_due(time.time(), require_events=True)
                 self.stop_event.wait(min(0.1, max(0.0, next_poll - time.monotonic())))
         finally:
@@ -232,6 +298,21 @@ class TeamMonitor:
                 close = getattr(source, 'close', None)
                 if close:
                     close()
+            if self.brain:
+                self.brain_pool.shutdown(wait=True)
+                self.brain.close()
+
+    def _index_brain(self):
+        from .brain import Brain
+        brain = Brain(self.brain_config['path'], self.brain_config.get('aliases'))
+        try:
+            brain.index_monitor_db(self.runtime.path, self.scope)
+            brain.index_loops(self.runtime.path, self.scope)
+            brain.index_sessions(self.brain_config.get('session_roots', ()))
+            if self.brain_config.get('memory_root'):
+                brain.index_memory(self.brain_config['memory_root'])
+        finally:
+            brain.close()
 
     def _refresh_native(self):
         source_id = self.assistant.native_state.config['source_id']
