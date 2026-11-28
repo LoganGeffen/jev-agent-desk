@@ -464,10 +464,11 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         tools = {t['name']: t for t in body['result']['tools']}
         self.assertEqual(set(tools), {'get_briefing', 'list_sessions', 'get_session_tail', 'send_to_session', 'ask_orchestrator',
                                       'check_reply', 'get_session', 'get_history', 'respond_to_prompt', 'interrupt_session',
-                                      'start_session', 'close_session', 'what_needs_me', 'get_updates'})
-        for name in ('respond_to_prompt', 'interrupt_session', 'start_session', 'close_session'):
+                                      'start_session', 'close_session', 'what_needs_me', 'get_updates',
+                                      'brain_search', 'brain_sessions', 'loops_list', 'loops_feedback'})
+        for name in ('respond_to_prompt', 'interrupt_session', 'start_session', 'close_session', 'loops_feedback'):
             self.assertFalse(tools[name]['annotations']['readOnlyHint'], name)
-        for name in ('get_session', 'get_history', 'what_needs_me'):
+        for name in ('get_session', 'get_history', 'what_needs_me', 'brain_search', 'brain_sessions', 'loops_list'):
             self.assertTrue(tools[name]['annotations']['readOnlyHint'], name)
         self.assertTrue(tools['close_session']['annotations']['destructiveHint'])
 
@@ -766,6 +767,47 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         self.assertNotIn('Dog Data', text.split('Unread finished replies:')[1].split('\n')[0])
         self.assertIn('George: await his reply', text)
         self.assertEqual(self.typed('Perm'), b'')
+
+
+class BrainTools(__import__('unittest').TestCase):
+    def test_loops_and_search_read_every_scope_socket_and_report_missing_ones(self):
+        import socket as socket_module, tempfile
+        folder = Path(tempfile.mkdtemp(prefix='brain-', dir='/tmp'))
+        (folder / 'work-monitor').mkdir()
+        server = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+        server.bind(str(folder / 'work-monitor' / 'monitor.sock'))
+        server.listen()
+        seen = []
+
+        def serve():
+            for _ in range(2):
+                client, _ = server.accept()
+                with client, client.makefile('rwb') as stream:
+                    request = json.loads(stream.readline())
+                    seen.append(request)
+                    result = ({'loops': [{'loop_id': 'L1', 'title': 'Approve sprint invoice', 'kind': 'decision_needed',
+                                          'priority': 'now', 'counterpart': 'Kevelin', 'due_at': None}]}
+                              if request['tool'] == 'loops_list' else
+                              {'results': [{'ref': 'e1', 'kind': 'source_event', 'title': 'gmail', 'when': 1795000000,
+                                            'snippet': 'Sam shipped the DNA samples'}]})
+                    stream.write((json.dumps({'result': result}) + '\n').encode())
+                    stream.flush()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        connector = voice_mcp.VoiceConnector(None, folder, folder / 'c.json', folder / 'log.jsonl', folder / 'rules.md')
+        loops = connector.loops_list({})
+        self.assertIn('[now] Approve sprint invoice (decision_needed / Kevelin) id=work:L1', loops)
+        self.assertIn('personal, jev memory unavailable', loops)
+        found = connector.brain_search({'query': 'Sam DNA', 'scope': 'work'})
+        self.assertIn('Sam shipped the DNA samples', found)
+        self.assertNotIn('unavailable', found)
+        thread.join(5)
+        server.close()
+        self.assertEqual([r['tool'] for r in seen], ['loops_list', 'brain_search'])
+        self.assertEqual(seen[1]['arguments'], {'query': 'Sam DNA', 'limit': 8})
+        with self.assertRaises(ValueError):
+            connector.loops_feedback({'loop': 'L1', 'verdict': 'done'})
 
 
 class PromptParsing(__import__('unittest').TestCase):
