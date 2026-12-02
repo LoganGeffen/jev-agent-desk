@@ -177,7 +177,7 @@ class VoiceMCPEndToEnd(VoiceMCPBase):
         self.assertEqual(self.post({'jsonrpc': '2.0', 'method': 'notifications/initialized'})[0], 202)
         status, body = self.post({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
         self.assertEqual(status, 200)
-        self.assertLessEqual({'orient', 'list_sessions', 'get_session_tail', 'send_to_session', 'ask_orchestrator', 'check_reply'},
+        self.assertLessEqual({'orient', 'list_sessions', 'get_session', 'send_to_session', 'ask_orchestrator', 'check_reply'},
                              {t['name'] for t in body['result']['tools']})
         first = self.call('list_sessions')
         self.assertFalse(first['isError'], first)
@@ -190,15 +190,13 @@ class VoiceMCPEndToEnd(VoiceMCPBase):
         self.initialize()
         self.assertEqual(len(self.call('list_sessions')['content']), 2)
 
-    def test_orient_combines_time_live_sessions_settled_notes_briefs_and_threads(self):
-        self.assertFalse(self.call('remember', {'note': 'Sam SOW is signed; stop raising it.', 'about': 'Sam'})['isError'])
+    def test_orient_combines_time_live_sessions_briefs_and_threads(self):
         text = self.call('orient')['content'][0]['text']
         self.assertIn('Now: ', text)
         self.assertIn('Live sessions: ', text)
         self.assertIn('Dog Data', text)
-        self.assertIn('[Sam] Sam SOW is signed; stop raising it.', text)
-        self.assertIn('Fri Nov 20: Kyla asked to meet', text)
-        self.assertIn('stale: trust the raw sources', text)
+        self.assertNotIn('Kyla asked to meet', text)
+        self.assertIn('skipped as stale', text)
         self.assertIn('George: await his reply', text)
         self.assertNotIn('Personal brief', text)
 
@@ -252,13 +250,6 @@ class VoiceMCPEndToEnd(VoiceMCPBase):
                 break
             time.sleep(0.3)
         self.assertIn('The paper review has two open comments.', checked)
-
-    def test_session_tail_reads_screen_without_changing_selection(self):
-        selected = self.app.observe()['selected']
-        result = self.call('get_session_tail', {'session': 'notes'})
-        self.assertFalse(result['isError'], result)
-        self.assertIn('Notes is', result['content'][0]['text'])
-        self.assertEqual(self.app.observe()['selected'], selected)
 
     def test_missing_orchestrator_or_desk_sends_nothing(self):
         self.command_config.write_text(json.dumps({'agent_orchestrator': {'identity': '1:2:claude:gone'}}))
@@ -466,15 +457,14 @@ class VoiceMCPSessionControl(VoiceMCPBase):
     def test_tools_list_keeps_the_six_and_adds_the_new_ones(self):
         status, body = self.post({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
         tools = {t['name']: t for t in body['result']['tools']}
-        self.assertEqual(set(tools), {'orient', 'list_sessions', 'get_session_tail', 'send_to_session', 'ask_orchestrator',
-                                      'check_reply', 'get_session', 'get_history', 'respond_to_prompt', 'interrupt_session',
-                                      'start_session', 'close_session', 'rename_session', 'what_needs_me', 'get_updates',
-                                      'brain_search', 'brain_sessions', 'loops_list', 'loops_feedback', 'recent_activity',
-                                      'search_transcripts', 'read_transcript', 'read_file', 'remember'})
-        for name in ('respond_to_prompt', 'interrupt_session', 'start_session', 'close_session', 'rename_session', 'loops_feedback',
-                     'remember'):
+        self.assertEqual(set(tools), {'orient', 'list_sessions', 'send_to_session', 'ask_orchestrator', 'check_reply',
+                                      'get_session', 'respond_to_prompt', 'interrupt_session', 'start_session',
+                                      'close_session', 'rename_session', 'what_needs_me', 'get_updates', 'brain_search',
+                                      'loops_list', 'loops_feedback', 'recent_activity', 'search_transcripts',
+                                      'read_transcript', 'read_file'})
+        for name in ('respond_to_prompt', 'interrupt_session', 'start_session', 'close_session', 'rename_session', 'loops_feedback'):
             self.assertFalse(tools[name]['annotations']['readOnlyHint'], name)
-        for name in ('get_session', 'get_history', 'what_needs_me', 'brain_search', 'brain_sessions', 'loops_list', 'orient',
+        for name in ('get_session', 'what_needs_me', 'brain_search', 'loops_list', 'orient',
                      'recent_activity', 'search_transcripts', 'read_transcript', 'read_file'):
             self.assertTrue(tools[name]['annotations']['readOnlyHint'], name)
         self.assertTrue(tools['close_session']['annotations']['destructiveHint'])
@@ -502,24 +492,6 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         self.assertGreater(len(full), 4000)
         self.assertLess(len(full), 6500)
         self.assertEqual(self.typed('Perm'), b'')
-
-    def test_get_history_pages_older_turns(self):
-        target = self.open_pane('Hist')
-        self.turns[target['thread_id']] = [
-            {'id': f't{i}', 'status': 'completed', 'items': [
-                {'type': 'userMessage', 'content': [{'type': 'text', 'text': f'question {i}'}]},
-                {'type': 'agentMessage', 'text': f'answer {i}'}]} for i in range(25)]
-        seen, before = [], None
-        for _ in range(10):
-            text = self.text('get_history', {'session': 'hist', **({'before': before} if before else {})})
-            seen.extend(int(n) for n in re.findall(r'answer (\d+)', text))
-            if 'before=' not in text:
-                self.assertIn('start of this conversation', text)
-                break
-            before = text.rsplit('before=', 1)[1].strip()
-        self.assertEqual(sorted(seen), list(range(25)))
-        self.assertEqual(len(seen), 25)
-        self.assertTrue(self.call('get_history', {'session': 'hist', 'before': '!!'})['isError'])
 
     def test_respond_to_prompt_sends_only_a_displayed_option(self):
         self.open_pane('Perm', 'permission.txt', 'prompt')
@@ -978,13 +950,6 @@ class ContextTools(__import__('unittest').TestCase):
         self.assertIn('monitor:work:awareness failing (50 in a row)', health)
         self.assertIn('slack-dms last ok 9.0h ago (HTTP 401)', health)
         self.assertNotIn('work-gmail', health)
-
-    def test_settled_notes_are_newest_first(self):
-        path = self.home / 'settled.jsonl'
-        self.vc.remember(path, 'first', 'a', '', 1795000000)
-        self.vc.remember(path, 'second', '', '', 1795000100)
-        self.assertEqual([n['note'] for n in self.vc.settled(path)], ['second', 'first'])
-        self.assertEqual(self.vc.settled(self.home / 'missing.jsonl'), [])
 
 
 class PromptParsing(__import__('unittest').TestCase):

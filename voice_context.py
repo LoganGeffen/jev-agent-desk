@@ -1,5 +1,5 @@
 """Read-only local context for the voice connector: full Claude Code and Codex transcripts,
-home-directory files, raw monitor source events, and Logan's settled notes."""
+home-directory files and raw monitor source events."""
 from contextlib import closing
 import json
 import os
@@ -483,26 +483,3 @@ def source_health(monitors, now, stale_after=6 * 3600):
         if bad:
             lines.append(f'{scope} stale sources: ' + '; '.join(bad))
     return lines
-
-
-# ---- settled notes ------------------------------------------------------------
-def remember(path, note, about, who, now):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    record = {'at': time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(now)), 'about': about or '', 'note': note, 'by': who or ''}
-    with path.open('a') as stream:
-        stream.write(json.dumps(record, ensure_ascii=False) + '\n')
-    return record
-
-
-def settled(path, limit=25):
-    try:
-        lines = path.read_text().splitlines()
-    except OSError:
-        return []
-    rows = []
-    for line in lines:
-        try:
-            rows.append(json.loads(line))
-        except ValueError:
-            continue
-    return rows[-limit:][::-1]

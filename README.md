@@ -1300,11 +1300,11 @@ for that application (team certs, issuer, AUD, allowed email); anything else is 
 Sends use the Desk's `/api/request` literal path with a freshly captured tab/pane/identity, so
 wording, identity checks, no-retry and reply observation are the Desk's own. `ask_orchestrator`
 targets the identity in the Command Desk config's `agent_orchestrator`. Tools: `get_briefing`,
-`list_sessions`, `get_session_tail`, `send_to_session`, `ask_orchestrator`, `check_reply`.
+`list_sessions`, `send_to_session`, `ask_orchestrator`, `check_reply`.
 
 Session control (all through existing Desk APIs, each write attempted once and logged):
 `get_session` (state, last message and reply from `/api/history`, plus any permission prompt or
-question parsed from the bottom of the pane), `get_history` (paged older turns),
+question parsed from the bottom of the pane),
 `respond_to_prompt` (presses the number of a displayed option via `/api/input` after
 re-confirming pane identity and the same prompt; success only when the prompt clears),
 `interrupt_session` (Escape via `/api/input`, only while working or prompting), `start_session`
