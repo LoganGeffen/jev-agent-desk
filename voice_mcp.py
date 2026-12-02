@@ -471,7 +471,7 @@ class VoiceConnector:
             parts.append('Calendar, next 72 hours:\n' + '\n'.join(
                 f"- {time.strftime('%a %b %d %H:%M', time.localtime(start))} {title}"
                 + (f' (Logan: {reply})' if reply and reply != 'accepted' else '') for start, title, reply in events[:15]))
-        recent = voice_context.recent_events(monitors, hours=24, limit=8, skip=('drive',), important_only=True)
+        recent = voice_context.recent_events(monitors, hours=24, limit=8, skip=('drive', 'git'), important_only=True)
         if recent:
             parts.append('Latest Slack and email from people, last 24 hours (more and in full via recent_activity):\n'
                          + '\n'.join(clip(line, 200) for line in recent))
