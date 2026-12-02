@@ -69,10 +69,15 @@ def _message(record: Mapping[str, Any]) -> tuple[str | None, str]:
     return role if role in ('user', 'assistant') else None, redact(' '.join(_strings(content)))
 
 
+_INJECTED = re.compile(r'<(system-reminder|environment_context|user_instructions|local-command-caveat)>.*?</\1>', re.S)
+_NOT_ASKS = ('<', 'Tool loaded.', '# AGENTS.md', '[Request interrupted', 'This session is being continued', 'Caveat:')
+
+
 def session_digest(path: Path, *, max_bytes: int = 1024 * 1024) -> dict[str, Any] | None:
     users, assistants = [], []
     first_user = None
     cwd = model = title = None
+    title_custom = False
     when = path.stat().st_mtime
     with path.open('rb') as handle:
         head = handle.read(min(512 * 1024, max_bytes))
@@ -96,10 +101,14 @@ def session_digest(path: Path, *, max_bytes: int = 1024 * 1024) -> dict[str, Any
         metadata = row.get('payload') if isinstance(row.get('payload'), dict) else row
         cwd = metadata.get('cwd') if isinstance(metadata.get('cwd'), str) else cwd
         model = metadata.get('model') if isinstance(metadata.get('model'), str) else model
-        title = row.get('title') if isinstance(row.get('title'), str) else title
+        for key in ('title', 'customTitle', 'aiTitle'):
+            if isinstance(row.get(key), str) and row[key].strip() and not (key == 'aiTitle' and title_custom):
+                title, title_custom = row[key].strip(), title_custom or key == 'customTitle'
         when = max(when, _timestamp(row.get('timestamp') or row.get('created_at')) or 0)
         role, text = _message(row)
-        text = ' '.join(text.split())[:2000]
+        text = ' '.join(_INJECTED.sub(' ', text).split())[:2000]
+        if role == 'user' and (row.get('isMeta') or row.get('isCompactSummary') or text.startswith(_NOT_ASKS)):
+            continue
         if role == 'user' and text:
             first_user = first_user or text
             users.append(text)
@@ -240,7 +249,7 @@ class Brain:
             try:
                 stat = path.stat()
                 source_key = 'session:' + hashlib.sha256(str(path.resolve()).encode()).hexdigest()
-                cursor = f'{stat.st_mtime_ns}:{stat.st_size}'
+                cursor = f'digest-v2:{stat.st_mtime_ns}:{stat.st_size}'
                 old = self.db.execute('SELECT cursor FROM brain_index_state WHERE source_key=?', (source_key,)).fetchone()
                 if old and old['cursor'] == cursor:
                     continue

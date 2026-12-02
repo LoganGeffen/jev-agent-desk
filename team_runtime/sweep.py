@@ -56,9 +56,12 @@ class SweepScheduler:
                 self.runtime.advance_sweep(self.scope, self.interval_seconds, now, dispositions)
                 return []
         selected, overflow, used = [], [], 0
+        max_bytes = self.max_bytes
+        if self.ledger:
+            max_bytes = min(max_bytes, self._ledger_room())
         for event in filtered.kept:
             cost = len(json.dumps(event['payload'], ensure_ascii=False).encode()) + 512
-            if len(selected) < self.max_events and (not selected or used + cost <= self.max_bytes):
+            if len(selected) < self.max_events and (used + cost <= max_bytes or not selected and not self.ledger):
                 selected.append(event)
                 used += cost
             else:
@@ -106,26 +109,41 @@ class SweepScheduler:
             return []
         return [self._future]
 
+    def _ledger_room(self):
+        from .loops import active_rules, compact_open
+        fixed = {'open_loops': compact_open(self.runtime.connection, self.scope),
+                 'user_rules': active_rules(self.runtime.connection, self.scope)}
+        # 4 bytes per token, less the provider's instruction text and the payload envelope.
+        return (self.prompt_token_budget - 500) * 4 - len(json.dumps(fixed, ensure_ascii=False).encode()) - 2048
+
     def _ledger_payload(self, context, now):
         from .loops import active_rules, compact_open
-        items, snippets = [], {}
+        items = []
         for event in context.pending_events:
             if event['event_id'] == 'sweep-overflow':
                 continue
-            ref = event['evidence_ref']
-            item = {'event_id': event['event_id'], 'source_id': event['source_id'],
-                    'evidence_ref': ref, 'accepted_at': event['accepted_at'], 'payload': event['payload']}
-            items.append(item)
-            if self.brain:
-                query = ' '.join(str(value) for value in _leaf_text(event['payload']))[:500]
-                if query:
-                    snippets[ref] = self.brain.search(query, self.scope, limit=3)
+            items.append({'event_id': event['event_id'], 'source_id': event['source_id'],
+                          'evidence_ref': event['evidence_ref'], 'accepted_at': event['accepted_at'],
+                          'payload': event['payload']})
         payload = {'scope': self.scope, 'now': now, 'timezone': 'America/New_York',
                    'open_loops': compact_open(self.runtime.connection, self.scope),
-                   'new_items': items, 'brain_snippets': snippets,
+                   'new_items': items, 'brain_snippets': {},
                    'user_rules': active_rules(self.runtime.connection, self.scope),
                    'prompt_token_budget': self.prompt_token_budget}
-        if (len(json.dumps(payload, ensure_ascii=False).encode()) + 3) // 4 > self.prompt_token_budget - 500:
+        limit = (self.prompt_token_budget - 500) * 4
+        size = len(json.dumps(payload, ensure_ascii=False).encode())
+        if self.brain:
+            for item in items:
+                query = ' '.join(str(value) for value in _leaf_text(item['payload']))[:500]
+                if not query:
+                    continue
+                found = self.brain.search(query, self.scope, limit=3)
+                cost = len(json.dumps({item['evidence_ref']: found}, ensure_ascii=False).encode()) + 2
+                if size + cost > limit:
+                    break
+                payload['brain_snippets'][item['evidence_ref']] = found
+                size += cost
+        if (size + 3) // 4 > self.prompt_token_budget - 500:
             raise ValueError('ledger sweep input exceeds token budget')
         return payload
 
@@ -207,6 +225,13 @@ class SweepScheduler:
         with self.runtime._transaction() as db:
             applied = apply_deltas(db, self.scope, value['deltas'], allowed)
             self._record_usage(db)
+            # The ledger read every sent item in full, beyond the bounded follow-up preview.
+            from .followups import evidence_units, mark_reviewed
+            sent = {item['event_id'] for item in payload['new_items']}
+            units = evidence_units([event for event in state['contexts']['awareness'].pending_events
+                                    if event['event_id'] in sent])
+            mark_reviewed(db, self.scope, state['tasks']['awareness']['task_id'],
+                          [unit['ref'] for unit in units], units, payload['now'])
             rows = list_loops(db, self.scope, 'open', limit=1000)
             model_reasons = {item['loop_id']: item['reason'] for item in value['notify'][:6]}
             notices = create_notices(db, self.scope, payload['now'], model_reasons)
@@ -215,7 +240,9 @@ class SweepScheduler:
                              for index, line in enumerate(lines))
             holes = (() if not applied['rejected'] else (Hole(
                 f"Rejected {len(applied['rejected'])} invalid ledger delta(s); see loop_history."),))
-            reviewed = tuple(unit['ref'] for unit in state['contexts']['awareness'].followup_evidence)
+            marked = {unit['ref'] for unit in units}
+            reviewed = tuple(unit['ref'] for unit in state['contexts']['awareness'].followup_evidence
+                             if unit['ref'] not in marked)
             notice_text = ' | '.join(f"{item['notice_id']}: {item['reason']}" for item in notices)
             results = {'awareness': RoleResult(
                 'Open loops ledger updated.' + ((' Notices: ' + notice_text) if notices else ''),

@@ -95,6 +95,23 @@ class BrainTests(unittest.TestCase):
                 'stripe_api_key=abcdefghijklmnop'):
             self.assertNotIn('abcdefghijklmnop', redact(secret))
 
+    def test_session_digest_ignores_injected_turns_and_uses_ai_title(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = Path(folder) / 'session.jsonl'
+            session.write_text('\n'.join(json.dumps(row) for row in (
+                {'type': 'user', 'message': {'role': 'user', 'content': '# AGENTS.md instructions for /home/x'}},
+                {'type': 'user', 'message': {'role': 'user', 'content': 'Pack for Mexico <system-reminder>noise</system-reminder>'}},
+                {'type': 'user', 'isMeta': True, 'message': {'role': 'user', 'content': 'Caveat: local command'}},
+                {'type': 'ai-title', 'aiTitle': 'Mexico packing'},
+                {'type': 'assistant', 'message': {'role': 'assistant', 'content': 'List ready'}},
+                {'type': 'user', 'isCompactSummary': True, 'message': {'role': 'user', 'content': 'This session is being continued'}},
+            )) + '\n')
+            digest = session_digest(session)
+            self.assertEqual(digest['title'], 'Mexico packing')
+            self.assertEqual(digest['last_ask'], 'Pack for Mexico')
+            self.assertNotIn('AGENTS', digest['body'])
+            self.assertNotIn('noise', digest['body'])
+
     def test_compact_context_cap(self):
         loops = [dict(open_delta(str(i), 'x' * 240), loop_id=str(i), priority='now') for i in range(30)]
         sessions = [{'name': 's' * 100, 'cwd': '/tmp/' + 'x' * 100, 'last_ask': 'a' * 300,
@@ -129,6 +146,35 @@ class LedgerSweepTests(unittest.TestCase):
             self.assertEqual(len(outcomes), 2)
             self.assertEqual(list_loops(runtime.connection, 'work')[0]['title'], 'Review Sam shipment')
             self.assertEqual(runtime.connection.execute('SELECT input_tokens FROM sweep_usage').fetchone()[0], 25)
+            scheduler.close(); runtime.close()
+
+    def test_ledger_selection_fits_token_budget_and_overflows_the_rest(self):
+        seen = {}
+        class Provider:
+            last_run_metadata = {'status': 'complete'}
+            def run_ledger_sweep(self, payload):
+                seen['payload'] = payload
+                return {'deltas': [], 'notify': [], 'brief': None}
+            def publish(self, *args):
+                pass
+        class Brain:
+            def search(self, query, scope, limit=3):
+                return [{'kind': 'session', 'ref': 'session:x', 'title': 't', 'when': 1, 'snippet': 'y' * 900}] * limit
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = TeamRuntime(Path(folder) / 'team.db', pull_forward=False)
+            runtime.accept_batch('work', 'mail', None, '1', [
+                SourceEvent(f'big-{index}', f'i{index}', 1, {'text': f'Request {index} ' + 'x' * 6000}, f'mail:{index}')
+                for index in range(30)])
+            scheduler = SweepScheduler(runtime, Provider(), scope='work', interval_seconds=1800,
+                                       max_events=64, max_bytes=196608, ledger=True, brain=Brain())
+            outcomes = scheduler.run_due(time.time() + 1801)
+            self.assertNotIn('failed', [item['status'] for item in outcomes])
+            payload = seen['payload']
+            self.assertLessEqual((len(json.dumps(payload, ensure_ascii=False).encode()) + 3) // 4, 25000 - 500)
+            self.assertLess(len(payload['new_items']), 30)
+            pending = runtime.connection.execute(
+                "SELECT count(*) FROM source_events WHERE disposition='pending'").fetchone()[0]
+            self.assertEqual(pending, 0)
             scheduler.close(); runtime.close()
 
     def test_no_event_sweep_creates_durable_due_notice(self):
