@@ -386,8 +386,22 @@ QUIET_SOURCES = ('local-work-sessions', 'local-jev-sessions', 'history-', 'histo
                  'assistant-worker', '-verification', 'connected-calendars')
 
 
+DRIVE_WHEN = re.compile(r'^drive \w{3} \d\d \d\d:\d\d ')
+
+
+def words(text):
+    return re.findall(r'[0-9a-z]+', str(text or '').casefold())
+
+
+def has_words(text, terms):
+    """Every term starts a word in text, so "blu" finds "BLU Dog" but not "GBLUP"."""
+    text = text.casefold()
+    return all(re.search(r'(?<![0-9a-z])' + re.escape(t), text) for t in terms)
+
+
 def recent_events(monitors, hours=24, source=None, query=None, limit=30, skip=(), important_only=False):
     since = time.time() - float(hours) * 3600
+    terms = words(query)
     rows = []
     for scope, db in monitors.items():
         try:
@@ -397,22 +411,25 @@ def recent_events(monitors, hours=24, source=None, query=None, limit=30, skip=()
                 if source:
                     sql += ' and source_id like ?'
                     params.append(f'%{source}%')
-                if query:
+                for word in terms:
                     sql += ' and payload like ?'
-                    params.append(f'%{query}%')
-                rows += [(scope, *r) for r in con.execute(sql + ' order by accepted_at desc limit 400', params)]
+                    params.append(f'%{word}%')
+                rows += [(scope, *r) for r in con.execute(sql + f" order by accepted_at desc limit {2000 if terms else 400}", params)]
         except sqlite3.Error:
             continue
     out, seen = [], set()
     for scope, source_id, raw, accepted in sorted(rows, key=lambda r: r[3], reverse=True):
         if not source and any(q in source_id for q in QUIET_SOURCES + tuple(skip)):
             continue
+        if terms and not has_words(raw.replace('\\n', ' ').replace('\\t', ' '), terms):
+            continue
         try:
             payload = json.loads(raw)
         except ValueError:
             continue
         for line in event_lines(source_id, payload, accepted, important_only):
-            key = line[:160]
+            # Drive re-snapshots the same document; keep only its newest copy.
+            key = DRIVE_WHEN.sub('drive ', line).split(' (')[0] if line.startswith('drive ') else line[:160]
             if key in seen:
                 continue
             seen.add(key)

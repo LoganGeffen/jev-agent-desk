@@ -177,7 +177,7 @@ class VoiceMCPEndToEnd(VoiceMCPBase):
         self.assertEqual(self.post({'jsonrpc': '2.0', 'method': 'notifications/initialized'})[0], 202)
         status, body = self.post({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
         self.assertEqual(status, 200)
-        self.assertLessEqual({'orient', 'list_sessions', 'get_session', 'send_to_session', 'ask_orchestrator', 'check_reply'},
+        self.assertLessEqual({'orient', 'list_sessions', 'get_session', 'send_to_session', 'check_reply'},
                              {t['name'] for t in body['result']['tools']})
         first = self.call('list_sessions')
         self.assertFalse(first['isError'], first)
@@ -223,39 +223,7 @@ class VoiceMCPEndToEnd(VoiceMCPBase):
         self.assertIn('more than one session', ambiguous['content'][0]['text'])
         self.assertEqual(self.received('Dog Data') + self.received('Controller') + self.received('Notes'), b'')
 
-    def test_ask_orchestrator_returns_spoken_reply_when_it_arrives(self):
-        question = 'What is the B-locus run doing?'
-        sent_text = voice_mcp.VOICE_PREFIX + question
-        self.replies[sent_text] = 'Spoken: The B-locus run is ten minutes in with no failures.\n\nFull detail: 57 of 340 runs done.'
-        result = self.call('ask_orchestrator', {'question': question})
-        text = result['content'][0]['text']
-        self.assertFalse(result['isError'], result)
-        self.assertIn('The B-locus run is ten minutes in with no failures.', text)
-        self.assertNotIn('57 of 340', text)
-        self.assertIn(question.encode(), self.received('Controller'))
-        self.assertIn(b'[Voice request from Logan', self.received('Controller'))
-        self.assertEqual(self.received('Dog Data') + self.received('Notes'), b'')
-
-    def test_slow_orchestrator_reports_still_working_then_reply_can_be_checked(self):
-        result = self.call('ask_orchestrator', {'question': 'Summarise the paper review.', 'wait_seconds': 0})
-        text = result['content'][0]['text']
-        self.assertIn('still working', text)
-        reference = text.split('Reference ')[1][:8]
-        sent = next(json.loads(l) for l in self.log.read_text().splitlines() if '"ask_orchestrator"' in l)
-        self.replies[sent['text']] = 'The paper review has two open comments.'
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            checked = self.call('check_reply', {'reference': reference})['content'][0]['text']
-            if 'replied' in checked:
-                break
-            time.sleep(0.3)
-        self.assertIn('The paper review has two open comments.', checked)
-
-    def test_missing_orchestrator_or_desk_sends_nothing(self):
-        self.command_config.write_text(json.dumps({'agent_orchestrator': {'identity': '1:2:claude:gone'}}))
-        result = self.call('ask_orchestrator', {'question': 'hello?'})
-        self.assertTrue(result['isError'])
-        self.assertIn('not open', result['content'][0]['text'])
+    def test_missing_desk_sends_nothing(self):
         self.desk.shutdown()
         self.desk.server_close()
         down = self.call('send_to_session', {'session': 'Notes', 'text': 'hi'})
@@ -457,7 +425,7 @@ class VoiceMCPSessionControl(VoiceMCPBase):
     def test_tools_list_keeps_the_six_and_adds_the_new_ones(self):
         status, body = self.post({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
         tools = {t['name']: t for t in body['result']['tools']}
-        self.assertEqual(set(tools), {'orient', 'list_sessions', 'send_to_session', 'ask_orchestrator', 'check_reply',
+        self.assertEqual(set(tools), {'orient', 'list_sessions', 'send_to_session', 'check_reply',
                                       'get_session', 'respond_to_prompt', 'interrupt_session', 'start_session',
                                       'close_session', 'rename_session', 'what_needs_me', 'get_updates', 'brain_search',
                                       'loops_list', 'loops_feedback', 'recent_activity', 'search_transcripts',
@@ -667,8 +635,6 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         self.assertEqual(target['name'], 'Controller')
         self.assertNotIn('stale', target['identity'])
         self.assertIn('never closed', self.text('close_session', {'session': 'controller', 'confirm_name': 'Controller'}, error=True))
-        self.command_config.write_text(json.dumps({'thread_id': 'desk:codex:' + str(uuid.UUID(int=1))}))
-        self.assertIn('not open', self.text('ask_orchestrator', {'question': 'hello?'}, error=True))
         self.assertEqual(self.typed('Controller'), b'')
 
     def test_status_comes_from_the_desk_and_unknown_says_why(self):
@@ -950,6 +916,35 @@ class ContextTools(__import__('unittest').TestCase):
         self.assertIn('monitor:work:awareness failing (50 in a row)', health)
         self.assertIn('slack-dms last ok 9.0h ago (HTTP 401)', health)
         self.assertNotIn('work-gmail', health)
+
+    def test_sessions_show_their_first_message_and_resolve_by_it(self):
+        connector = voice_mcp.VoiceConnector(None, self.home, self.home / 'c.json', self.home / 'log', self.home / 'rules')
+        rows = [{'name': 'codex', 'tab': '@1', 'pane': '%1', 'identity': 'i1', 'provider': 'codex', 'thread_id': self.codex_id,
+                 'confirmed': True, 'state': 'ready'},
+                {'name': 'notes', 'tab': '@2', 'pane': '%2', 'identity': 'i2', 'provider': None, 'thread_id': None,
+                 'confirmed': False, 'state': 'shell'}]
+        connector.sessions = lambda: (rows, {})
+        self.assertIn('codex (codex, ready) about: "Audit the AWS spend"', connector.list_sessions({}))
+        self.assertEqual(connector.resolve('aws audit', conversation=True)[0]['name'], 'codex')
+        with self.assertRaises(voice_mcp.DeskError):
+            connector.resolve('vet school', conversation=True)
+
+    def test_query_matches_word_starts_and_drive_keeps_one_copy_per_document(self):
+        import sqlite3
+        db, now = self.home / 'q.sqlite3', time.time()
+        doc = {'documents': [{'name': 'Gantt', 'mime_type': 'document', 'text': 'GBLUP baseline\nBLU Dog advisory row'}]}
+        mail = {'kind': 'gmail_threads', 'threads': [{'messages': [{'headers': {'from': 'Jim', 'subject': 'BLU Dog notes'},
+                                                                   'text': 'notes attached'}]}]}
+        gblup = {'documents': [{'name': 'Model', 'mime_type': 'document', 'text': 'GBLUP only'}]}
+        with sqlite3.connect(db) as con:
+            con.execute('create table source_events (source_id text, payload text, accepted_at real)')
+            for payload, at in [(doc, now - 10), (doc, now - 20), (mail, now - 30), (gblup, now - 40)]:
+                con.execute('insert into source_events values (?, ?, ?)', ('drive' if 'documents' in payload else 'personal-gmail',
+                                                                            json.dumps(payload), at))
+        found = self.vc.recent_events({'personal': db}, hours=1, query='blu dog')
+        self.assertEqual(len(found), 2)
+        self.assertIn('drive', found[0])
+        self.assertIn('BLU Dog notes', found[1])
 
 
 class PromptParsing(__import__('unittest').TestCase):

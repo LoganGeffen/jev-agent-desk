@@ -30,7 +30,7 @@ import voice_context
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 DEFAULT_RULES = ('# Rules for the voice orchestrator\n'
                  '- Never say you will check back, follow up or call back. You cannot receive callbacks; Logan asks again.\n'
-                 '- Read replies from sessions and the orchestrator faithfully. Rephrase only to make them speakable; never add facts.\n'
+                 '- Read replies from sessions faithfully. Rephrase only to make them speakable; never add facts.\n'
                  '- When a tool says delivery is uncertain or not sent, say so plainly. Never resend on your own.\n'
                  '- Send Logan\'s instruction text as he said it. If the target session is ambiguous, ask which one.\n')
 INSTRUCTIONS = ('Jev voice connector: Logan\'s machine, readable on demand. orient gives the current picture in one call: '
@@ -330,6 +330,7 @@ class VoiceConnector:
         self.settle_seconds = settle_seconds
         self.lock = threading.Lock()
         self.conversations = {}
+        self.topics = {}
 
     # ---- rules and logging -------------------------------------------------
     def rules(self):
@@ -388,6 +389,24 @@ class VoiceConnector:
                              'state': self.pane_status(pane, confirmed)})
         return rows, state
 
+    def topic(self, row):
+        """The session's first message from Logan, so a bare tab name like "codex" still says what it is about."""
+        key = (row['provider'], row['thread_id'])
+        if key not in self.topics and row['provider'] in ('claude', 'codex') and row['thread_id']:
+            try:
+                provider, path = voice_context.find_transcript(row['thread_id'], row['provider'])
+            except (ValueError, OSError):
+                return None
+            first = next((m['text'] for m in voice_context.messages(path, provider) if m['role'] == 'User'), None)
+            if not first:
+                return None
+            self.topics[key] = ' '.join(first.removeprefix(VOICE_PREFIX).split())
+        return self.topics.get(key)
+
+    def label(self, row, chars=110):
+        about = self.topic(row)
+        return f"{row['name']} ({row['provider'] or 'shell'}, {row['state']})" + (f' about: "{clip(about, chars)}"' if about else '')
+
     def orchestrator_conversation(self):
         try:
             config = json.loads(self.command_config.read_text())
@@ -427,6 +446,8 @@ class VoiceConnector:
             exact = [row for row in candidates if words(row['name']) == q]
         if not exact:
             exact = [row for row in candidates if all(w in words(row['name']) for w in q)]
+        if not exact:
+            exact = [row for row in candidates if all(w in words(self.topic(row) or '') for w in q)]
         if len(exact) == 1:
             return exact[0], state
         names = ', '.join(row['name'] for row in (exact or candidates))
@@ -462,8 +483,7 @@ class VoiceConnector:
         parts = [time.strftime('Now: %A %b %d %Y, %H:%M %Z.', time.localtime(now))]
         try:
             rows, _ = self.sessions()
-            parts.append('Live sessions: ' + ('; '.join(f"{r['name']} ({r['provider'] or 'shell'}, {r['state']})" for r in rows)
-                                              or 'none') + '.')
+            parts.append('Live sessions: ' + ('; '.join(self.label(r, 80) for r in rows) or 'none') + '.')
         except DeskError as error:
             parts.append(f'Live sessions unavailable: {error}.')
         events = voice_context.upcoming(monitors, now)
@@ -499,7 +519,7 @@ class VoiceConnector:
         rows, _ = self.sessions()
         if not rows:
             return 'No tabs are open in Jev Desk.'
-        return 'Sessions: ' + '; '.join(f"{r['name']} ({r['provider'] or 'shell'}, {r['state']})" for r in rows) + '.'
+        return 'Sessions:\n' + '\n'.join('- ' + self.label(r) for r in rows)
 
     def send_to_session(self, args):
         text = args.get('text')
@@ -512,25 +532,6 @@ class VoiceConnector:
         if outcome == 'uncertain':
             return f"Delivery to {target['name']} is uncertain and was not retried. Check that tab before resending. Reference {request_id[:8]}."
         return f"Not sent to {target['name']}: {error or 'the Desk refused it'}."
-
-    def ask_orchestrator(self, args):
-        question = args.get('question')
-        if not isinstance(question, str) or not question.strip():
-            raise DeskError('Nothing to ask.')
-        rows, _ = self.sessions()
-        target = self.orchestrator(rows)
-        text = VOICE_PREFIX + question
-        request_id, outcome, error = self.deliver(target, text, 'ask_orchestrator')
-        if outcome != 'sent':
-            return ('Delivery to the orchestrator is uncertain and was not retried.' if outcome == 'uncertain'
-                    else f"Not sent to the orchestrator: {error or 'the Desk refused it'}.")
-        deadline = self.clock() + min(max(int(args.get('wait_seconds', self.ask_wait)), 0), 25)
-        while True:
-            notice = self.reply(request_id)
-            if notice or self.clock() >= deadline:
-                break
-            time.sleep(self.poll)
-        return self.render_reply(request_id, notice, 'The orchestrator')
 
     def check_reply(self, args):
         reference = str(args.get('reference', '')).strip()
@@ -1209,11 +1210,10 @@ SESSION = {'type': 'string', 'description': 'The session (tab) name as Logan say
 TOOLS = [
     ('orient', 'The current picture in one call: local time, live sessions and their state, calendar for the next 72 hours, '
      'latest email and Slack, open threads, fresh analyst briefs, and any memory gaps.', schema({})),
-    ('list_sessions', 'List Logan\'s open agent sessions (tabs) and whether each is working, idle or needs him.', schema({})),
+    ('list_sessions', 'List Logan\'s open agent sessions (tabs): state, and what each is about (its first message). '
+     'Session names also match words from that first message.', schema({})),
     ('send_to_session', 'Deliver Logan\'s instruction verbatim to one session. "Sent" means submitted, not done. Never retried.',
      schema({'session': SESSION, 'text': {'type': 'string', 'description': 'Exactly what Logan wants the session to read.'}}, ['session', 'text'])),
-    ('ask_orchestrator', 'Send Logan\'s question to his central Claude orchestrator and wait briefly for its spoken answer.',
-     schema({'question': {'type': 'string'}, 'wait_seconds': {'type': 'integer', 'minimum': 0, 'maximum': 25}}, ['question'])),
     ('check_reply', 'Check whether a reply has arrived for an earlier send or question, by its reference.',
      schema({'reference': {'type': 'string'}}, ['reference'])),
     ('get_session', 'One session from its transcript: working, ready or waiting for Logan; his last message; its last reply; '
@@ -1235,7 +1235,7 @@ TOOLS = [
              'permissions': {'type': 'string', 'enum': ['auto', 'full'], 'description': 'Claude only.'}},
             ['name', 'workspace', 'first_message'])),
     ('close_session', 'Close a session\'s tab. Confirm with Logan first; confirm_name must equal the tab name. Refuses working '
-     'sessions and the orchestrator. The transcript is kept.',
+     'sessions. The transcript is kept.',
      schema({'session': SESSION, 'confirm_name': {'type': 'string'}}, ['session', 'confirm_name'])),
     ('rename_session', 'Rename a session\'s tab. Confirm with Logan first ("rename X to Y?"); confirm_name must equal the current '
      'tab name. Only the tab label changes; the conversation is untouched.',
@@ -1283,7 +1283,7 @@ TOOLS = [
              'verdict': {'type': 'string', 'enum': ['done', 'not_mine', 'ignore_like_this', 'wrong']},
              'note': {'type': 'string', 'maxLength': 500}}, ['loop', 'verdict'])),
 ]
-WRITES = {'send_to_session', 'ask_orchestrator', 'respond_to_prompt', 'interrupt_session', 'start_session', 'close_session',
+WRITES = {'send_to_session', 'respond_to_prompt', 'interrupt_session', 'start_session', 'close_session',
           'rename_session'}
 DESTRUCTIVE = {'interrupt_session', 'close_session'}
 LEDGER_WRITES = {'loops_feedback'}
@@ -1299,7 +1299,7 @@ def tool_list(local=False):
     return [{'name': name, 'description': LOCAL_DESCRIPTIONS.get(name, description) if local else description, 'inputSchema': input_schema,
              'annotations': {'readOnlyHint': name not in WRITES | LEDGER_WRITES, 'destructiveHint': name in DESTRUCTIVE,
                              'idempotentHint': name not in WRITES | LEDGER_WRITES, 'openWorldHint': False}}
-            for name, description, input_schema in TOOLS if not local or name != 'ask_orchestrator']
+            for name, description, input_schema in TOOLS]
 
 
 def handle(connector, who, message, key=None, *, local=False):
@@ -1321,8 +1321,7 @@ def handle(connector, who, message, key=None, *, local=False):
         result = {'tools': tool_list(local=local)}
     elif method == 'tools/call':
         name, args = params.get('name'), params.get('arguments') or {}
-        if (name not in {tool[0] for tool in TOOLS} or not isinstance(args, dict)
-                or (local and name == 'ask_orchestrator')):
+        if name not in {tool[0] for tool in TOOLS} or not isinstance(args, dict):
             return {'jsonrpc': '2.0', 'id': identifier, 'error': {'code': -32602, 'message': 'Unknown tool or invalid arguments'}}
         try:
             if local and name in WRITES:

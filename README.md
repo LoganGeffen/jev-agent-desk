@@ -1298,9 +1298,10 @@ application with managed OAuth. Every request must carry a valid `Cf-Access-Jwt-
 for that application (team certs, issuer, AUD, allowed email); anything else is refused.
 
 Sends use the Desk's `/api/request` literal path with a freshly captured tab/pane/identity, so
-wording, identity checks, no-retry and reply observation are the Desk's own. `ask_orchestrator`
-targets the identity in the Command Desk config's `agent_orchestrator`. Tools: `get_briefing`,
-`list_sessions`, `send_to_session`, `ask_orchestrator`, `check_reply`.
+wording, identity checks, no-retry and reply observation are the Desk's own. There is no
+orchestrator relay: the voice model reads context itself. `list_sessions` shows each session's
+first message from Logan, and session names also resolve by its words. Tools: `orient`,
+`list_sessions`, `send_to_session`, `check_reply`.
 
 Session control (all through existing Desk APIs, each write attempted once and logged):
 `get_session` (state, last message and reply from `/api/history`, plus any permission prompt or
