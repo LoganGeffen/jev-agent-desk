@@ -78,8 +78,9 @@ def validate_delta(delta: Mapping[str, Any], existing: Mapping[str, Any] | None,
         raise ValueError('invalid loop delta action')
     loop_id = delta['loop_id']
     if action == 'open':
-        if loop_id is not None or delta['expected_revision'] is not None or existing is not None:
-            raise ValueError('new loop must not name a loop id')
+        # The ledger assigns new IDs; a model-suggested slug is ignored unless it collides with a real loop.
+        if existing is not None:
+            raise ValueError('new loop must not reuse an existing loop id')
     elif not isinstance(loop_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,80}', loop_id) or existing is None:
         raise ValueError('unknown loop id')
     elif type(delta['expected_revision']) is not int or delta['expected_revision'] != existing['revision']:

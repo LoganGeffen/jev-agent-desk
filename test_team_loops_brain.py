@@ -30,6 +30,14 @@ class LoopTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
+    def test_open_ignores_a_suggested_slug_but_not_a_real_loop_id(self):
+        suggested = open_delta() | {'loop_id': 'review-sam-shipment', 'expected_revision': 1}
+        loop_id = apply_deltas(self.db, 'work', [suggested], {'mail:1'}, now=1)['applied'][0]
+        self.assertNotEqual(loop_id, 'review-sam-shipment')
+        clash = apply_deltas(self.db, 'work', [open_delta() | {'loop_id': loop_id}], {'mail:1'}, now=2)
+        self.assertEqual(clash['applied'], [])
+        self.assertEqual(len(list_loops(self.db, 'work')), 1)
+
     def test_strict_delta_validation_and_history(self):
         result = apply_deltas(self.db, 'work', [open_delta()], {'mail:1'}, now=1)
         loop_id = result['applied'][0]
