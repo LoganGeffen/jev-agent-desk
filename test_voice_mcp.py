@@ -177,7 +177,7 @@ class VoiceMCPEndToEnd(VoiceMCPBase):
         self.assertEqual(self.post({'jsonrpc': '2.0', 'method': 'notifications/initialized'})[0], 202)
         status, body = self.post({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
         self.assertEqual(status, 200)
-        self.assertLessEqual({'get_briefing', 'list_sessions', 'get_session_tail', 'send_to_session', 'ask_orchestrator', 'check_reply'},
+        self.assertLessEqual({'orient', 'list_sessions', 'get_session_tail', 'send_to_session', 'ask_orchestrator', 'check_reply'},
                              {t['name'] for t in body['result']['tools']})
         first = self.call('list_sessions')
         self.assertFalse(first['isError'], first)
@@ -190,13 +190,17 @@ class VoiceMCPEndToEnd(VoiceMCPBase):
         self.initialize()
         self.assertEqual(len(self.call('list_sessions')['content']), 2)
 
-    def test_briefing_combines_live_sessions_briefs_and_threads(self):
-        text = self.call('get_briefing')['content'][0]['text']
+    def test_orient_combines_time_live_sessions_settled_notes_briefs_and_threads(self):
+        self.assertFalse(self.call('remember', {'note': 'Sam SOW is signed; stop raising it.', 'about': 'Sam'})['isError'])
+        text = self.call('orient')['content'][0]['text']
+        self.assertIn('Now: ', text)
         self.assertIn('Live sessions: ', text)
         self.assertIn('Dog Data', text)
+        self.assertIn('[Sam] Sam SOW is signed; stop raising it.', text)
         self.assertIn('Fri Nov 20: Kyla asked to meet', text)
+        self.assertIn('stale: trust the raw sources', text)
         self.assertIn('George: await his reply', text)
-        self.assertIn('Personal brief unavailable', text)
+        self.assertNotIn('Personal brief', text)
 
     def test_send_delivers_exact_text_only_to_the_named_session(self):
         text = 'Rerun the QC step, then tell me which samples failed. Café ✓'
@@ -462,13 +466,16 @@ class VoiceMCPSessionControl(VoiceMCPBase):
     def test_tools_list_keeps_the_six_and_adds_the_new_ones(self):
         status, body = self.post({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
         tools = {t['name']: t for t in body['result']['tools']}
-        self.assertEqual(set(tools), {'get_briefing', 'list_sessions', 'get_session_tail', 'send_to_session', 'ask_orchestrator',
+        self.assertEqual(set(tools), {'orient', 'list_sessions', 'get_session_tail', 'send_to_session', 'ask_orchestrator',
                                       'check_reply', 'get_session', 'get_history', 'respond_to_prompt', 'interrupt_session',
-                                      'start_session', 'close_session', 'what_needs_me', 'get_updates',
-                                      'brain_search', 'brain_sessions', 'loops_list', 'loops_feedback'})
-        for name in ('respond_to_prompt', 'interrupt_session', 'start_session', 'close_session', 'loops_feedback'):
+                                      'start_session', 'close_session', 'rename_session', 'what_needs_me', 'get_updates',
+                                      'brain_search', 'brain_sessions', 'loops_list', 'loops_feedback', 'recent_activity',
+                                      'search_transcripts', 'read_transcript', 'read_file', 'remember'})
+        for name in ('respond_to_prompt', 'interrupt_session', 'start_session', 'close_session', 'rename_session', 'loops_feedback',
+                     'remember'):
             self.assertFalse(tools[name]['annotations']['readOnlyHint'], name)
-        for name in ('get_session', 'get_history', 'what_needs_me', 'brain_search', 'brain_sessions', 'loops_list'):
+        for name in ('get_session', 'get_history', 'what_needs_me', 'brain_search', 'brain_sessions', 'loops_list', 'orient',
+                     'recent_activity', 'search_transcripts', 'read_transcript', 'read_file'):
             self.assertTrue(tools[name]['annotations']['readOnlyHint'], name)
         self.assertTrue(tools['close_session']['annotations']['destructiveHint'])
 
@@ -577,6 +584,23 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         self.assertTrue({scratch['tab'], busy['tab'], self.targets['Controller']['tab']} <= open_tabs)
         self.assertIn('Closed Scratch.', self.text('close_session', {'session': 'scratch', 'confirm_name': 'scratch'}))
         self.assertNotIn(scratch['tab'], {t['id'] for t in self.app.observe()['tabs']})
+
+    def test_rename_requires_current_name_refuses_clashes_and_renames_the_tab(self):
+        codex = self.open_pane('codex')
+        self.open_pane('Platform work')
+        self.assertIn('exactly the current tab name', self.text(
+            'rename_session', {'session': 'codex', 'new_name': 'platform', 'confirm_name': 'platform'}, error=True))
+        self.assertIn('already exists', self.text(
+            'rename_session', {'session': 'codex', 'new_name': 'platform work', 'confirm_name': 'codex'}, error=True))
+        self.assertIn('new tab name', self.text(
+            'rename_session', {'session': 'codex', 'new_name': '  ', 'confirm_name': 'codex'}, error=True))
+        names = {t['id']: t['name'] for t in self.app.observe()['tabs']}
+        self.assertEqual(names[codex['tab']], 'codex')
+        self.assertIn('Renamed codex to platform.', self.text(
+            'rename_session', {'session': 'codex', 'new_name': 'platform', 'confirm_name': 'Codex'}))
+        self.assertEqual({t['id']: t['name'] for t in self.app.observe()['tabs']}[codex['tab']], 'platform')
+        self.assertIn('platform', self.text('list_sessions', {}))
+        self.assertEqual([r['outcome'] for r in self.records('rename_session') if r['phase'] == 'result'], ['renamed'])
 
     def test_local_orchestrator_controls_only_verified_other_sessions(self):
         from sessions_mcp import SessionConnector
@@ -808,6 +832,159 @@ class BrainTools(__import__('unittest').TestCase):
         self.assertEqual(seen[1]['arguments'], {'query': 'Sam DNA', 'limit': 8})
         with self.assertRaises(ValueError):
             connector.loops_feedback({'loop': 'L1', 'verdict': 'done'})
+
+
+class ContextTools(__import__('unittest').TestCase):
+    def setUp(self):
+        import tempfile
+        import voice_context
+        self.vc = voice_context
+        self.home = Path(tempfile.mkdtemp(prefix='voice-home-', dir='/tmp')).resolve()
+        claude, codex = self.home / '.claude' / 'projects', self.home / '.codex' / 'sessions'
+        self.patches = [patch.object(voice_context, 'HOME', self.home), patch.object(voice_context, 'CLAUDE_ROOT', claude),
+                        patch.object(voice_context, 'CODEX_ROOTS', (codex,)),
+                        patch.object(voice_context, 'CODEX_INDEX', self.home / '.codex' / 'session_index.jsonl')]
+        for p in self.patches:
+            p.start()
+        self.claude_id, self.codex_id = str(uuid.uuid4()), str(uuid.uuid4())
+        (claude / '-home-logan-repo').mkdir(parents=True)
+        rows = [{'type': 'user', 'timestamp': '2026-12-01T10:00:00Z', 'message': {'content': 'Ship the B-locus genotyper UI'}},
+                {'type': 'user', 'isMeta': True, 'message': {'content': 'meta noise'}},
+                {'type': 'assistant', 'timestamp': '2026-12-01T10:01:00Z',
+                 'message': {'content': [{'type': 'tool_use', 'name': 'Bash'}, {'type': 'text', 'text': 'The genotyper UI is deployed.'}]}},
+                {'type': 'user', 'message': {'content': '<system-reminder>skip</system-reminder>'}}]
+        (claude / '-home-logan-repo' / f'{self.claude_id}.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
+        day = codex / '2026' / '12' / '01'
+        day.mkdir(parents=True)
+        rows = [{'type': 'session_meta', 'payload': {'cwd': str(self.home / 'proj')}},
+                {'type': 'response_item', 'timestamp': '2026-12-01T11:00:00Z',
+                 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Audit the AWS spend'}]}},
+                {'type': 'response_item', 'payload': {'type': 'function_call', 'name': 'shell'}},
+                {'type': 'response_item', 'timestamp': '2026-12-01T11:05:00Z',
+                 'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'S3 is the AWS spend driver.'}]}}]
+        (day / f'rollout-2026-12-01T11-00-00-{self.codex_id}.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
+        (self.home / '.codex' / 'session_index.jsonl').write_text(json.dumps({'id': self.codex_id, 'thread_name': 'AWS audit'}) + '\n')
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def test_transcripts_are_searched_and_read_in_full_without_tool_noise(self):
+        found = self.vc.search_transcripts('aws spend')
+        self.assertIn('AWS audit', found)
+        self.assertIn(f'id={self.codex_id}', found)
+        self.assertIn('2 matching messages', found)
+        self.assertNotIn(self.claude_id, found)
+        self.assertIn('No transcript', self.vc.search_transcripts('nonexistent words'))
+        provider, path = self.vc.find_transcript(self.claude_id)
+        self.assertEqual(provider, 'claude')
+        text = self.vc.read_transcript(provider, path)
+        self.assertIn('[0] User 2026-12-01 10:00:\nShip the B-locus genotyper UI', text)
+        self.assertIn('[1] Claude', text)
+        self.assertIn('whole conversation', text)
+        for noise in ('meta noise', 'skip', 'Bash'):
+            self.assertNotIn(noise, text)
+        provider, path = self.vc.find_transcript(self.codex_id[:13])
+        self.assertEqual(provider, 'codex')
+        self.assertIn('Codex', self.vc.read_transcript(provider, path))
+
+    def test_transcript_pages_walk_older_and_newer(self):
+        provider, path = self.vc.find_transcript(self.claude_id)
+        with path.open('a') as stream:
+            for i in range(6):
+                stream.write('\n' + json.dumps({'type': 'user', 'message': {'content': f'message {i} ' + 'x' * 600}}))
+        newest = self.vc.read_transcript(provider, path, chars=1300)
+        self.assertIn('message 5', newest)
+        self.assertNotIn('Ship the B-locus', newest)
+        before = int(re.search(r'before=(\d+)', newest).group(1))
+        oldest = self.vc.read_transcript(provider, path, after=0, chars=1300)
+        self.assertIn('Ship the B-locus', oldest)
+        self.assertIn('newer: after=', oldest)
+        self.assertIn(f'message {before - 3}', self.vc.read_transcript(provider, path, before=before, chars=1300))
+
+    def test_read_file_pages_text_lists_folders_and_refuses_secrets(self):
+        notes = self.home / 'notes'
+        notes.mkdir()
+        (notes / 'plan.md').write_text('A' * 900 + 'TAIL')
+        (notes / '.env').write_text('KEY=1')
+        (self.home / '.ssh').mkdir()
+        (self.home / '.ssh' / 'config').write_text('Host x')
+        first = self.vc.read_file('notes/plan.md', limit=500)
+        self.assertIn('offset=500', first)
+        self.assertIn('TAIL', self.vc.read_file(str(notes / 'plan.md'), offset=500))
+        listing = self.vc.read_file(str(notes))
+        self.assertIn('plan.md', listing)
+        self.assertNotIn('.env', listing)
+        for bad in ('notes/.env', '.ssh/config', '/etc/passwd', 'notes/../../etc', 'my-api-token.txt'):
+            with self.assertRaises(ValueError, msg=bad):
+                self.vc.read_file(bad)
+
+    def test_raw_slack_calendar_and_mail_lines_read_cleanly(self):
+        block = ('Channel: DM with Manny Participants: 2 (ID: D1)\nFrom: Manny (ID: U1)\nTime: 2026-12-01 13:15:09\n'
+                 'Message_ts: 1.2\nPermalink: https://x\nText: Element install moved\nto Monday')
+        self.assertEqual(self.vc.slack_line(block, 'slack-dms', 'Dec 01'),
+                         'DM with Manny, Manny, 2026-12-01 13:15: Element install moved to Monday')
+        broken = '{"summary": "Protocol training", "start": "2026-12-03T15:00:00-05:00", "display_url": "https://cal/[redac'
+        event = self.vc.calendar_event({'event': {'text': broken}})
+        self.assertEqual((event['summary'], event['start']), ('Protocol training', '2026-12-03T15:00:00-05:00'))
+        def mail(sender, *labels):
+            return {'headers': {'from': sender, 'subject': 's', 'date': sender}, 'labels': list(labels), 'text': 't'}
+        payload = {'kind': 'gmail_threads', 'threads': [{'messages': [
+            mail('Kyla', 'CATEGORY_PERSONAL', 'INBOX'), mail('Manny', 'INBOX'), mail('me', 'SENT'),
+            mail('Venmo', 'CATEGORY_UPDATES', 'IMPORTANT'), mail('REI', 'CATEGORY_PROMOTIONS'),
+            mail('Scam', 'CATEGORY_PERSONAL', 'SPAM'), mail('draft', 'DRAFT')]}]}
+        kept = self.vc.event_lines('personal-gmail', payload, 0, important_only=True)
+        self.assertEqual([line.split(' from ')[1].split(':')[0] for line in kept], ['Kyla', 'Manny', 'me'])
+        self.assertEqual(len(self.vc.event_lines('personal-gmail', payload, 0)), 7)
+
+    def test_monitor_events_calendar_and_health_come_from_the_raw_tables(self):
+        import sqlite3
+        db = self.home / 'team.sqlite3'
+        now = time.time()
+        with sqlite3.connect(db) as con:
+            con.execute('create table source_events (source_id text, payload text, accepted_at real)')
+            con.execute('create table source_monitor_status (source_id text, last_success_at real, last_error text)')
+            con.execute('create table responsibility_backoff (responsibility_id text, failures int, until real, last_error text)')
+            gmail = {'kind': 'gmail_threads', 'threads': [{'messages': [{'headers': {'from': 'Sam', 'subject': 'Samples',
+                                                                                     'date': 'Tue, 1 Dec 2026 09:00'},
+                                                                         'text': 'DNA shipped today'}]}]}
+            slack = {'kind': 'slack_messages', 'messages': {'text': 'Manny: Element install moved to Monday'}}
+            soon = time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(now + 7200))
+            def cal(eid, summary, change='created', status='confirmed'):
+                return {'kind': 'calendar_evidence', 'event_id': eid, 'change': change,
+                        'event': {'text': json.dumps({'summary': summary, 'start': soon, 'status': status})}}
+            for source, payload, at in [('work-gmail', gmail, now - 60), ('slack-dms', slack, now - 30),
+                                        ('local-work-sessions', {'kind': 'session_evidence', 'text': 'quiet'}, now - 10),
+                                        ('work-gmail', gmail, now - 5 * 86400),
+                                        ('connected-calendars', cal('a', 'BLU Dog advisory'), now - 100),
+                                        ('connected-calendars', cal('b', 'Cancelled sync'), now - 100),
+                                        ('connected-calendars', cal('b', 'Cancelled sync', 'not_returned_in_completed_window'), now - 50),
+                                        ('connected-calendars', cal('c', 'Dropped', status='cancelled'), now - 50)]:
+                con.execute('insert into source_events values (?, ?, ?)', (source, json.dumps(payload), at))
+            con.execute("insert into source_monitor_status values ('work-gmail', ?, null), ('slack-dms', ?, 'HTTP 401')",
+                        (now - 60, now - 9 * 3600))
+            con.execute("insert into responsibility_backoff values ('monitor:work:awareness', 50, 0, 'ValueError: bound')")
+        monitors = {'work': db}
+        recent = self.vc.recent_events(monitors, hours=24)
+        self.assertEqual(len(recent), 2)
+        self.assertIn('Element install', recent[0])
+        self.assertIn('[work] email', recent[1])
+        self.assertIn('DNA shipped today', recent[1])
+        self.assertIn('quiet', self.vc.recent_events(monitors, hours=24, source='local-work')[0])
+        self.assertEqual(len(self.vc.recent_events(monitors, hours=24 * 7, source='gmail')), 1)
+        self.assertEqual(len(self.vc.recent_events(monitors, hours=24, query='Element')), 1)
+        self.assertEqual([title for _, title, _ in self.vc.upcoming(monitors, now)], ['BLU Dog advisory'])
+        health = '\n'.join(self.vc.source_health(monitors, now))
+        self.assertIn('monitor:work:awareness failing (50 in a row)', health)
+        self.assertIn('slack-dms last ok 9.0h ago (HTTP 401)', health)
+        self.assertNotIn('work-gmail', health)
+
+    def test_settled_notes_are_newest_first(self):
+        path = self.home / 'settled.jsonl'
+        self.vc.remember(path, 'first', 'a', '', 1795000000)
+        self.vc.remember(path, 'second', '', '', 1795000100)
+        self.assertEqual([n['note'] for n in self.vc.settled(path)], ['second', 'first'])
+        self.assertEqual(self.vc.settled(self.home / 'missing.jsonl'), [])
 
 
 class PromptParsing(__import__('unittest').TestCase):
