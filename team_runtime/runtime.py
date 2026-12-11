@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import sqlite3
 import threading
@@ -34,6 +35,8 @@ from .models import (
 )
 
 TOOL_STATUSES = {'verified_success', 'known_failure', 'partial_success', 'uncertain'}
+BATCH_RETENTION_SECONDS = 2 * 86400
+BATCH_PRUNE_PER_ACCEPT = 20
 
 
 def _json(value: Any) -> str:
@@ -386,7 +389,8 @@ class TeamRuntime:
         if _user_principal is not None:
             self._require_user(_user_principal, scope)
         events = tuple(events)
-        signature = _json([asdict(event) for event in events])
+        full_signature = _json([asdict(event) for event in events])
+        signature = 'sha256:' + hashlib.sha256(full_signature.encode()).hexdigest()
         now = time.time()
         with self._transaction() as connection:
             replay = connection.execute(
@@ -394,7 +398,7 @@ class TeamRuntime:
                 (scope, source_id, cursor),
             ).fetchone()
             if replay:
-                if replay['signature'] != signature:
+                if replay['signature'] not in (signature, full_signature):
                     raise IntakeConflict('cursor was already committed with different events')
                 return 0
             current = connection.execute(
@@ -445,6 +449,13 @@ class TeamRuntime:
             connection.execute(
                 'INSERT INTO source_batches VALUES (?,?,?,?,?,?)',
                 (scope, source_id, cursor, previous_cursor, signature, now),
+            )
+            # Batch rows only guard crash replays of a recent cursor, and each holds two ~40 KB cursors.
+            # Rowid order is acceptance order, so checking only the oldest few keeps every poll cheap.
+            connection.execute(
+                '''DELETE FROM source_batches WHERE accepted_at<? AND rowid IN
+                   (SELECT rowid FROM source_batches ORDER BY rowid LIMIT ?)''',
+                (now - BATCH_RETENTION_SECONDS, BATCH_PRUNE_PER_ACCEPT),
             )
             connection.execute(
                 '''INSERT INTO source_cursors VALUES (?,?,?,?)
