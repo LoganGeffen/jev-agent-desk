@@ -103,6 +103,39 @@ class BrainTests(unittest.TestCase):
                 'stripe_api_key=abcdefghijklmnop'):
             self.assertNotIn('abcdefghijklmnop', redact(secret))
 
+    def test_voice_calls_are_indexed_once_with_what_logan_said_and_what_was_done(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            record = sqlite3.connect(root / 'context.sqlite3')
+            record.execute('CREATE TABLE events(id INTEGER PRIMARY KEY, at REAL, kind TEXT, session TEXT, text TEXT, detail TEXT)')
+            record.executemany('INSERT INTO events(at,kind,session,text,detail) VALUES (?,?,?,?,?)', [
+                (100.0, 'voice', 'talk1', 'Send the hotel address to the trip session', json.dumps(
+                    {'tool': 'send', 'args': {'session': 'trip', 'message': 'Hotel Julamis, Calle 53', 'logan_said': 'x'},
+                     'result': 'Sent to trip. RESULT TEXT'})),
+                (101.0, 'voice', 'talk1', '', json.dumps({'tool': 'timeline', 'args': {}, 'result': 'Open sessions'})),
+                (102.0, 'prompt', 'other', 'Julamis in a session prompt', None),
+                (103.0, 'voice', 'talk1', '', json.dumps({'tool': 'open', 'args': {'pointer': 'elsewhere'}})),
+                (104.0, 'voice', 'talk1', 'Open the nowhere thing', json.dumps({'tool': 'open', 'args': {'pointer': 'nowhere'}, 'error': 'No such pointer'})),
+            ])
+            record.commit()
+            brain = Brain(root / 'brain.db')
+            self.assertEqual(brain.index_voice(root / 'context.sqlite3'), 2)
+            hit = brain.search('hotel address Julamis', 'work')[0]
+            self.assertEqual((hit['ref'], hit['kind'], hit['when']), ('voice:1', 'voice', 100.0))
+            body = brain.db.execute("SELECT body FROM brain_documents WHERE ref='voice:1'").fetchone()[0]
+            self.assertIn('Logan said to the voice agent: Send the hotel address to the trip session', body)
+            self.assertIn('called send with session: trip; message: Hotel Julamis, Calle 53.', body)
+            self.assertNotIn('RESULT TEXT', body)
+            self.assertIn('It failed: No such pointer', brain.db.execute("SELECT body FROM brain_documents WHERE ref='voice:5'").fetchone()[0])
+            self.assertEqual(brain.db.execute("SELECT count(*) FROM brain_documents WHERE ref IN ('voice:2','voice:4')").fetchone()[0], 0)
+            self.assertEqual(brain.index_voice(root / 'context.sqlite3'), 0)
+            record.execute("INSERT INTO events(at,kind,session,text,detail) VALUES (105.0,'voice','talk2','What is the lineage run doing',?)",
+                           (json.dumps({'tool': 'open', 'args': {'pointer': 'lineage'}}),))
+            record.commit(); record.close()
+            self.assertEqual(brain.index_voice(root / 'context.sqlite3'), 1)
+            self.assertEqual(brain.index_voice(root / 'missing.sqlite3'), 0)
+            brain.close()
+
     def test_session_digest_ignores_injected_turns_and_uses_ai_title(self):
         with tempfile.TemporaryDirectory() as folder:
             session = Path(folder) / 'session.jsonl'

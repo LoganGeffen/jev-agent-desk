@@ -290,6 +290,45 @@ class Brain:
         self.db.commit()
         return changed
 
+    def index_voice(self, db_path: str | Path) -> int:
+        """One document per voice-agent tool call that carries Logan's words: what he said and what the agent did with it."""
+        path = Path(db_path).expanduser().resolve()
+        if not path.exists():
+            return 0
+        source = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+        source.row_factory = sqlite3.Row
+        source_key = 'voice:' + str(path)
+        state = self.db.execute('SELECT cursor FROM brain_index_state WHERE source_key=?', (source_key,)).fetchone()
+        last = int(state['cursor']) if state else 0
+        changed = 0
+        try:
+            for row in source.execute("SELECT id,at,session,text,detail FROM events WHERE kind='voice' AND id>? ORDER BY id", (last,)):
+                last = row['id']
+                try:
+                    detail = json.loads(row['detail'] or '{}')
+                except json.JSONDecodeError:
+                    continue
+                said = (row['text'] or '').strip()
+                tool = str(detail.get('tool') or 'a tool')
+                args = '; '.join(f'{key}: {value}' for key, value in (detail.get('args') or {}).items()
+                                 if key != 'logan_said' and value not in (None, '', [], {}))
+                if not said:
+                    continue
+                lines = [f'Logan said to the voice agent: {said}']
+                lines.append(f'The voice agent called {tool}' + (f' with {args}' if args else '') + '.')
+                if detail.get('error'):
+                    lines.append(f"It failed: {detail['error']}")
+                changed += self.upsert(ref=f"voice:{row['id']}", scope='shared', kind='voice',
+                    title=said, body='\n'.join(lines), when=row['at'],
+                    metadata={'row': row['id'], 'conversation': row['session'], 'tool': tool})
+        finally:
+            source.close()
+        self.db.execute('INSERT INTO brain_index_state(source_key,cursor,updated_at) VALUES (?,?,?) '
+                        'ON CONFLICT(source_key) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at',
+                        (source_key, str(last), time.time()))
+        self.db.commit()
+        return changed
+
     def index_loops(self, db_path: str | Path, scope: str) -> int:
         source = sqlite3.connect(f'file:{Path(db_path).resolve()}?mode=ro', uri=True)
         source.row_factory = sqlite3.Row

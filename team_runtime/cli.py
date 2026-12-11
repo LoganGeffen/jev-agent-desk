@@ -91,10 +91,10 @@ def load_service_config(path: Path) -> dict[str, Any]:
                 raise ValueError('ledger analysis requires Codex gpt-5.6-sol without fallback')
     brain = config.get('brain')
     if brain is not None:
-        allowed_brain = {'path', 'aliases', 'session_roots', 'memory_root', 'interval_seconds'}
+        allowed_brain = {'path', 'aliases', 'session_roots', 'memory_root', 'voice_record', 'interval_seconds'}
         if not isinstance(brain, dict) or set(brain) - allowed_brain or 'path' not in brain:
             raise ValueError('invalid brain configuration')
-        for field in ('path', 'aliases', 'memory_root'):
+        for field in ('path', 'aliases', 'memory_root', 'voice_record'):
             if field in brain:
                 if not isinstance(brain[field], str) or not brain[field]:
                     raise ValueError('invalid brain path')

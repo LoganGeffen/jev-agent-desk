@@ -311,6 +311,8 @@ class TeamMonitor:
             brain.index_sessions(self.brain_config.get('session_roots', ()))
             if self.brain_config.get('memory_root'):
                 brain.index_memory(self.brain_config['memory_root'])
+            if self.brain_config.get('voice_record'):
+                brain.index_voice(self.brain_config['voice_record'])
         finally:
             brain.close()
 
