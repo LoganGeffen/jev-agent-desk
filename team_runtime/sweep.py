@@ -57,8 +57,10 @@ class SweepScheduler:
                 return []
         selected, overflow, used = [], [], 0
         max_bytes = self.max_bytes
+        activity = []
         if self.ledger:
-            max_bytes = min(max_bytes, self._ledger_room())
+            activity = session_activity(filtered.filtered, ACTIVITY_BYTES)
+            max_bytes = min(max_bytes, self._ledger_room()) - len(json.dumps(activity, ensure_ascii=False).encode())
         for event in filtered.kept:
             cost = len(json.dumps(event['payload'], ensure_ascii=False).encode()) + 512
             if len(selected) < self.max_events and (used + cost <= max_bytes or not selected and not self.ledger):
@@ -91,7 +93,7 @@ class SweepScheduler:
             }
             if self.ledger:
                 self.provider.last_run_metadata = {}
-                payload = self._ledger_payload(contexts['awareness'], now)
+                payload = self._ledger_payload(contexts['awareness'], now, activity)
                 self._state['ledger_payload'] = payload
                 self._future = self._pool.submit(self.provider.run_ledger_sweep, payload)
             else:
@@ -116,15 +118,19 @@ class SweepScheduler:
         # 4 bytes per token, less the provider's instruction text and the payload envelope.
         return (self.prompt_token_budget - 500) * 4 - len(json.dumps(fixed, ensure_ascii=False).encode()) - 2048
 
-    def _ledger_payload(self, context, now):
+    def _ledger_payload(self, context, now, activity=()):
         from .loops import active_rules, compact_open
         items = []
         for event in context.pending_events:
             if event['event_id'] == 'sweep-overflow':
                 continue
+            # role_context replaces oversized events with a preview that has no payload.
+            payload = event['payload'] if 'payload' in event else {
+                'content_omitted': True, 'record_bytes': event.get('record_bytes'), 'preview': event.get('preview')}
             items.append({'event_id': event['event_id'], 'source_id': event['source_id'],
-                          'evidence_ref': event['evidence_ref'], 'accepted_at': event['accepted_at'],
-                          'payload': event['payload']})
+                          'evidence_ref': event['evidence_ref'], 'accepted_at': event.get('accepted_at'),
+                          'refs': item_refs(event['evidence_ref'], payload), 'payload': payload})
+        items.extend(activity)
         payload = {'scope': self.scope, 'now': now, 'timezone': 'America/New_York',
                    'open_loops': compact_open(self.runtime.connection, self.scope),
                    'new_items': items, 'brain_snippets': {},
@@ -220,7 +226,7 @@ class SweepScheduler:
     def _finish_ledger(self, value, state):
         from .loops import apply_deltas, create_notices, list_loops, render_brief
         payload = state['ledger_payload']
-        allowed = [item['evidence_ref'] for item in payload['new_items']]
+        allowed = [ref for item in payload['new_items'] for ref in item.get('refs') or [item['evidence_ref']]]
         published = []
         with self.runtime._transaction() as db:
             applied = apply_deltas(db, self.scope, value['deltas'], allowed)
@@ -297,3 +303,53 @@ def _leaf_text(value):
     elif isinstance(value, list):
         for child in value:
             yield from _leaf_text(child)
+
+
+ACTIVITY_BYTES = 12 * 1024
+
+
+def item_refs(evidence_ref, payload):
+    """Snapshot sources share one coarse ref; expose per-message/document refs so loops cite what proves them."""
+    refs = [evidence_ref]
+    if not isinstance(payload, dict):
+        return refs
+    for message in payload.get('messages') if isinstance(payload.get('messages'), list) else ():
+        if isinstance(message, dict) and message.get('id'):
+            refs.append(f"gmail:message:{message['id']}")
+    for document in payload.get('documents') if isinstance(payload.get('documents'), list) else ():
+        if isinstance(document, dict) and document.get('id'):
+            refs.append(f"drive:document:{document['id']}")
+    return list(dict.fromkeys(refs))[:13]
+
+
+def session_activity(events, budget):
+    """Digest Logan's own session turns so the ledger can close loops he acted on outside mail and Slack."""
+    sessions = {}
+    turns = [event for event in events
+             if isinstance(event.get('payload'), dict) and event['payload'].get('kind') == 'session_evidence']
+    for event in sorted(turns, key=lambda item: str(item['payload'].get('timestamp') or '')):
+        payload = event['payload']
+        text = str(payload.get('text') or '').strip()
+        if not text or text.startswith('<'):
+            continue
+        entry = sessions.setdefault(payload.get('session_id') or event['source_id'], {
+            'project': payload.get('project'), 'asks': [], 'reply': None, 'first': payload.get('timestamp'),
+            'last': payload.get('timestamp'), 'ref': event['evidence_ref'], 'event_id': event['event_id']})
+        entry['last'], entry['ref'] = payload.get('timestamp') or entry['last'], event['evidence_ref']
+        if payload.get('role') == 'user':
+            entry['asks'].append(text[:300])
+        else:
+            entry['reply'] = text[:500]
+    items, used = [], 0
+    for session_id, entry in sorted(sessions.items(), key=lambda pair: str(pair[1]['last']), reverse=True):
+        item = {'event_id': 'activity:' + entry['event_id'], 'source_id': 'logan-session-activity',
+                'evidence_ref': entry['ref'], 'refs': [entry['ref']], 'accepted_at': None,
+                'payload': {'kind': 'logan_session_activity', 'session_id': session_id, 'project': entry['project'],
+                            'from': entry['first'], 'to': entry['last'], 'logan_asked': entry['asks'][-4:],
+                            'latest_reply_head': entry['reply']}}
+        cost = len(json.dumps(item, ensure_ascii=False).encode()) + 2
+        if used + cost > budget:
+            continue
+        items.append(item)
+        used += cost
+    return items

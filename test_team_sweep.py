@@ -188,5 +188,80 @@ class FilterRuleTests(unittest.TestCase):
         self.assertEqual(len(filter_events(events).kept), 2)
 
 
+class OversizedEventTests(unittest.TestCase):
+    def test_ledger_sweep_survives_events_previewed_without_payload(self):
+        seen = {}
+        class Provider:
+            last_run_metadata = {'status': 'complete'}
+            def run_ledger_sweep(self, payload):
+                seen['payload'] = payload
+                return {'deltas': [], 'notify': [], 'brief': None}
+            def publish(self, *args):
+                pass
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = TeamRuntime(Path(folder) / 'team.db', pull_forward=False)
+            runtime.accept_batch('work', 'mail', None, '1', [
+                SourceEvent('huge', 'i1', 1, {'text': 'Contract draft ' + 'x' * 30000}, 'mail:huge')])
+            scheduler = SweepScheduler(runtime, Provider(), scope='work', interval_seconds=1800,
+                                       max_events=64, max_bytes=196608, ledger=True)
+            outcomes = scheduler.run_due(time.time() + 1801)
+            self.assertNotIn('failed', [item['status'] for item in outcomes])
+            item = seen['payload']['new_items'][0]
+            self.assertTrue(item['payload']['content_omitted'])
+            self.assertIn('Contract draft', json.dumps(item['payload']['preview']))
+            scheduler.close(); runtime.close()
+
+    def test_logan_session_activity_can_close_a_loop_and_mail_refs_are_item_level(self):
+        from team_runtime.loops import apply_deltas, list_loops
+        seen = {}
+        class Provider:
+            last_run_metadata = {'status': 'complete'}
+            def run_ledger_sweep(self, payload):
+                seen['payload'] = payload
+                loop = payload['open_loops']['loops'][0]
+                activity = next(item for item in payload['new_items'] if item['source_id'] == 'logan-session-activity')
+                return {'deltas': [{'action': 'close', 'loop_id': loop['loop_id'], 'expected_revision': loop['revision'],
+                                    'kind': None, 'title': None, 'counterpart': None, 'due_at': None, 'status': 'done',
+                                    'priority': None, 'evidence_refs': [activity['evidence_ref']],
+                                    'reason': 'Logan sent the package to Manny'}], 'notify': [], 'brief': None}
+            def publish(self, *args):
+                pass
+        def turn(index, role, text):
+            return SourceEvent(f'turn-{index}', f'claude:s1:{index}', 1, {
+                'kind': 'session_evidence', 'session_id': 's1', 'project': '/home/logan/projects/cannamatrix',
+                'role': role, 'text': text, 'timestamp': f'2026-12-08T10:0{index}:00Z'}, f'/s1.jsonl#byte={index}')
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = TeamRuntime(Path(folder) / 'team.db', pull_forward=False)
+            now = time.time()
+            apply_deltas(runtime.connection, 'work', [{
+                'action': 'open', 'loop_id': None, 'expected_revision': None, 'kind': 'owed_by_logan',
+                'title': 'Send GeneCAD package', 'counterpart': 'Sam', 'due_at': None, 'status': 'open',
+                'priority': 'now', 'evidence_refs': ['mail:old'], 'reason': 'asked'}], {'mail:old'}, now=now)
+            runtime.connection.commit()
+            runtime.accept_batch('work', 'local-work-sessions', None, '1', [
+                turn(1, 'user', 'Send the GeneCAD package to Manny'),
+                turn(2, 'user', '<system-reminder>injected</system-reminder>'),
+                turn(3, 'assistant', 'Sent the GeneCAD package to Manny.')])
+            runtime.accept_batch('work', 'work-gmail', None, '1', [SourceEvent('mail', 'snapshot', 1, {
+                'kind': 'gmail_content_snapshot', 'messages': [{'id': 'm1', 'from_': 'Sam <sam@lab.org>'}]},
+                'gmail:work-gmail')])
+            scheduler = SweepScheduler(runtime, Provider(), scope='work', interval_seconds=1800,
+                                       max_events=64, max_bytes=196608, ledger=True)
+            outcomes = scheduler.run_due(now + 1801)
+            self.assertNotIn('failed', [item['status'] for item in outcomes])
+            items = seen['payload']['new_items']
+            activity = [item for item in items if item['source_id'] == 'logan-session-activity']
+            self.assertEqual(len(activity), 1)
+            self.assertEqual(activity[0]['payload']['logan_asked'], ['Send the GeneCAD package to Manny'])
+            self.assertEqual(activity[0]['payload']['latest_reply_head'], 'Sent the GeneCAD package to Manny.')
+            self.assertEqual(activity[0]['evidence_ref'], '/s1.jsonl#byte=3')
+            mail = next(item for item in items if item['source_id'] == 'work-gmail')
+            self.assertEqual(mail['refs'], ['gmail:work-gmail', 'gmail:message:m1'])
+            done = list_loops(runtime.connection, 'work', 'done')
+            self.assertEqual([row['title'] for row in done], ['Send GeneCAD package'])
+            self.assertEqual(list_loops(runtime.connection, 'work', 'open'), [])
+            scheduler.close(); runtime.close()
+
+
 if __name__ == '__main__':
     unittest.main()
