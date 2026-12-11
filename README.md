@@ -1325,6 +1325,42 @@ Every tab is listed; tabs without a confirmed conversation read as "starting". `
 "Since you last checked" block read the Desk's `turn-ends.jsonl` and the orchestrator ledger's
 Resolved / Recently done sections, with one cursor per MCP session (`Mcp-Session-Id`).
 
+### Turn record and the timeline tools
+
+`turn_store.py` is a hook recorder. Claude Code and Codex hooks call
+`turn_store.py hook --provider claude|codex` on session start and end, each prompt, each
+finished or failed turn, and each prompt for input. It writes one row per moment to
+`~/.local/state/jev-voice/context.sqlite3` (config key `context_db`), prints nothing and always
+exits 0. A prompt row's id is the turn id (`#123`), and it stores the transcript path and byte
+offset, so the steps inside a turn are read from the live transcript on demand rather than recorded.
+
+The remote tool list is `timeline`, `open`, `touched`, `send`, plus the control and search tools.
+The older tools (`orient`, `list_sessions`, `send_to_session`, `check_reply`, `get_session`,
+`start_session`, `what_needs_me`, `get_updates`, `read_file`) stay callable but unlisted; the local
+connector (`sessions_mcp.py`) is unchanged.
+
+- `timeline`: the time, each open session with its latest ask and answer, and what changed since
+  this conversation last looked (one bookmark per `Mcp-Session-Id`). The first call also gives
+  closed sessions, earlier voice conversations, mail and Slack, and the calendar.
+- `open`: follows a pointer. `#N` is a whole turn (ask, steps so far, reply) and works mid-turn;
+  a session name or id is that session; a path is a file; `evt:scope:id` is a mail or Slack item.
+- `touched`: every recorded turn that used a file, folder, URL or id, running turns included.
+- `send`: Logan's words to an existing session (`to`) or a new one (`new`), through the same Desk
+  delivery path. Attached pointers are written out as transcript and file paths.
+
+Every remote call is recorded as a `voice` row with its optional `logan_said` argument, so a
+later conversation can see what an earlier one asked for. The work monitor indexes the rows
+that carry his words into the brain (config key `brain.voice_record`, about every five minutes), so `brain_search`
+finds what Logan said in earlier voice conversations and returns a `#N` pointer that `open`
+follows. Only tool calls reach the connector: speech that triggers no call is never recorded.
+
+A turn ends at the first reply, failure or interrupt recorded after it in its session. If the
+session exited first, the turn is reported as never answered rather than still running, and a
+reply after the session resumes belongs to the later message. Credential paths stay unreadable: files
+go through `voice_context.read_file`, and steps that touched a secret path hide their input and
+output. Hooks fire for every session on the machine; only sessions the Desk has shown are listed
+unless `include_other` is set.
+
 Config: `~/.config/jev-voice/config.json` (listen, allowed_hosts, access team/AUD/emails, Desk
 URL, run root, Command Desk config, JSONL log). Voice rules: `~/.config/jev-voice/orchestrator.md`,
 added to server instructions and to the first tool reply of each conversation.

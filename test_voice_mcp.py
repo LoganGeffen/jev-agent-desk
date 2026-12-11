@@ -177,8 +177,7 @@ class VoiceMCPEndToEnd(VoiceMCPBase):
         self.assertEqual(self.post({'jsonrpc': '2.0', 'method': 'notifications/initialized'})[0], 202)
         status, body = self.post({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
         self.assertEqual(status, 200)
-        self.assertLessEqual({'orient', 'list_sessions', 'get_session', 'send_to_session', 'check_reply'},
-                             {t['name'] for t in body['result']['tools']})
+        self.assertLessEqual({'timeline', 'open', 'touched', 'send'}, {t['name'] for t in body['result']['tools']})
         first = self.call('list_sessions')
         self.assertFalse(first['isError'], first)
         self.assertEqual(len(first['content']), 2)
@@ -257,12 +256,27 @@ tty.setraw(0)
 def show(text):
     os.write(1, b'\x1b[H\x1b[2J\x1b[3J' + text.replace('\n', '\r\n').encode())
 show(open(screen).read() if screen != '-' else 'ready\n')
+MENU = ['Review hooks', 'Trust all and continue', "Continue without trusting (hooks won't run)"]
+def menu(chosen):
+    show('  Hooks need review\n  4 hooks are new or changed.\n' + ''.join(
+        ('› ' if n == chosen else '  ') + f'{n}. {label}\n' for n, label in enumerate(MENU, 1)) + '  enter confirm · esc skip\n')
+chosen = 1 if mode in ('menu', 'frozen') else 0
+if chosen:
+    menu(chosen)
 os.write(1, b'\x1b[?2004h')
 while True:
     data = os.read(0, 65536)
     with open(log, 'ab') as stream:
         stream.write(data)
-    if mode == 'prompt' and data.isdigit():
+    if chosen:
+        moves = data.count(b'\x1b[B') + data.count(b'\x1bOB') - data.count(b'\x1b[A') - data.count(b'\x1bOA')
+        if moves and mode == 'menu':
+            chosen = max(1, min(len(MENU), chosen + moves))
+            menu(chosen)
+        if b'\r' in data:
+            show('Confirmed ' + str(chosen) + '\n\n> \n')
+            chosen = 0
+    elif mode == 'prompt' and data.isdigit():
         show('Chose ' + data.decode() + '\n\n> \n')
     elif mode in ('prompt', 'work') and data == b'\x1b':
         if os.path.exists(flag):
@@ -425,16 +439,16 @@ class VoiceMCPSessionControl(VoiceMCPBase):
     def test_tools_list_keeps_the_six_and_adds_the_new_ones(self):
         status, body = self.post({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
         tools = {t['name']: t for t in body['result']['tools']}
-        self.assertEqual(set(tools), {'orient', 'list_sessions', 'send_to_session', 'check_reply',
-                                      'get_session', 'respond_to_prompt', 'interrupt_session', 'start_session',
-                                      'close_session', 'rename_session', 'what_needs_me', 'get_updates', 'brain_search',
-                                      'loops_list', 'loops_feedback', 'recent_activity', 'search_transcripts',
-                                      'read_transcript', 'read_file'})
-        for name in ('respond_to_prompt', 'interrupt_session', 'start_session', 'close_session', 'rename_session', 'loops_feedback'):
+        self.assertEqual(set(tools), {'timeline', 'open', 'touched', 'send', 'respond_to_prompt', 'interrupt_session',
+                                      'close_session', 'rename_session', 'brain_search', 'loops_list', 'loops_feedback',
+                                      'recent_activity', 'search_transcripts', 'read_transcript'})
+        for name in ('send', 'respond_to_prompt', 'interrupt_session', 'close_session', 'rename_session', 'loops_feedback'):
             self.assertFalse(tools[name]['annotations']['readOnlyHint'], name)
-        for name in ('get_session', 'what_needs_me', 'brain_search', 'loops_list', 'orient',
-                     'recent_activity', 'search_transcripts', 'read_transcript', 'read_file'):
+        for name in ('timeline', 'open', 'touched', 'brain_search', 'loops_list', 'recent_activity', 'search_transcripts',
+                     'read_transcript'):
             self.assertTrue(tools[name]['annotations']['readOnlyHint'], name)
+        for tool in tools.values():
+            self.assertIn('logan_said', tool['inputSchema']['properties'], tool['name'])
         self.assertTrue(tools['close_session']['annotations']['destructiveHint'])
 
     def test_get_session_reports_prompt_last_message_and_reply_from_the_transcript(self):
@@ -487,6 +501,21 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         self.assertIn('uncertain', uncertain)
         self.assertIn('Not retried', uncertain)
         self.assertEqual(self.typed('Stuck'), b'1')
+
+    def test_enter_confirmed_menus_are_answered_by_moving_the_highlight(self):
+        self.open_pane('Hooks', '-', 'menu')
+        self.open_pane('Frozen', '-', 'frozen')
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and 'Trust all' not in self.text('get_session', {'session': 'frozen'}):
+            time.sleep(0.1)
+        self.assertIn('2. Trust all and continue', self.text('get_session', {'session': 'hooks'}))
+        answered = self.text('respond_to_prompt', {'session': 'hooks', 'option': 'continue without'})
+        self.assertIn("Answered Hooks's prompt with 3. Continue without trusting", answered)
+        self.assertEqual(self.typed('Hooks').replace(b'\x1bO', b'\x1b['), b'\x1b[B\x1b[B\r')
+        refused = self.text('respond_to_prompt', {'session': 'frozen', 'option': '2'})
+        self.assertIn('was not answered', refused)
+        self.assertIn('Enter was not pressed', refused)
+        self.assertNotIn(b'\r', self.typed('Frozen'))
 
     def test_changed_identity_blocks_prompt_answer(self):
         target = self.open_pane('Perm', 'permission.txt', 'prompt')
@@ -624,7 +653,9 @@ class VoiceMCPSessionControl(VoiceMCPBase):
         listed = self.text('list_sessions')
         self.assertIn('Stuck codex (codex, starting: tab exists, conversation not confirmed yet)', listed)
         self.assertIn('Plain shell (shell, no agent (running sh))', listed)
-        self.assertIn('Update available', self.text('get_session', {'session': 'stuck codex'}))
+        shown = self.text('get_session', {'session': 'stuck codex'})
+        self.assertIn('Update available', shown)
+        self.assertIn('2. Skip', shown)
         self.assertIn('no confirmed conversation yet', self.text('send_to_session', {'session': 'stuck codex', 'text': 'hi'}, error=True))
         self.assertIn('Stuck codex is starting', self.text('what_needs_me'))
         self.assertIn('Closed Stuck codex.', self.text('close_session', {'session': 'stuck codex', 'confirm_name': 'Stuck codex'}))
@@ -759,7 +790,7 @@ class BrainTools(__import__('unittest').TestCase):
         thread.start()
         connector = voice_mcp.VoiceConnector(None, folder, folder / 'c.json', folder / 'log.jsonl', folder / 'rules.md')
         loops = connector.loops_list({})
-        self.assertIn('[now] Approve sprint invoice (decision_needed / Kevelin) id=work:L1', loops)
+        self.assertIn('[now] Approve sprint invoice (decision_needed / Kevelin; no evidence date) id=work:L1', loops)
         self.assertIn('personal, jev memory unavailable', loops)
         found = connector.brain_search({'query': 'Sam DNA', 'scope': 'work'})
         self.assertIn('Sam shipped the DNA samples', found)
@@ -959,6 +990,121 @@ class PromptParsing(__import__('unittest').TestCase):
         self.assertEqual(question['options'][1]['detail'], 'A cool color.')
         self.assertIsNone(voice_mcp.find_prompt((SCREENS / 'working.txt').read_text()))
 
+    def test_codex_menus_are_prompts_that_enter_confirms(self):
+        hooks = voice_mcp.find_prompt("› Ask Codex to do anything\n  ? for shortcuts\n  Hooks need review\n  4 hooks are new or changed.\n"
+                                      "  Hooks can run outside the sandbox after you trust them.\n› 1. Review hooks\n"
+                                      "  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n"
+                                      "  enter confirm · esc skip\n")
+        self.assertEqual([o['label'] for o in hooks['options']],
+                         ['Review hooks', 'Trust all and continue', "Continue without trusting (hooks won't run)"])
+        self.assertTrue(hooks['confirm'])
+        self.assertTrue(voice_mcp.find_prompt('  Update available\n> 1. Update now\n  2. Skip\n  enter continue · esc skip\n')['confirm'])
+        self.assertFalse(voice_mcp.find_prompt((SCREENS / 'permission.txt').read_text())['confirm'])
+        self.assertFalse(voice_mcp.find_prompt((SCREENS / 'question.txt').read_text())['confirm'])
+
     def test_plain_numbered_lists_are_not_prompts(self):
         self.assertIsNone(voice_mcp.find_prompt('Plan:\n1. Build\n2. Test\n\n❯ \n? for shortcuts'))
         self.assertIsNone(voice_mcp.find_prompt('Pick:\n❯ 1. Build\n  2. Test\n'))
+
+
+class TurnRecord(__import__('unittest').TestCase):
+    """What the connector says about turns, from hook rows written to a throwaway record."""
+
+    def setUp(self):
+        import tempfile
+        import turn_store
+        self.turn_store = turn_store
+        self.root = Path(tempfile.mkdtemp(prefix='voice-turns-', dir='/tmp'))
+        self.db = self.root / 'context.sqlite3'
+        self.connector = voice_mcp.VoiceConnector(voice_mcp.Desk('http://127.0.0.1:9'), self.root, self.root / 'command.json',
+                                                  self.root / 'log.jsonl', self.root / 'rules.md', turn_log=None, poll=0.05,
+                                                  context_db=self.db)
+        self.sid = str(uuid.uuid4())
+
+    def hook(self, event, at, **extra):
+        return self.turn_store.record({'hook_event_name': event, 'session_id': self.sid, 'cwd': '/tmp/demo', **extra},
+                                      'claude', self.db, now=at)
+
+    def turn(self, con, row):
+        return self.connector.events(con, 'where id = ?', (row,))[0]
+
+    def test_a_harness_message_mid_turn_does_not_hide_logans_ask_or_its_reply(self):
+        ask = self.hook('UserPromptSubmit', 100, prompt='Fix the login bug')
+        note = self.hook('UserPromptSubmit', 110, prompt='<task-notification>build finished</task-notification>')
+        self.hook('Stop', 120, last_assistant_message='Login is fixed.')
+        with self.connector.store() as con:
+            line = self.connector.session_brief(con, self.sid)
+            self.assertIn(f'turn #{ask}', line)
+            self.assertIn('by Logan: "Fix the login bug"', line)
+            self.assertIn('"Login is fixed."', line)
+            self.assertNotIn('task-notification', line)
+            self.assertNotIn('later message', line)
+            self.assertNotIn('no end recorded', line)
+            self.assertIn('Not Logan', self.connector.turn_brief(con, self.turn(con, note)))
+            said = self.connector.outcome(self.turn(con, ask), 0)
+        self.assertIn('It finished', said)
+        self.assertIn('Login is fixed.', said)
+
+    def test_a_message_cut_off_by_its_session_exiting_is_not_answered_by_a_later_reply(self):
+        lost = self.hook('UserPromptSubmit', 100, prompt='List the cenotes')
+        self.hook('SessionEnd', 110, reason='other')
+        with self.connector.store() as con:
+            self.assertIn('never answered: its session exited', self.connector.session_brief(con, self.sid))
+            tab = {'thread_id': self.sid, 'closed': True, 'confirmed': True, 'name': 'trip', 'provider': 'claude', 'seen': 110}
+            self.assertIn(f'Turn #{lost} was never answered: its session exited', self.connector.session_view(con, tab, [], False))
+        self.hook('SessionStart', 200, source='resume')
+        again = self.hook('UserPromptSubmit', 210, prompt='List the cenotes again')
+        self.hook('Stop', 220, last_assistant_message='Three cenotes.')
+        with self.connector.store() as con:
+            line = self.connector.turn_brief(con, self.turn(con, lost))
+            self.assertIn('never answered: its session exited', line)
+            self.assertNotIn('Three cenotes', line)
+            self.assertIn('"Three cenotes."', self.connector.turn_brief(con, self.turn(con, again)))
+            view = self.connector.turn_view(con, self.turn(con, lost), self.connector.known(con), [])
+            self.assertIn('Never answered: its session exited', view)
+            self.assertNotIn('Three cenotes', view)
+        other = self.sid = str(uuid.uuid4())
+        self.hook('UserPromptSubmit', 300, prompt='Plan Monday')
+        with self.connector.store() as con:
+            self.assertIn('no end recorded yet', self.connector.session_brief(con, other))
+            self.assertIn('no reply was recorded before its tab closed', self.connector.session_brief(con, other, closed=True))
+
+    def test_one_reply_for_two_of_logans_messages_is_said_plainly(self):
+        first = self.hook('UserPromptSubmit', 100, prompt='Fix the login bug')
+        second = self.hook('UserPromptSubmit', 110, prompt='Also bump the version')
+        self.hook('Stop', 120, last_assistant_message='Both done.')
+        with self.connector.store() as con:
+            line = self.connector.turn_brief(con, self.turn(con, first))
+            self.assertIn(f"Logan's later message #{second}", line)
+            self.assertIn('"Both done."', line)
+            self.assertNotIn('later message', self.connector.turn_brief(con, self.turn(con, second)))
+            view = self.connector.turn_view(con, self.turn(con, first), self.connector.known(con), [])
+            self.assertIn(f'Logan sent a later message (#{second})', view)
+            self.assertIn('Both done.', view)
+            self.assertNotIn('no recorded reply', view)
+            self.assertIn(f"also answers Logan's later message #{second}", self.connector.outcome(self.turn(con, first), 0))
+
+    def test_a_running_turn_reports_what_it_waits_on_and_not_a_false_end(self):
+        ask = self.hook('UserPromptSubmit', 100, prompt='Deploy it')
+        with self.connector.store() as con:
+            self.assertIn('no end recorded yet', self.connector.session_brief(con, self.sid))
+            self.assertIn('Still working', self.connector.outcome(self.turn(con, ask), 0))
+        self.hook('Notification', 105, message='Claude needs your approval for the plan', notification_type='plan')
+        with self.connector.store() as con:
+            self.assertIn('needs your approval', self.connector.outcome(self.turn(con, ask), 0))
+        self.hook('Stop', 130, last_assistant_message='Deployed.')
+        with self.connector.store() as con:
+            self.assertIsNone(self.connector.waiting(con, self.sid))
+            self.assertEqual(con.execute("select count(*) from events where kind = 'no_reply'").fetchone()[0], 0)
+
+    def test_voice_calls_keep_what_logan_said_and_the_start_of_what_was_read(self):
+        self.connector.note_call('me|conv-12345678', 'timeline', {}, 'what is going on', 'Time: Saturday. ' + 'x' * 3000, False)
+        self.connector.note_call('me|conv-12345678', 'send', {'to': 'Dog Data', 'text': 'go'}, 'tell dog data to go', 'Sent. ' + 'y' * 3000, False)
+        with self.connector.store() as con:
+            rows = self.connector.events(con, "where kind = 'voice' order by id")
+        self.assertEqual([r['session'] for r in rows], ['conv-12345678'] * 2)
+        self.assertEqual(rows[0]['text'], 'what is going on')
+        self.assertTrue(rows[0]['detail']['result'].startswith('Time: Saturday.'))
+        self.assertGreater(len(rows[0]['detail']['result']), 1000)
+        self.assertLess(len(rows[1]['detail']['result']), 400)
+

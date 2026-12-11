@@ -216,14 +216,20 @@ def search_transcripts(query, days=14, provider=None, limit=8, timeout=50):
     if not files:
         return f'No transcripts in the last {days:g} days.'
     anchor = max(terms, key=len)
-    hits, deadline = set(), time.time() + timeout
+    hits, deadline, covered = set(), time.time() + timeout, 0
     for start in range(0, len(files), 200):
         if time.time() > deadline:
             break
         batch = [str(f[2]) for f in files[start:start + 200]]
-        done = subprocess.run(['grep', '-liF', '--', anchor, *batch], capture_output=True, text=True,
-                              timeout=max(deadline - time.time(), 1))
+        try:
+            done = subprocess.run(['grep', '-liF', '--', anchor, *batch], capture_output=True, text=True,
+                                  timeout=max(deadline - time.time(), 1))
+        except subprocess.TimeoutExpired:
+            break
         hits.update(done.stdout.splitlines())
+        covered = start + len(batch)
+    partial = '' if covered >= len(files) else (f' Only {covered} of {len(files)} transcripts were searched before the time '
+                                                'limit; narrow with days or provider.')
     names, results = codex_names(), []
     phrase = ' '.join(terms)
     for mtime, prov, path in files:
@@ -244,9 +250,9 @@ def search_transcripts(query, days=14, provider=None, limit=8, timeout=50):
         if len(results) >= limit:
             break
     if not results:
-        return f'No transcript in the last {days:g} days mentions all of: {", ".join(terms)}.'
+        return f'No transcript in the last {days:g} days mentions all of: {", ".join(terms)}.' + partial
     return ('Transcripts, newest first (session text, not Logan\'s current words). Read one with read_transcript id=...:\n'
-            + '\n'.join(results))
+            + '\n'.join(results) + ('\n' + partial.strip() if partial else ''))
 
 
 def find_transcript(sid, provider=None):
@@ -399,14 +405,15 @@ def has_words(text, terms):
     return all(re.search(r'(?<![0-9a-z])' + re.escape(t), text) for t in terms)
 
 
-def recent_events(monitors, hours=24, source=None, query=None, limit=30, skip=(), important_only=False):
-    since = time.time() - float(hours) * 3600
+def recent_events(monitors, hours=24, source=None, query=None, limit=30, skip=(), important_only=False, since=None,
+                  pointers=False):
+    since = since if since is not None else time.time() - float(hours) * 3600
     terms = words(query)
     rows = []
     for scope, db in monitors.items():
         try:
             with connect(db) as con:
-                sql = 'select source_id, payload, accepted_at from source_events where accepted_at >= ?'
+                sql = 'select source_id, payload, accepted_at, rowid from source_events where accepted_at >= ?'
                 params = [since]
                 if source:
                     sql += ' and source_id like ?'
@@ -418,7 +425,7 @@ def recent_events(monitors, hours=24, source=None, query=None, limit=30, skip=()
         except sqlite3.Error:
             continue
     out, seen = [], set()
-    for scope, source_id, raw, accepted in sorted(rows, key=lambda r: r[3], reverse=True):
+    for scope, source_id, raw, accepted, rowid in sorted(rows, key=lambda r: r[3], reverse=True):
         if not source and any(q in source_id for q in QUIET_SOURCES + tuple(skip)):
             continue
         if terms and not has_words(raw.replace('\\n', ' ').replace('\\t', ' '), terms):
@@ -433,10 +440,49 @@ def recent_events(monitors, hours=24, source=None, query=None, limit=30, skip=()
             if key in seen:
                 continue
             seen.add(key)
-            out.append(f'- [{scope}] {line}')
+            out.append(f'- [{scope}] {line}' + (f' (evt:{scope}:{rowid})' if pointers else ''))
         if len(out) >= limit:
             break
     return out[:limit]
+
+
+def event(monitors, scope, rowid, chars=12000):
+    """One monitor row in full, by the pointer recent_events gives."""
+    if scope not in monitors:
+        raise ValueError(f'No monitor named {scope}.')
+    try:
+        with connect(monitors[scope]) as con:
+            row = con.execute('select source_id, payload, accepted_at from source_events where rowid = ?', (int(rowid),)).fetchone()
+    except sqlite3.Error as error:
+        raise ValueError(f'{scope} monitor unreadable ({type(error).__name__}).')
+    if not row:
+        raise ValueError(f'No event evt:{scope}:{rowid}.')
+    source_id, raw, accepted = row
+    try:
+        payload = json.loads(raw)
+        lines = event_lines(source_id, payload, accepted)
+        raw = json.dumps(payload, ensure_ascii=False, indent=1)
+    except ValueError:
+        lines = []
+    head = f"evt:{scope}:{rowid} from {source_id}, received {time.strftime('%a %b %d %H:%M', time.localtime(accepted))}."
+    return '\n'.join([head, *lines, 'Full record:', clip(raw, chars)])
+
+
+def last_checked(monitors, now, kinds=('gmail', 'slack', 'calendar')):
+    """When each mail, Slack and calendar source last answered, oldest of its kind per monitor."""
+    parts = []
+    for scope, db in monitors.items():
+        try:
+            with connect(db) as con:
+                status = con.execute('select source_id, last_success_at from source_monitor_status').fetchall()
+        except sqlite3.Error:
+            parts.append(f'{scope} unreadable')
+            continue
+        for kind in kinds:
+            times = [ok or 0 for sid, ok in status if kind in sid]
+            if times:
+                parts.append(f'{scope} {kind} {age(now - min(times))} ago' if min(times) else f'{scope} {kind} never')
+    return ', '.join(parts)
 
 
 def upcoming(monitors, now, hours=72):
